@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
@@ -25,8 +25,9 @@ use gpui_kit::{
 };
 use sound_mix_dsp::{EQ_BAND_COUNT, EQ_LABELS, EQ_MAX_DB, EQ_MIN_DB, EQ_PRESETS};
 use sound_mix_engine::{
-    AppMixerRow, EngineClient, EngineCommand, HotkeyBinding, HotkeySlot, MixerSnapshot,
-    OutputGroupConfig, OutputGroupStatus, canonical_app_key, hotkey_code_from_key_name,
+    AppMixerRow, DevicePriorityEdit, EngineClient, EngineCommand, HotkeyBinding, HotkeySlot,
+    MixerSnapshot, OutputGroupConfig, OutputGroupStatus, canonical_app_key,
+    hotkey_code_from_key_name,
 };
 use sound_mix_hal::{AudioDeviceInfo, DeviceKind};
 
@@ -77,6 +78,11 @@ struct EqDrawerState {
     last_synced_balance_pct: f32,
 }
 
+struct DeviceEqDrawerState {
+    device_uid: String,
+    bands: [EqBandSliderEntry; EQ_BAND_COUNT],
+}
+
 struct GroupEditorState {
     /// Existing group ID when editing, or `None` when creating a new group.
     editing_id: Option<String>,
@@ -112,6 +118,8 @@ pub struct SoundMixView {
     app_sliders: HashMap<String, AppSliderEntry>,
     /// Lazy 10-band EQ + Balance sliders allocated ONLY for the currently expanded app.
     eq_drawer: Option<EqDrawerState>,
+    /// Lazy 10-band Per-Device EQ sliders allocated ONLY when the System Output EQ drawer is open.
+    device_eq_drawer: Option<DeviceEqDrawerState>,
     /// Inline "Save Custom EQ Preset" input inside the EQ drawer.
     saving_preset: bool,
     preset_name_input: Entity<InputState>,
@@ -284,6 +292,7 @@ impl SoundMixView {
             last_alert_vol: init_alert,
             app_sliders: HashMap::new(),
             eq_drawer: None,
+            device_eq_drawer: None,
             saving_preset: false,
             preset_name_input,
             dragging_slider: None,
@@ -477,6 +486,7 @@ impl SoundMixView {
         }
         self.sync_app_sliders(window, cx);
         self.sync_eq_sliders(window, cx);
+        self.sync_device_eq_sliders(window, cx);
         self.cache_visible_app_icons();
         if self.add_app_open && !self.add_app_loading {
             self.refresh_add_picker_running_flags();
@@ -518,6 +528,7 @@ impl SoundMixView {
         if let Some(ref drag_key) = self.dragging_slider
             && !drag_key.starts_with("__sys_")
             && !drag_key.starts_with("__eq_")
+            && !drag_key.starts_with("__dev_eq_")
             && !drag_key.starts_with("__bal__")
         {
             let still_mountable = self.snapshot.apps.iter().any(|a| {
@@ -708,6 +719,152 @@ impl SoundMixView {
             last_synced_balance_pct: initial_balance_pct,
         });
         cx.notify();
+    }
+
+    fn toggle_picker(&mut self, picker: OpenPicker, cx: &mut Context<Self>) {
+        if self.open_picker.as_ref() == Some(&picker) {
+            self.open_picker = None;
+        } else {
+            if self
+                .dragging_slider
+                .as_deref()
+                .is_some_and(|k| k.starts_with("__dev_eq_"))
+            {
+                self.cancel_active_drag();
+            }
+            self.device_eq_drawer = None;
+            self.open_picker = Some(picker);
+        }
+        cx.notify();
+    }
+
+    fn toggle_device_eq_drawer(&mut self, device_uid: &str, cx: &mut Context<Self>) {
+        if self
+            .dragging_slider
+            .as_deref()
+            .is_some_and(|k| k.starts_with("__dev_eq_"))
+        {
+            self.cancel_active_drag();
+        }
+        if self
+            .device_eq_drawer
+            .as_ref()
+            .is_some_and(|d| d.device_uid == device_uid)
+        {
+            self.device_eq_drawer = None;
+            cx.notify();
+            return;
+        }
+        self.open_picker = None;
+        self.open_device_eq_drawer(device_uid, cx);
+        cx.notify();
+    }
+
+    fn open_device_eq_drawer(&mut self, device_uid: &str, cx: &mut Context<Self>) {
+        let initial_bands = self.snapshot.config.device_eq_for(device_uid).bands_db;
+        let uid_owned = device_uid.to_owned();
+        let bands: [EqBandSliderEntry; EQ_BAND_COUNT] = std::array::from_fn(|band_idx| {
+            let init_db = (initial_bands[band_idx] * 2.0).round() / 2.0;
+            let slider = cx.new(|_| {
+                SliderState::new()
+                    .min(EQ_MIN_DB)
+                    .max(EQ_MAX_DB)
+                    .default_value(init_db)
+                    .step(0.5)
+            });
+            let u_cb = uid_owned.clone();
+            let drag_tag = format!("__dev_eq_{band_idx}__");
+            let sub = cx.subscribe(&slider, move |this, _, ev: &SliderEvent, _| match ev {
+                SliderEvent::Change(val) => {
+                    this.dragging_slider = Some(drag_tag.clone());
+                    let db = val.start().clamp(EQ_MIN_DB, EQ_MAX_DB);
+                    if let Some(ref mut drawer) = this.device_eq_drawer
+                        && drawer.device_uid == u_cb
+                    {
+                        drawer.bands[band_idx].last_synced = db;
+                    }
+                    this.engine.send(EngineCommand::SetDeviceEqBand {
+                        uid: u_cb.clone(),
+                        band: band_idx,
+                        gain_db: db,
+                    });
+                }
+                SliderEvent::Release(_) => {
+                    if this.dragging_slider.as_deref() == Some(drag_tag.as_str()) {
+                        this.dragging_slider = None;
+                    }
+                    this.engine.send(EngineCommand::FlushConfig);
+                }
+            });
+            EqBandSliderEntry {
+                slider,
+                _sub: sub,
+                last_synced: init_db,
+            }
+        });
+        self.device_eq_drawer = Some(DeviceEqDrawerState {
+            device_uid: uid_owned,
+            bands,
+        });
+    }
+
+    fn sync_device_eq_sliders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active_eq_uid = self
+            .snapshot
+            .default_output_uid
+            .as_deref()
+            .filter(|uid| {
+                self.snapshot
+                    .devices
+                    .iter()
+                    .find(|d| d.uid == *uid)
+                    .is_some_and(AudioDeviceInfo::supports_device_eq)
+            })
+            .map(ToOwned::to_owned);
+        let Some(ref active_uid) = active_eq_uid else {
+            if self.device_eq_drawer.is_some() {
+                if self
+                    .dragging_slider
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("__dev_eq_"))
+                {
+                    self.cancel_active_drag();
+                }
+                self.device_eq_drawer = None;
+            }
+            return;
+        };
+        let needs_switch = self
+            .device_eq_drawer
+            .as_ref()
+            .is_some_and(|d| d.device_uid != *active_uid);
+        if needs_switch {
+            if self
+                .dragging_slider
+                .as_deref()
+                .is_some_and(|k| k.starts_with("__dev_eq_"))
+            {
+                self.cancel_active_drag();
+            }
+            self.open_device_eq_drawer(active_uid, cx);
+            return;
+        }
+        let Some(ref mut drawer) = self.device_eq_drawer else {
+            return;
+        };
+        let cfg = self.snapshot.config.device_eq_for(&drawer.device_uid);
+        for (band_idx, entry) in drawer.bands.iter_mut().enumerate() {
+            let drag_tag = format!("__dev_eq_{band_idx}__");
+            let next_db = (cfg.bands_db[band_idx] * 2.0).round() / 2.0;
+            if self.dragging_slider.as_deref() != Some(drag_tag.as_str())
+                && (next_db - entry.last_synced).abs() >= 0.25
+            {
+                entry.last_synced = next_db;
+                entry
+                    .slider
+                    .update(cx, |s, cx| s.set_value(next_db, window, cx));
+            }
+        }
     }
 
     fn sync_eq_sliders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1182,6 +1339,37 @@ impl SoundMixView {
             .into_any_element()
         });
 
+        let out_uid = self.snapshot.default_output_uid.clone();
+        let out_supports_eq = out_uid.as_deref().is_some_and(|u| {
+            self.snapshot
+                .devices
+                .iter()
+                .find(|d| d.uid == u)
+                .is_some_and(AudioDeviceInfo::supports_device_eq)
+        });
+        let dev_eq_active = out_supports_eq
+            && out_uid
+                .as_deref()
+                .is_some_and(|u| self.snapshot.config.device_eq_for(u).has_active_eq());
+        let dev_eq_open = out_supports_eq
+            && out_uid.as_deref().is_some_and(|u| {
+                self.device_eq_drawer
+                    .as_ref()
+                    .is_some_and(|d| d.device_uid == u)
+            });
+        let dev_eq_drawer_el = out_supports_eq
+            .then(|| {
+                self.device_eq_drawer
+                    .as_ref()
+                    .filter(|d| Some(d.device_uid.as_str()) == out_uid.as_deref())
+                    .map(|d| {
+                        self.render_device_eq_drawer(&out_name, d, cx)
+                            .into_any_element()
+                    })
+            })
+            .flatten();
+        let out_uid_for_eq = out_supports_eq.then_some(out_uid).flatten();
+
         v_flex()
             .px_3()
             .py_2()
@@ -1212,20 +1400,36 @@ impl SoundMixView {
                                     .child("Output"),
                             )
                             .child(
-                                Button::new("pick-sys-out")
-                                    .xsmall()
-                                    .ghost()
-                                    .label(format!("{out_name} ▾"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_picker = if this.open_picker
-                                            == Some(OpenPicker::SystemOutput)
-                                        {
-                                            None
-                                        } else {
-                                            Some(OpenPicker::SystemOutput)
-                                        };
-                                        cx.notify();
-                                    })),
+                                h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .when_some(out_uid_for_eq, |el, eq_uid| {
+                                        el.child(
+                                            Button::new("sys-out-eq-btn")
+                                                .xsmall()
+                                                .when(
+                                                    dev_eq_open || dev_eq_active,
+                                                    ButtonVariants::primary,
+                                                )
+                                                .when(
+                                                    !dev_eq_open && !dev_eq_active,
+                                                    ButtonVariants::ghost,
+                                                )
+                                                .label("EQ")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_device_eq_drawer(&eq_uid, cx);
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("pick-sys-out")
+                                            .xsmall()
+                                            .ghost()
+                                            .label(format!("{out_name} ▾"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_picker(OpenPicker::SystemOutput, cx);
+                                            })),
+                                    ),
                             ),
                     )
                     .children(out_picker)
@@ -1258,7 +1462,8 @@ impl SoundMixView {
                                     .text_color(muted)
                                     .child(out_pct),
                             ),
-                    ),
+                    )
+                    .children(dev_eq_drawer_el),
             )
             // Input row (default-device switch + gain only — NEVER tapped)
             .child(
@@ -1282,14 +1487,7 @@ impl SoundMixView {
                                     .ghost()
                                     .label(format!("{in_name} ▾"))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_picker = if this.open_picker
-                                            == Some(OpenPicker::SystemInput)
-                                        {
-                                            None
-                                        } else {
-                                            Some(OpenPicker::SystemInput)
-                                        };
-                                        cx.notify();
+                                        this.toggle_picker(OpenPicker::SystemInput, cx);
                                     })),
                             ),
                     )
@@ -1347,14 +1545,7 @@ impl SoundMixView {
                                     .ghost()
                                     .label(format!("{sys_name} ▾"))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_picker = if this.open_picker
-                                            == Some(OpenPicker::SystemAlert)
-                                        {
-                                            None
-                                        } else {
-                                            Some(OpenPicker::SystemAlert)
-                                        };
-                                        cx.notify();
+                                        this.toggle_picker(OpenPicker::SystemAlert, cx);
                                     })),
                             ),
                     )
@@ -1707,6 +1898,163 @@ impl SoundMixView {
                                     .items_center()
                                     .justify_center()
                                     .child(Slider::new(&entry.slider).vertical().h(px(74.0))),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(EQ_LABELS[b_idx]),
+                            )
+                    })),
+            )
+    }
+
+    fn render_device_eq_drawer(
+        &self,
+        device_name: &str,
+        drawer: &DeviceEqDrawerState,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let bg = theme.background;
+        let border = theme.border;
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let accent = theme.accent;
+        let accent_fg = theme.accent_foreground;
+
+        let uid = drawer.device_uid.clone();
+        let cfg = self.snapshot.config.device_eq_for(&uid);
+        let eq_enabled = cfg.enabled;
+        let active_preset = cfg.preset.as_deref();
+        let custom_presets = &self.snapshot.config.custom_eq_presets;
+
+        let u_toggle = uid.clone();
+        let u_flat = uid.clone();
+
+        v_flex()
+            .mt_1()
+            .p_2()
+            .rounded_md()
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .gap_1p5()
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(
+                        Switch::new("dev-eq-toggle")
+                            .small()
+                            .checked(eq_enabled)
+                            .label(format!("Device EQ · {device_name}"))
+                            .on_change(cx.listener(move |this, checked: &bool, _, _| {
+                                this.engine.send(EngineCommand::SetDeviceEqEnabled {
+                                    uid: u_toggle.clone(),
+                                    enabled: *checked,
+                                });
+                            })),
+                    )
+                    .child(
+                        Button::new("dev-eq-flat")
+                            .xsmall()
+                            .ghost()
+                            .label("Flat")
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                this.engine.send(EngineCommand::ResetDeviceEq {
+                                    uid: u_flat.clone(),
+                                });
+                            })),
+                    ),
+            )
+            // Built-in presets
+            .child(
+                h_flex().flex_wrap().gap_1().children(
+                    EQ_PRESETS
+                        .iter()
+                        .filter(|p| p.id != "flat")
+                        .map(|preset| {
+                            let is_selected = active_preset == Some(preset.id);
+                            let u_p = uid.clone();
+                            let pid = preset.id.to_owned();
+                            div()
+                                .id(SharedString::from(format!("dev-eq-preset-{pid}")))
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_xs()
+                                .border_1()
+                                .border_color(if is_selected { accent } else { border })
+                                .when(is_selected, |d| d.bg(accent).text_color(accent_fg))
+                                .when(!is_selected, |d| d.text_color(fg))
+                                .child(compact_preset_label(preset.id, preset.name))
+                                .on_click(cx.listener(move |this, _, _, _| {
+                                    this.engine.send(EngineCommand::ApplyDeviceEqPreset {
+                                        uid: u_p.clone(),
+                                        preset_id: pid.clone(),
+                                    });
+                                }))
+                        }),
+                ),
+            )
+            // Custom user presets
+            .when(!custom_presets.is_empty(), |el| {
+                el.child(
+                    h_flex().flex_wrap().gap_1().children(custom_presets.iter().map(
+                        |preset| {
+                            let is_selected = active_preset == Some(preset.id.as_str());
+                            let u_p = uid.clone();
+                            let pid = preset.id.clone();
+                            div()
+                                .id(SharedString::from(format!(
+                                    "dev-eq-custom-{}",
+                                    preset.id
+                                )))
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_xs()
+                                .border_1()
+                                .border_color(if is_selected { accent } else { border })
+                                .when(is_selected, |d| d.bg(accent).text_color(accent_fg))
+                                .when(!is_selected, |d| d.text_color(fg))
+                                .child(preset.name.clone())
+                                .on_click(cx.listener(move |this, _, _, _| {
+                                    this.engine.send(EngineCommand::ApplyDeviceEqPreset {
+                                        uid: u_p.clone(),
+                                        preset_id: pid.clone(),
+                                    });
+                                }))
+                        },
+                    )),
+                )
+            })
+            // 10 vertical band sliders
+            .child(
+                h_flex()
+                    .items_end()
+                    .justify_between()
+                    .gap_0p5()
+                    .pt_1()
+                    .children(drawer.bands.iter().enumerate().map(|(b_idx, entry)| {
+                        let db_txt = format_eq_db(entry.last_synced);
+                        v_flex()
+                            .items_center()
+                            .flex_1()
+                            .gap_0p5()
+                            .child(div().text_xs().text_color(muted).child(db_txt))
+                            .child(
+                                div()
+                                    .w(px(22.0))
+                                    .h(px(66.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(Slider::new(&entry.slider).vertical().h(px(66.0))),
                             )
                             .child(
                                 div()
@@ -2096,14 +2444,7 @@ impl SoundMixView {
                                 .ghost()
                                 .label(format!("{route_label} ▾"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_picker = if this.open_picker.as_ref()
-                                        == Some(&k_route)
-                                    {
-                                        None
-                                    } else {
-                                        Some(k_route.clone())
-                                    };
-                                    cx.notify();
+                                    this.toggle_picker(k_route.clone(), cx);
                                 })),
                         ),
                 )
@@ -2414,6 +2755,7 @@ impl SoundMixView {
         let pill_id = match slot {
             HotkeySlot::Popover => "hk-record-popover",
             HotkeySlot::Mute => "hk-record-mute",
+            HotkeySlot::MicMute => "hk-record-mic-mute",
         };
         let pill_text = if is_recording {
             "Press shortcut…".to_owned()
@@ -2459,6 +2801,328 @@ impl SoundMixView {
                         }
                     })),
             )
+    }
+
+    fn render_device_priority_list(
+        &self,
+        is_input: bool,
+        auto_switch: bool,
+        priority_uids: &[String],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let border = theme.border;
+        let secondary = theme.secondary;
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+
+        let scope = if is_input { "in" } else { "out" };
+        let switch_label = if is_input {
+            "Auto-switch Input by priority"
+        } else {
+            "Auto-switch Output by priority"
+        };
+        let live_devices: Vec<&AudioDeviceInfo> = self
+            .snapshot
+            .devices
+            .iter()
+            .filter(|d| {
+                d.is_alive
+                    && if is_input {
+                        d.input_channels > 0 && d.can_be_default_input
+                    } else {
+                        d.output_channels > 0 && d.can_be_default_output
+                    }
+            })
+            .collect();
+        let live_map: HashMap<&str, &str> = live_devices
+            .iter()
+            .map(|d| (d.uid.as_str(), d.name.as_str()))
+            .collect();
+        let addable: Vec<(String, String)> = live_devices
+            .iter()
+            .filter(|d| !priority_uids.iter().any(|u| u == &d.uid))
+            .map(|d| (d.uid.clone(), d.name.clone()))
+            .collect();
+
+        let total = priority_uids.len();
+
+        v_flex()
+            .gap_1p5()
+            .child(
+                Switch::new(SharedString::from(format!("sw-autoswitch-{scope}")))
+                    .small()
+                    .checked(auto_switch)
+                    .label(switch_label)
+                    .on_change(cx.listener(move |this, checked: &bool, _, _| {
+                        this.engine.send(EngineCommand::SetDeviceAutoSwitch {
+                            is_input,
+                            enabled: *checked,
+                        });
+                    })),
+            )
+            .when(!priority_uids.is_empty(), |el| {
+                el.child(
+                    v_flex()
+                        .gap_1()
+                        .children(priority_uids.iter().enumerate().map(|(idx, uid)| {
+                            let is_live = live_map.contains_key(uid.as_str());
+                            let display_name = live_map
+                                .get(uid.as_str())
+                                .copied()
+                                .or_else(|| {
+                                    self.snapshot
+                                        .config
+                                        .known_device_names
+                                        .get(uid)
+                                        .map(String::as_str)
+                                })
+                                .unwrap_or(uid.as_str())
+                                .to_owned();
+                            let uid_key = uid.clone();
+
+                            h_flex()
+                                .id(SharedString::from(format!("prio-{scope}-{uid_key}")))
+                                .items_center()
+                                .justify_between()
+                                .gap_1()
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(border)
+                                .bg(secondary)
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(format!("#{}", idx + 1)),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(if is_live { fg } else { muted })
+                                                .child(if is_live {
+                                                    display_name
+                                                } else {
+                                                    format!("{display_name} (Offline)")
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .gap_0p5()
+                                        .when(idx > 0, |btns| {
+                                            let uid_up = uid_key.clone();
+                                            btns.child(
+                                                Button::new(SharedString::from(format!(
+                                                    "prio-up-{scope}-{uid_up}"
+                                                )))
+                                                .xsmall()
+                                                .ghost()
+                                                .label("↑")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let list = if is_input {
+                                                        &mut this
+                                                            .snapshot
+                                                            .config
+                                                            .device_priority
+                                                            .input_priority_uids
+                                                    } else {
+                                                        &mut this
+                                                            .snapshot
+                                                            .config
+                                                            .device_priority
+                                                            .output_priority_uids
+                                                    };
+                                                    if let Some(pos) =
+                                                        list.iter().position(|u| u == &uid_up)
+                                                        && pos > 0
+                                                    {
+                                                        list.swap(pos - 1, pos);
+                                                        cx.notify();
+                                                    }
+                                                    this.engine.send(
+                                                        EngineCommand::EditDevicePriority {
+                                                            is_input,
+                                                            edit: DevicePriorityEdit::MoveUp(
+                                                                uid_up.clone(),
+                                                            ),
+                                                        },
+                                                    );
+                                                })),
+                                            )
+                                        })
+                                        .when(idx + 1 < total, |btns| {
+                                            let uid_dn = uid_key.clone();
+                                            btns.child(
+                                                Button::new(SharedString::from(format!(
+                                                    "prio-dn-{scope}-{uid_dn}"
+                                                )))
+                                                .xsmall()
+                                                .ghost()
+                                                .label("↓")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let list = if is_input {
+                                                        &mut this
+                                                            .snapshot
+                                                            .config
+                                                            .device_priority
+                                                            .input_priority_uids
+                                                    } else {
+                                                        &mut this
+                                                            .snapshot
+                                                            .config
+                                                            .device_priority
+                                                            .output_priority_uids
+                                                    };
+                                                    if let Some(pos) =
+                                                        list.iter().position(|u| u == &uid_dn)
+                                                        && pos + 1 < list.len()
+                                                    {
+                                                        list.swap(pos, pos + 1);
+                                                        cx.notify();
+                                                    }
+                                                    this.engine.send(
+                                                        EngineCommand::EditDevicePriority {
+                                                            is_input,
+                                                            edit: DevicePriorityEdit::MoveDown(
+                                                                uid_dn.clone(),
+                                                            ),
+                                                        },
+                                                    );
+                                                })),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "prio-rm-{scope}-{uid_key}"
+                                            )))
+                                            .xsmall()
+                                            .ghost()
+                                            .label("×")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let list = if is_input {
+                                                    &mut this
+                                                        .snapshot
+                                                        .config
+                                                        .device_priority
+                                                        .input_priority_uids
+                                                } else {
+                                                    &mut this
+                                                        .snapshot
+                                                        .config
+                                                        .device_priority
+                                                        .output_priority_uids
+                                                };
+                                                list.retain(|u| u != &uid_key);
+                                                this.engine.send(
+                                                    EngineCommand::EditDevicePriority {
+                                                        is_input,
+                                                        edit: DevicePriorityEdit::Remove(
+                                                            uid_key.clone(),
+                                                        ),
+                                                    },
+                                                );
+                                                cx.notify();
+                                            })),
+                                        ),
+                                )
+                        })),
+                )
+            })
+            .when(!addable.is_empty(), |el| {
+                el.child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .children(addable.into_iter().map(|(uid, name)| {
+                            let uid_add = uid.clone();
+                            div()
+                                .id(SharedString::from(format!("prio-add-{scope}-{uid}")))
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(border)
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(format!("+ {name}"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let list = if is_input {
+                                        &mut this
+                                            .snapshot
+                                            .config
+                                            .device_priority
+                                            .input_priority_uids
+                                    } else {
+                                        &mut this
+                                            .snapshot
+                                            .config
+                                            .device_priority
+                                            .output_priority_uids
+                                    };
+                                    if !list.iter().any(|u| u == &uid_add) {
+                                        list.push(uid_add.clone());
+                                        cx.notify();
+                                    }
+                                    this.engine.send(EngineCommand::EditDevicePriority {
+                                        is_input,
+                                        edit: DevicePriorityEdit::Add(uid_add.clone()),
+                                    });
+                                }))
+                        })),
+                )
+            })
+    }
+
+    fn render_device_priority_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let border = theme.border;
+        let muted = theme.muted_foreground;
+        let prio = &self.snapshot.config.device_priority;
+
+        v_flex()
+            .pt_2()
+            .border_t_1()
+            .border_color(border)
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(muted)
+                    .child("DEVICE AUTO-SWITCH PRIORITY"),
+            )
+            .child(div().text_xs().text_color(muted).child(
+                "Automatically switch on connect/disconnect without overriding manual picks.",
+            ))
+            .child(self.render_device_priority_list(
+                false,
+                prio.output_auto_switch,
+                &prio.output_priority_uids,
+                cx,
+            ))
+            .child(self.render_device_priority_list(
+                true,
+                prio.input_auto_switch,
+                &prio.input_priority_uids,
+                cx,
+            ))
     }
 
     fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2593,6 +3257,7 @@ impl SoundMixView {
                                     *checked,
                                     this.snapshot.config.popover_hotkey,
                                     this.snapshot.config.mute_hotkey,
+                                    this.snapshot.config.mic_mute_hotkey,
                                 );
                                 this.engine
                                     .send(EngineCommand::SetGlobalHotkeysEnabled(*checked));
@@ -2601,7 +3266,9 @@ impl SoundMixView {
                     )
                     .when(
                         self.snapshot.config.popover_hotkey != HotkeyBinding::default_popover()
-                            || self.snapshot.config.mute_hotkey != HotkeyBinding::default_mute(),
+                            || self.snapshot.config.mute_hotkey != HotkeyBinding::default_mute()
+                            || self.snapshot.config.mic_mute_hotkey
+                                != HotkeyBinding::default_mic_mute(),
                         |el| {
                             el.child(
                                 Button::new("hk-reset-btn")
@@ -2612,13 +3279,16 @@ impl SoundMixView {
                                         this.stop_hotkey_recording(cx);
                                         let def_pop = HotkeyBinding::default_popover();
                                         let def_mute = HotkeyBinding::default_mute();
+                                        let def_mic = HotkeyBinding::default_mic_mute();
                                         this.snapshot.config.popover_hotkey = def_pop;
                                         this.snapshot.config.mute_hotkey = def_mute;
+                                        this.snapshot.config.mic_mute_hotkey = def_mic;
                                         crate::apply_hotkeys_now(
                                             cx,
                                             this.snapshot.config.global_hotkeys_enabled,
                                             def_pop,
                                             def_mute,
+                                            def_mic,
                                         );
                                         this.engine.send(EngineCommand::ResetHotkeysToDefault);
                                         cx.notify();
@@ -2641,6 +3311,12 @@ impl SoundMixView {
                         "Toggle Output Mute",
                         HotkeySlot::Mute,
                         self.snapshot.config.mute_hotkey,
+                        cx,
+                    ))
+                    .child(self.render_hotkey_row(
+                        "Toggle Mic Mute",
+                        HotkeySlot::MicMute,
+                        self.snapshot.config.mic_mute_hotkey,
                         cx,
                     )),
             )
@@ -2711,6 +3387,8 @@ impl SoundMixView {
             })
             .children(group_rows)
             .children(editor_el)
+            // Output & Input Device Priority Auto-Switching
+            .child(self.render_device_priority_section(cx))
             // Device visibility (hide noisy virtual devices from quick-switcher pickers)
             .child(
                 div()
@@ -3126,14 +3804,12 @@ impl Render for SoundMixView {
             });
 
             v_flex()
+                .id("apps-scroll")
                 .flex_1()
-                .overflow_hidden()
+                .overflow_y_scroll()
                 .child(sys_section)
                 .child(
                     v_flex()
-                        .id("apps-scroll")
-                        .flex_1()
-                        .overflow_y_scroll()
                         .px_3()
                         .py_2()
                         .gap_2()
@@ -3259,12 +3935,31 @@ impl Render for SoundMixView {
                     }
                     let other_conflict = match slot {
                         HotkeySlot::Popover => {
-                            (this.snapshot.config.mute_hotkey == candidate)
-                                .then_some("Toggle Output Mute")
+                            if this.snapshot.config.mute_hotkey == candidate {
+                                Some("Toggle Output Mute")
+                            } else if this.snapshot.config.mic_mute_hotkey == candidate {
+                                Some("Toggle Mic Mute")
+                            } else {
+                                None
+                            }
                         }
                         HotkeySlot::Mute => {
-                            (this.snapshot.config.popover_hotkey == candidate)
-                                .then_some("Toggle Popover")
+                            if this.snapshot.config.popover_hotkey == candidate {
+                                Some("Toggle Popover")
+                            } else if this.snapshot.config.mic_mute_hotkey == candidate {
+                                Some("Toggle Mic Mute")
+                            } else {
+                                None
+                            }
+                        }
+                        HotkeySlot::MicMute => {
+                            if this.snapshot.config.popover_hotkey == candidate {
+                                Some("Toggle Popover")
+                            } else if this.snapshot.config.mute_hotkey == candidate {
+                                Some("Toggle Output Mute")
+                            } else {
+                                None
+                            }
                         }
                     };
                     if let Some(other_name) = other_conflict {
@@ -3277,6 +3972,7 @@ impl Render for SoundMixView {
                     match slot {
                         HotkeySlot::Popover => this.snapshot.config.popover_hotkey = candidate,
                         HotkeySlot::Mute => this.snapshot.config.mute_hotkey = candidate,
+                        HotkeySlot::MicMute => this.snapshot.config.mic_mute_hotkey = candidate,
                     }
                     this.recording_hotkey = None;
                     this.hotkey_record_hint = None;
@@ -3286,6 +3982,7 @@ impl Render for SoundMixView {
                         this.snapshot.config.global_hotkeys_enabled,
                         this.snapshot.config.popover_hotkey,
                         this.snapshot.config.mute_hotkey,
+                        this.snapshot.config.mic_mute_hotkey,
                     );
                     this.engine.send(EngineCommand::SetHotkeyBinding {
                         slot,
@@ -3418,6 +4115,8 @@ mod tests {
                     root_pid: 1,
                     pids: vec![1],
                     process_obj_ids: vec![10],
+                    output_device_ids: Vec::new(),
+                    output_devices_complete: false,
                     is_playing_output: playing,
                     is_capturing_input: capturing,
                     is_user_app: user,

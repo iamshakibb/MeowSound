@@ -100,6 +100,20 @@ impl AudioDeviceInfo {
             && !self.is_soundmix_group()
             && self.transport != TransportKind::Aggregate
     }
+
+    /// True when `ProcessTapSession` can host Per-Device EQ on this output device without
+    /// altering multi-bus channel routing (supports mono/stereo hardware & virtual outputs
+    /// and SoundMix Output Groups, while excluding external macOS Aggregate devices and
+    /// multichannel (>2 ch) studio interfaces whose secondary output buses cannot be
+    /// preserved by a stereo mixdown tap).
+    #[must_use]
+    pub fn supports_device_eq(&self) -> bool {
+        self.output_channels > 0
+            && self.is_alive
+            && !self.is_soundmix_private()
+            && (self.is_soundmix_group()
+                || (self.transport != TransportKind::Aggregate && self.output_channels <= 2))
+    }
 }
 
 // Modern Core Audio property selectors (using PropElement::MAIN = 0).
@@ -389,6 +403,10 @@ pub fn set_device_volume(uid: &str, is_input: bool, volume: f32) -> Result<()> {
 }
 
 /// Reads mute state for the device identified by UID and direction.
+///
+/// For channel-level mute (when MAIN element 0 is absent), requires every active channel
+/// `1..=channel_count` to expose `kAudioDevicePropertyMute` so multichannel interfaces
+/// never falsely report muted while an uninspected channel remains hot.
 pub fn get_device_mute(uid: &str, is_input: bool) -> Result<bool> {
     let dev = resolve_device_by_uid(uid)?;
     let scope = if is_input {
@@ -404,25 +422,29 @@ pub fn get_device_mute(uid: &str, is_input: bool) -> Result<bool> {
         return Ok(m);
     }
 
-    let (c0, c1) = preferred_stereo_channels(dev, scope);
-    let mut any_prop = false;
+    let ch_count = count_channels(dev, scope);
+    if ch_count == 0 {
+        return Err(HalError::MuteUnsupported(uid.to_owned()));
+    }
     let mut all_muted = true;
-    for ch in [c0, c1] {
+    for ch in 1..=ch_count {
         let a = addr(SEL_MUTE, scope, ch);
-        if dev.has_prop(&a)
-            && let Ok(m) = dev.bool_prop(&a)
-        {
-            any_prop = true;
-            all_muted &= m;
+        if !dev.has_prop(&a) {
+            return Err(HalError::MuteUnsupported(uid.to_owned()));
         }
+        let Ok(m) = dev.bool_prop(&a) else {
+            return Err(HalError::MuteUnsupported(uid.to_owned()));
+        };
+        all_muted &= m;
     }
-    if any_prop {
-        return Ok(all_muted);
-    }
-    Err(HalError::MuteUnsupported(uid.to_owned()))
+    Ok(all_muted)
 }
 
 /// Sets mute state for the device identified by UID and direction.
+///
+/// For channel-level mute (when MAIN element 0 is absent/read-only), verifies every active
+/// channel `1..=channel_count` is settable before mutating so multichannel inputs are never
+/// partially muted.
 pub fn set_device_mute(uid: &str, is_input: bool, muted: bool) -> Result<()> {
     let dev = resolve_device_by_uid(uid)?;
     let scope = if is_input {
@@ -439,20 +461,22 @@ pub fn set_device_mute(uid: &str, is_input: bool, muted: bool) -> Result<()> {
         return Ok(());
     }
 
-    let (c0, c1) = preferred_stereo_channels(dev, scope);
-    let mut set_any = false;
-    for ch in [c0, c1] {
+    let ch_count = count_channels(dev, scope);
+    if ch_count == 0 {
+        return Err(HalError::MuteUnsupported(uid.to_owned()));
+    }
+    for ch in 1..=ch_count {
         let a = addr(SEL_MUTE, scope, ch);
-        if dev.has_prop(&a) && dev.is_prop_settable(&a).unwrap_or(false) {
-            dev.set_prop(&a, &val)
-                .map_err(|e| HalError::from_status(e.0.get(), "set_channel_mute"))?;
-            set_any = true;
+        if !dev.has_prop(&a) || !dev.is_prop_settable(&a).unwrap_or(false) {
+            return Err(HalError::MuteUnsupported(uid.to_owned()));
         }
     }
-    if set_any {
-        return Ok(());
+    for ch in 1..=ch_count {
+        let a = addr(SEL_MUTE, scope, ch);
+        dev.set_prop(&a, &val)
+            .map_err(|e| HalError::from_status(e.0.get(), "set_channel_mute"))?;
     }
-    Err(HalError::MuteUnsupported(uid.to_owned()))
+    Ok(())
 }
 
 // CoreFoundation preferences FFI for macOS System Alert / Sound Effects volume

@@ -332,6 +332,7 @@ impl AppRule {
 pub enum HotkeySlot {
     Popover,
     Mute,
+    MicMute,
 }
 
 /// Persistent macOS global keyboard shortcut binding (Carbon ANSI virtual keycode + modifiers).
@@ -367,6 +368,18 @@ impl HotkeyBinding {
     pub const fn default_mute() -> Self {
         Self {
             key_code: 0x2E, // kVK_ANSI_M
+            command: true,
+            option: true,
+            control: true,
+            shift: false,
+        }
+    }
+
+    /// Default global shortcut to toggle default microphone mute: `⌃⌥⌘I`.
+    #[must_use]
+    pub const fn default_mic_mute() -> Self {
+        Self {
+            key_code: 0x22, // kVK_ANSI_I
             command: true,
             option: true,
             control: true,
@@ -581,6 +594,62 @@ pub const fn hotkey_label_for_code(key_code: u32) -> Option<&'static str> {
     }
 }
 
+/// Per-output-device 10-band EQ profile (headphone/speaker EQ) persisted by stable `DeviceUID`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeviceEqConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default = "default_eq_bands")]
+    pub bands_db: [f32; EQ_BAND_COUNT],
+}
+
+impl Default for DeviceEqConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preset: None,
+            bands_db: [0.0; EQ_BAND_COUNT],
+        }
+    }
+}
+
+impl DeviceEqConfig {
+    pub fn sanitize(&mut self) {
+        sanitize_eq_bands(&mut self.bands_db);
+    }
+
+    #[must_use]
+    pub fn has_active_eq(&self) -> bool {
+        self.enabled && eq_bands_are_active(&self.bands_db)
+    }
+}
+
+/// Opt-in ordered priority lists for automatic Output and Input device switching on plug/unplug.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevicePriorityConfig {
+    #[serde(default)]
+    pub output_auto_switch: bool,
+    #[serde(default)]
+    pub output_priority_uids: Vec<String>,
+    #[serde(default)]
+    pub input_auto_switch: bool,
+    #[serde(default)]
+    pub input_priority_uids: Vec<String>,
+}
+
+impl DevicePriorityConfig {
+    pub fn sanitize(&mut self) {
+        let mut seen_out = HashSet::new();
+        self.output_priority_uids
+            .retain(|u| !u.trim().is_empty() && seen_out.insert(u.clone()));
+        let mut seen_in = HashSet::new();
+        self.input_priority_uids
+            .retain(|u| !u.trim().is_empty() && seen_in.insert(u.clone()));
+    }
+}
+
 /// Top-level persisted SoundMix configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SoundMixConfig {
@@ -599,8 +668,20 @@ pub struct SoundMixConfig {
     /// Global shortcut to toggle default output mute (default: `⌃⌥⌘M`).
     #[serde(default = "HotkeyBinding::default_mute")]
     pub mute_hotkey: HotkeyBinding,
+    /// Global shortcut to toggle default microphone mute (default: `⌃⌥⌘I`).
+    #[serde(default = "HotkeyBinding::default_mic_mute")]
+    pub mic_mute_hotkey: HotkeyBinding,
     #[serde(default)]
     pub apps: BTreeMap<String, AppRule>,
+    /// Per-output-device 10-band EQ profiles keyed by stable `DeviceUID`.
+    #[serde(default)]
+    pub device_eq: BTreeMap<String, DeviceEqConfig>,
+    /// Opt-in priority lists for automatic output/input device switching on connect/disconnect.
+    #[serde(default)]
+    pub device_priority: DevicePriorityConfig,
+    /// Cached friendly names for previously seen devices so offline prioritized devices stay readable.
+    #[serde(default)]
+    pub known_device_names: BTreeMap<String, String>,
     #[serde(default)]
     pub output_groups: Vec<OutputGroupConfig>,
     /// User-saved custom 10-band EQ presets shared across all apps.
@@ -631,7 +712,11 @@ impl Default for SoundMixConfig {
             global_hotkeys_enabled: true,
             popover_hotkey: HotkeyBinding::default_popover(),
             mute_hotkey: HotkeyBinding::default_mute(),
+            mic_mute_hotkey: HotkeyBinding::default_mic_mute(),
             apps: BTreeMap::new(),
+            device_eq: BTreeMap::new(),
+            device_priority: DevicePriorityConfig::default(),
+            known_device_names: BTreeMap::new(),
             output_groups: Vec::new(),
             custom_eq_presets: Vec::new(),
             hidden_device_uids: Vec::new(),
@@ -763,24 +848,53 @@ impl SoundMixConfig {
                         && seen_pinned.insert(canonical_app_key(&p.app_key))
                 });
                 cfg.pinned_apps.truncate(MAX_PINNED_APPS);
+                for dev_eq in cfg.device_eq.values_mut() {
+                    dev_eq.sanitize();
+                    let Some(ref pid) = dev_eq.preset else {
+                        continue;
+                    };
+                    let bands_match = |bands: &[f32; EQ_BAND_COUNT]| {
+                        bands
+                            .iter()
+                            .zip(dev_eq.bands_db.iter())
+                            .all(|(a, b)| (a - b).abs() <= 0.05)
+                    };
+                    let mut candidates: Vec<String> = Vec::new();
+                    if let Some(builtin) = find_eq_preset(pid)
+                        && bands_match(&builtin.gains_db)
+                    {
+                        candidates.push(builtin.id.to_owned());
+                    }
+                    for (orig_id, final_id, gains) in &loaded_origins {
+                        if (orig_id == pid || final_id == pid)
+                            && bands_match(gains)
+                            && !candidates.contains(final_id)
+                        {
+                            candidates.push(final_id.clone());
+                        }
+                    }
+                    dev_eq.preset = if candidates.len() == 1 {
+                        Some(candidates.remove(0))
+                    } else {
+                        None
+                    };
+                }
+                cfg.device_eq.retain(|uid, _| !uid.trim().is_empty());
+                cfg.device_priority.sanitize();
+                cfg.known_device_names.retain(|uid, name| {
+                    *name = clean_display_label(name);
+                    !uid.trim().is_empty() && !name.is_empty()
+                });
                 if let Some(ref pref_id) = cfg.preferred_default_output_group_id
                     && !cfg.output_groups.iter().any(|g| &g.id == pref_id)
                 {
                     cfg.preferred_default_output_group_id = None;
                 }
-                if !cfg.popover_hotkey.is_valid() {
-                    cfg.popover_hotkey = HotkeyBinding::default_popover();
-                }
-                if !cfg.mute_hotkey.is_valid() {
-                    cfg.mute_hotkey = HotkeyBinding::default_mute();
-                }
-                if cfg.popover_hotkey == cfg.mute_hotkey {
-                    if cfg.popover_hotkey == HotkeyBinding::default_mute() {
-                        cfg.popover_hotkey = HotkeyBinding::default_popover();
-                    } else {
-                        cfg.mute_hotkey = HotkeyBinding::default_mute();
-                    }
-                }
+                sanitize_hotkeys(
+                    &mut cfg.popover_hotkey,
+                    &mut cfg.mute_hotkey,
+                    &mut cfg.mic_mute_hotkey,
+                );
                 cfg
             }
             Err(err) => {
@@ -854,6 +968,109 @@ impl SoundMixConfig {
             .iter()
             .position(|p| app_keys_match(&p.app_key, app_key))
     }
+
+    #[must_use]
+    pub fn device_eq_for(&self, uid: &str) -> DeviceEqConfig {
+        self.device_eq.get(uid).cloned().unwrap_or_default()
+    }
+}
+
+/// Ensures all three global shortcut slots are valid and pairwise distinct.
+fn sanitize_hotkeys(
+    popover: &mut HotkeyBinding,
+    mute: &mut HotkeyBinding,
+    mic_mute: &mut HotkeyBinding,
+) {
+    let defaults = [
+        HotkeyBinding::default_popover(),
+        HotkeyBinding::default_mute(),
+        HotkeyBinding::default_mic_mute(),
+    ];
+    let pick_unused = |used: &[HotkeyBinding], preferred: HotkeyBinding| {
+        if !used.contains(&preferred) {
+            return preferred;
+        }
+        defaults
+            .into_iter()
+            .find(|cand| !used.contains(cand))
+            .unwrap_or(preferred)
+    };
+    if !popover.is_valid() {
+        *popover = defaults[0];
+    }
+    if !mute.is_valid() || *mute == *popover {
+        *mute = pick_unused(&[*popover], defaults[1]);
+    }
+    if !mic_mute.is_valid() || *mic_mute == *popover || *mic_mute == *mute {
+        *mic_mute = pick_unused(&[*popover, *mute], defaults[2]);
+    }
+}
+
+/// Pure decision function for opt-in Output/Input Device Priority Auto-Switching.
+///
+/// Evaluates hardware connect/disconnect transitions against the pre-transition default
+/// (`prev_default`) while using `current_default` to avoid redundant writes, so manual user
+/// overrides are never fought on idle ticks or unrelated unplugs:
+/// - **Force apply (`force_apply == true`):** switches to the highest-priority live device.
+/// - **Disconnect:** triggers only when `prev_default` or `current_default` disappeared from
+///   `curr_live` (or no default exists), falling back to the highest-priority remaining live device.
+/// - **Connect:** when a prioritized device connects, switches to the highest-priority newly
+///   connected device that outranks the reference default; if macOS unilaterally jumped from a
+///   still-live `prev_default` onto a newly connected lower-priority device, restores `prev_default`.
+#[must_use]
+pub fn pick_auto_switch_target<S: std::hash::BuildHasher>(
+    priority_uids: &[String],
+    prev_live: &HashSet<String, S>,
+    curr_live: &HashSet<String, S>,
+    prev_default: Option<&str>,
+    current_default: Option<&str>,
+    force_apply: bool,
+) -> Option<String> {
+    if priority_uids.is_empty() {
+        return None;
+    }
+    let best_uid = priority_uids
+        .iter()
+        .find(|u| curr_live.contains(u.as_str()))?;
+    if force_apply {
+        return (current_default != Some(best_uid.as_str())).then(|| best_uid.clone());
+    }
+
+    let active_default_disconnected = current_default.is_none_or(|cur| !curr_live.contains(cur))
+        || prev_default.is_some_and(|prev| !curr_live.contains(prev));
+    if active_default_disconnected {
+        return (current_default != Some(best_uid.as_str())).then(|| best_uid.clone());
+    }
+
+    let macos_hopped_to_new = prev_default.is_some_and(|prev| {
+        curr_live.contains(prev)
+            && current_default.is_some_and(|cur| {
+                cur != prev && curr_live.contains(cur) && !prev_live.contains(cur)
+            })
+    });
+    let ref_default = if macos_hopped_to_new {
+        prev_default
+    } else {
+        current_default
+    };
+    let ref_rank = ref_default
+        .and_then(|cur| priority_uids.iter().position(|u| u == cur))
+        .unwrap_or(usize::MAX);
+
+    if let Some((new_rank, new_uid)) = priority_uids
+        .iter()
+        .enumerate()
+        .find(|(_, uid)| curr_live.contains(uid.as_str()) && !prev_live.contains(uid.as_str()))
+        && new_rank < ref_rank
+    {
+        return (current_default != Some(new_uid.as_str())).then(|| new_uid.clone());
+    }
+
+    if macos_hopped_to_new && let Some(prev) = prev_default {
+        return Some(prev.to_owned());
+    }
+
+    None
 }
 
 /// Context needed to decide whether an application should currently hold an active Process Tap.
@@ -866,6 +1083,8 @@ pub struct TapDecisionInput<'a> {
     pub any_active_call_on_mac: bool,
     pub keep_volume_during_calls: bool,
     pub auto_bypass_calls: bool,
+    /// True when the app's resolved destination output device has an active non-flat Device EQ.
+    pub target_device_has_active_eq: bool,
 }
 
 /// Pure decision function for per-app Process Tap activation.
@@ -883,7 +1102,7 @@ pub fn should_tap_app(input: TapDecisionInput<'_>) -> bool {
     if !input.is_playing_output {
         return false;
     }
-    if input.rule.is_modified() {
+    if input.rule.is_modified() || (input.target_device_has_active_eq && input.is_user_app) {
         return true;
     }
     input.keep_volume_during_calls
@@ -909,6 +1128,39 @@ mod tests {
             any_active_call_on_mac: false,
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
+            target_device_has_active_eq: false,
+        }));
+
+        // Playing user app on a device with active Per-Device EQ: DO tap; silent app or background daemon: do NOT tap.
+        assert!(should_tap_app(TapDecisionInput {
+            rule: &default_rule,
+            is_user_app: true,
+            is_playing_output: true,
+            is_active_voice_call: false,
+            any_active_call_on_mac: false,
+            keep_volume_during_calls: false,
+            auto_bypass_calls: true,
+            target_device_has_active_eq: true,
+        }));
+        assert!(!should_tap_app(TapDecisionInput {
+            rule: &default_rule,
+            is_user_app: false,
+            is_playing_output: true,
+            is_active_voice_call: false,
+            any_active_call_on_mac: false,
+            keep_volume_during_calls: false,
+            auto_bypass_calls: false,
+            target_device_has_active_eq: true,
+        }));
+        assert!(!should_tap_app(TapDecisionInput {
+            rule: &default_rule,
+            is_user_app: true,
+            is_playing_output: false,
+            is_active_voice_call: false,
+            any_active_call_on_mac: false,
+            keep_volume_during_calls: false,
+            auto_bypass_calls: true,
+            target_device_has_active_eq: true,
         }));
 
         // Normal playback at 100%, active call elsewhere: DO tap user app so it stays un-ducked.
@@ -920,6 +1172,7 @@ mod tests {
             any_active_call_on_mac: true,
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
+            target_device_has_active_eq: false,
         }));
 
         // Background daemon during a call: do NOT tap via un-duck rule.
@@ -931,6 +1184,7 @@ mod tests {
             any_active_call_on_mac: true,
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
+            target_device_has_active_eq: false,
         }));
 
         // Call app itself with untouched rule and auto_bypass_calls OFF: still do NOT tap via un-duck rule.
@@ -942,6 +1196,7 @@ mod tests {
             any_active_call_on_mac: true,
             keep_volume_during_calls: true,
             auto_bypass_calls: false,
+            target_device_has_active_eq: false,
         }));
 
         // Modified gain-only rule: bypassed on active call, lazy when idle, active when playing.
@@ -957,6 +1212,7 @@ mod tests {
             any_active_call_on_mac: true,
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
+            target_device_has_active_eq: false,
         }));
         assert!(!should_tap_app(TapDecisionInput {
             rule: &modified,
@@ -966,6 +1222,7 @@ mod tests {
             any_active_call_on_mac: false,
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
+            target_device_has_active_eq: false,
         }));
         assert!(should_tap_app(TapDecisionInput {
             rule: &modified,
@@ -975,6 +1232,7 @@ mod tests {
             any_active_call_on_mac: false,
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
+            target_device_has_active_eq: false,
         }));
 
         // Explicit mute or explicit output route pre-arms even while idle.
@@ -990,6 +1248,7 @@ mod tests {
             any_active_call_on_mac: false,
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
+            target_device_has_active_eq: false,
         }));
         let routed_rule = AppRule {
             output_uid: Some("BuiltInSpeakerDevice".into()),
@@ -1003,9 +1262,10 @@ mod tests {
             any_active_call_on_mac: false,
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
+            target_device_has_active_eq: false,
         }));
 
-        // Ignored app: NEVER tap even with custom output, EQ, or active call.
+        // Ignored app: NEVER tap even with custom output, EQ, device EQ, or active call.
         let ignored = AppRule {
             volume: 0.2,
             output_uid: Some("BuiltInSpeakerDevice".into()),
@@ -1022,6 +1282,7 @@ mod tests {
             any_active_call_on_mac: true,
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
+            target_device_has_active_eq: true,
         }));
 
         // EQ enabled but flat (0 dB): untouched, do NOT tap.
@@ -1039,6 +1300,7 @@ mod tests {
             any_active_call_on_mac: false,
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
+            target_device_has_active_eq: false,
         }));
 
         // Balance or mono downmix activates lazily when playing and respects call bypass.
@@ -1055,6 +1317,7 @@ mod tests {
             any_active_call_on_mac: false,
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
+            target_device_has_active_eq: false,
         }));
         assert!(!should_tap_app(TapDecisionInput {
             rule: &panned,
@@ -1064,6 +1327,7 @@ mod tests {
             any_active_call_on_mac: false,
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
+            target_device_has_active_eq: false,
         }));
         let mono_only = AppRule {
             mono_downmix: true,
@@ -1078,6 +1342,7 @@ mod tests {
             any_active_call_on_mac: false,
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
+            target_device_has_active_eq: false,
         }));
 
         // Non-flat EQ activates lazily when playing and respects call bypass.
@@ -1096,6 +1361,7 @@ mod tests {
             any_active_call_on_mac: false,
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
+            target_device_has_active_eq: false,
         }));
         assert!(!should_tap_app(TapDecisionInput {
             rule: &bass_eq,
@@ -1105,6 +1371,7 @@ mod tests {
             any_active_call_on_mac: false,
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
+            target_device_has_active_eq: false,
         }));
         assert!(!should_tap_app(TapDecisionInput {
             rule: &bass_eq,
@@ -1114,6 +1381,7 @@ mod tests {
             any_active_call_on_mac: true,
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
+            target_device_has_active_eq: false,
         }));
     }
 
@@ -1415,6 +1683,123 @@ shift = false
         let hk_loaded = SoundMixConfig::load_from(&path);
         assert_eq!(hk_loaded.popover_hotkey.format_display(), "⌘S");
         assert_eq!(hk_loaded.mute_hotkey, HotkeyBinding::default_mute());
+        assert_eq!(hk_loaded.mic_mute_hotkey, HotkeyBinding::default_mic_mute());
+        assert_eq!(HotkeyBinding::default_mic_mute().format_display(), "⌃⌥⌘I");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn device_priority_auto_switch_respects_manual_overrides_and_transitions() {
+        let prio = vec![
+            "usb-dac".to_owned(),
+            "airpods".to_owned(),
+            "speakers".to_owned(),
+            "hdmi".to_owned(),
+        ];
+        let set = |xs: &[&str]| -> HashSet<String> { xs.iter().map(|s| (*s).to_owned()).collect() };
+
+        // 1. User manually chose speakers while airpods were already connected -> NO fight on steady tick.
+        assert_eq!(
+            pick_auto_switch_target(
+                &prio,
+                &set(&["airpods", "speakers"]),
+                &set(&["airpods", "speakers"]),
+                Some("speakers"),
+                Some("speakers"),
+                false,
+            ),
+            None
+        );
+
+        // 2. Unused lower-priority hdmi unplugs while user is manually on speakers -> MUST NOT yank to airpods!
+        assert_eq!(
+            pick_auto_switch_target(
+                &prio,
+                &set(&["airpods", "speakers", "hdmi"]),
+                &set(&["airpods", "speakers"]),
+                Some("speakers"),
+                Some("speakers"),
+                false,
+            ),
+            None
+        );
+
+        // 3. User manually chose speakers while usb-dac was already live, then plugs in airpods -> switches to airpods (not usb-dac).
+        assert_eq!(
+            pick_auto_switch_target(
+                &prio,
+                &set(&["usb-dac", "speakers"]),
+                &set(&["usb-dac", "airpods", "speakers"]),
+                Some("speakers"),
+                Some("speakers"),
+                false,
+            ),
+            Some("airpods".to_owned())
+        );
+
+        // 4. Higher-priority usb-dac plugs in -> switches to usb-dac.
+        assert_eq!(
+            pick_auto_switch_target(
+                &prio,
+                &set(&["airpods", "speakers"]),
+                &set(&["usb-dac", "airpods", "speakers"]),
+                Some("airpods"),
+                Some("airpods"),
+                false,
+            ),
+            Some("usb-dac".to_owned())
+        );
+
+        // 5. Lower-priority speakers appear and macOS unilaterally hops off airpods onto speakers -> restores airpods!
+        assert_eq!(
+            pick_auto_switch_target(
+                &prio,
+                &set(&["airpods"]),
+                &set(&["airpods", "speakers"]),
+                Some("airpods"),
+                Some("speakers"),
+                false,
+            ),
+            Some("airpods".to_owned())
+        );
+
+        // 6. Active unlisted USB output unplugs and macOS falls back to speakers while airpods are live -> picks airpods.
+        assert_eq!(
+            pick_auto_switch_target(
+                &prio,
+                &set(&["unlisted-usb", "airpods", "speakers"]),
+                &set(&["airpods", "speakers"]),
+                Some("unlisted-usb"),
+                Some("speakers"),
+                false,
+            ),
+            Some("airpods".to_owned())
+        );
+
+        // 7. usb-dac unplugs and macOS jumps to unprioritized virtual device -> picks airpods.
+        assert_eq!(
+            pick_auto_switch_target(
+                &prio,
+                &set(&["usb-dac", "airpods", "speakers", "teams-virtual"]),
+                &set(&["airpods", "speakers", "teams-virtual"]),
+                Some("usb-dac"),
+                Some("teams-virtual"),
+                false,
+            ),
+            Some("airpods".to_owned())
+        );
+
+        // 8. force_apply (user enabled auto-switch or changed top live device) -> picks best live immediately.
+        assert_eq!(
+            pick_auto_switch_target(
+                &prio,
+                &set(&["airpods", "speakers"]),
+                &set(&["airpods", "speakers"]),
+                Some("speakers"),
+                Some("speakers"),
+                true,
+            ),
+            Some("airpods".to_owned())
+        );
     }
 }

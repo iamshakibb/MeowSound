@@ -13,7 +13,8 @@ pub mod processor;
 
 pub use eq::{
     AtomicEqParams, EQ_BAND_COUNT, EQ_FREQUENCIES_HZ, EQ_LABELS, EQ_MAX_DB, EQ_MIN_DB, EQ_PRESETS,
-    EqPreset, GraphicEq, eq_bands_are_active, find_eq_preset, sanitize_band_db, sanitize_eq_bands,
+    EqPreset, GraphicEq, combine_eq_bands, eq_bands_are_active, find_eq_preset, sanitize_band_db,
+    sanitize_eq_bands,
 };
 pub use gain::{
     AtomicGainParams, GainSmoother, MAX_BALANCE, MAX_BOOST_GAIN, MIN_BALANCE, MIN_GAIN,

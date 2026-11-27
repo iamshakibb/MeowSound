@@ -35,6 +35,7 @@ pub enum TrayEvent {
     TogglePopover { anchor_x: f64, anchor_y: f64 },
     ShowPopover { anchor_x: f64, anchor_y: f64 },
     ToggleOutputMute,
+    ToggleInputMute,
     Quit,
 }
 
@@ -134,6 +135,11 @@ define_class!(
             let _ = self.ivars().tx.try_send(TrayEvent::ToggleOutputMute);
         }
 
+        #[unsafe(method(onMenuToggleMicMute:))]
+        fn on_menu_toggle_mic_mute(&self, _sender: &NSMenuItem) {
+            let _ = self.ivars().tx.try_send(TrayEvent::ToggleInputMute);
+        }
+
         #[unsafe(method(onMenuSoundSettings:))]
         fn on_menu_sound_settings(&self, _sender: &NSMenuItem) {
             open_system_pane(SystemPane::SoundSettings);
@@ -177,6 +183,7 @@ impl TrayTarget {
 
         add_item("Open SoundMix", sel!(onMenuOpen:));
         add_item("Toggle Output Mute", sel!(onMenuToggleMute:));
+        add_item("Toggle Microphone Mute", sel!(onMenuToggleMicMute:));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         add_item("Sound Settings…", sel!(onMenuSoundSettings:));
         add_item("Audio MIDI Setup…", sel!(onMenuAudioMidi:));
@@ -238,6 +245,8 @@ pub fn fallback_top_right_anchor() -> (f64, f64) {
 pub enum TrayIconState {
     Normal,
     OutputMuted,
+    MicMuted,
+    BothMuted,
     CallUnDuck,
 }
 
@@ -306,6 +315,14 @@ impl TrayHandle {
                 "speaker.slash.fill",
                 "speaker.slash",
                 "SoundMix — Output Muted",
+            ),
+            TrayIconState::MicMuted => {
+                ("mic.slash.fill", "mic.slash", "SoundMix — Microphone Muted")
+            }
+            TrayIconState::BothMuted => (
+                "mic.slash.fill",
+                "speaker.slash.fill",
+                "SoundMix — Output & Microphone Muted",
             ),
             TrayIconState::CallUnDuck => (
                 "speaker.wave.2.fill",

@@ -112,6 +112,45 @@ pub fn eq_bands_are_active(bands: &[f32; EQ_BAND_COUNT]) -> bool {
     bands.iter().any(|g| g.abs() > FLAT_EPSILON_DB)
 }
 
+/// Combines per-app and per-device 10-band EQ curves into a single effective curve
+/// clamped to `[EQ_MIN_DB, EQ_MAX_DB]`.
+///
+/// Running one combined 10-band biquad chain costs zero extra RT CPU/phase shift while
+/// ensuring per-app EQ and per-device/headphone EQ compose additively and never exceed
+/// safe boost headroom.
+#[must_use]
+pub fn combine_eq_bands(
+    app_enabled: bool,
+    app_bands: &[f32; EQ_BAND_COUNT],
+    dev_enabled: bool,
+    dev_bands: &[f32; EQ_BAND_COUNT],
+) -> (bool, [f32; EQ_BAND_COUNT]) {
+    let app_active = app_enabled && eq_bands_are_active(app_bands);
+    let dev_active = dev_enabled && eq_bands_are_active(dev_bands);
+    match (app_active, dev_active) {
+        (false, false) => (false, [0.0; EQ_BAND_COUNT]),
+        (true, false) => {
+            let mut out = *app_bands;
+            sanitize_eq_bands(&mut out);
+            (true, out)
+        }
+        (false, true) => {
+            let mut out = *dev_bands;
+            sanitize_eq_bands(&mut out);
+            (true, out)
+        }
+        (true, true) => {
+            let mut out = [0.0; EQ_BAND_COUNT];
+            for i in 0..EQ_BAND_COUNT {
+                let a = sanitize_band_db(app_bands[i]);
+                let d = sanitize_band_db(dev_bands[i]);
+                out[i] = sanitize_band_db(a + d);
+            }
+            (eq_bands_are_active(&out), out)
+        }
+    }
+}
+
 /// Lock-free atomic EQ parameters shared between control/UI thread and RT audio callback.
 ///
 /// Uses an odd/even seqlock (`seq` is odd while a single writer is mutating fields and
@@ -634,5 +673,35 @@ mod tests {
         assert_eq!(bands[2], EQ_MIN_DB);
         assert_eq!(bands[3], EQ_MAX_DB);
         assert!(eq_bands_are_active(&bands));
+    }
+
+    #[test]
+    fn combine_eq_bands_sums_clamps_and_cancels_cleanly() {
+        let mut app = [0.0; EQ_BAND_COUNT];
+        app[0] = 8.0;
+        app[3] = 4.0;
+        let mut dev = [0.0; EQ_BAND_COUNT];
+        dev[0] = 7.0; // 8 + 7 = 15 -> clamped to +12
+        dev[3] = -4.0; // 4 - 4 = 0 -> cancels
+        dev[9] = -5.0;
+
+        let (en, combined) = combine_eq_bands(true, &app, true, &dev);
+        assert!(en);
+        assert_eq!(combined[0], EQ_MAX_DB);
+        assert_eq!(combined[3], 0.0);
+        assert_eq!(combined[9], -5.0);
+
+        // Exact inverse curves cancel out to disabled/flat passthrough.
+        let inv_app = [3.0, -2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let inv_dev = [-3.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let (en_cancel, canceled) = combine_eq_bands(true, &inv_app, true, &inv_dev);
+        assert!(!en_cancel);
+        assert_eq!(canceled, [0.0; EQ_BAND_COUNT]);
+
+        // Disabled device EQ passes app EQ unchanged.
+        let (en_app_only, app_only) = combine_eq_bands(true, &app, false, &dev);
+        assert!(en_app_only);
+        assert_eq!(app_only[0], 8.0);
+        assert_eq!(app_only[9], 0.0);
     }
 }

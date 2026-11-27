@@ -140,13 +140,30 @@ fn print_summary() -> Result<()> {
 
 fn cmd_devices(json: bool) -> Result<()> {
     let devices = list_devices()?;
+    let cfg = SoundMixConfig::load_from(&SoundMixConfig::default_path());
     if json {
-        println!("{}", serde_json::to_string_pretty(&devices)?);
+        let enriched: Vec<serde_json::Value> = devices
+            .iter()
+            .map(|d| {
+                let mut val = serde_json::to_value(d).unwrap_or(serde_json::Value::Null);
+                let eq_active = d.supports_device_eq() && cfg.device_eq_for(&d.uid).has_active_eq();
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("device_eq_active".to_owned(), eq_active.into());
+                }
+                val
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&enriched)?);
         return Ok(());
     }
     for d in &devices {
+        let eq_tag = if d.supports_device_eq() && cfg.device_eq_for(&d.uid).has_active_eq() {
+            " | [EQ]"
+        } else {
+            ""
+        };
         println!(
-            "{} | uid={} | {:?} | {:.0}Hz | in={} out={} | id={}",
+            "{} | uid={} | {:?} | {:.0}Hz | in={} out={} | id={}{eq_tag}",
             d.name,
             d.uid,
             d.transport,
@@ -212,6 +229,8 @@ fn cmd_apps(active_only: bool, json: bool) -> Result<()> {
                 root_pid: 0,
                 pids: Vec::new(),
                 process_obj_ids: Vec::new(),
+                output_device_ids: Vec::new(),
+                output_devices_complete: false,
                 is_playing_output: false,
                 is_capturing_input: false,
                 is_user_app: true,

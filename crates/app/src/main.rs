@@ -49,11 +49,17 @@ pub fn set_hotkeys_suspended(cx: &mut App, suspended: bool) {
 }
 
 /// Immediately applies updated global hotkey settings to Carbon without waiting for an engine tick.
-pub fn apply_hotkeys_now(cx: &mut App, enabled: bool, popover: HotkeyBinding, mute: HotkeyBinding) {
+pub fn apply_hotkeys_now(
+    cx: &mut App,
+    enabled: bool,
+    popover: HotkeyBinding,
+    mute: HotkeyBinding,
+    mic_mute: HotkeyBinding,
+) {
     let mut hk_err = None;
     if cx.has_global::<AppGlobals>() {
         let globals = cx.global_mut::<AppGlobals>();
-        globals.hotkeys.sync(enabled, popover, mute);
+        globals.hotkeys.sync(enabled, popover, mute, mic_mute);
         hk_err = globals.hotkeys.last_error().map(str::to_owned);
     }
     if cx.has_global::<HotkeyStatusGlobal>() {
@@ -63,13 +69,21 @@ pub fn apply_hotkeys_now(cx: &mut App, enabled: bool, popover: HotkeyBinding, mu
     }
 }
 
-fn icon_state_from_flags(output_muted: Option<bool>, call_unduck_active: bool) -> TrayIconState {
-    if output_muted.unwrap_or(false) {
-        TrayIconState::OutputMuted
-    } else if call_unduck_active {
-        TrayIconState::CallUnDuck
-    } else {
-        TrayIconState::Normal
+fn icon_state_from_flags(
+    output_muted: Option<bool>,
+    input_muted: Option<bool>,
+    call_unduck_active: bool,
+) -> TrayIconState {
+    match (
+        output_muted.unwrap_or(false),
+        input_muted.unwrap_or(false),
+        call_unduck_active,
+    ) {
+        (true, true, _) => TrayIconState::BothMuted,
+        (false, true, _) => TrayIconState::MicMuted,
+        (true, false, _) => TrayIconState::OutputMuted,
+        (false, false, true) => TrayIconState::CallUnDuck,
+        (false, false, false) => TrayIconState::Normal,
     }
 }
 
@@ -118,6 +132,7 @@ fn main() {
             if let Some(ref mut t) = tray {
                 t.set_status_icon(icon_state_from_flags(
                     init_state.output_muted,
+                    init_state.input_muted,
                     init_state.call_unduck_active,
                 ));
             }
@@ -126,6 +141,7 @@ fn main() {
                 init_state.global_hotkeys_enabled,
                 init_state.popover_hotkey,
                 init_state.mute_hotkey,
+                init_state.mic_mute_hotkey,
             );
             cx.set_global(HotkeyStatusGlobal {
                 enabled: init_state.global_hotkeys_enabled,
@@ -201,6 +217,7 @@ fn main() {
                                 if let Some(ref mut t) = globals.tray {
                                     t.set_status_icon(icon_state_from_flags(
                                         state.output_muted,
+                                        state.input_muted,
                                         state.call_unduck_active,
                                     ));
                                 }
@@ -208,6 +225,7 @@ fn main() {
                                     state.global_hotkeys_enabled,
                                     state.popover_hotkey,
                                     state.mute_hotkey,
+                                    state.mic_mute_hotkey,
                                 );
                                 hk_err = globals.hotkeys.last_error().map(str::to_owned);
                             }
@@ -243,6 +261,11 @@ fn main() {
                                         EngineCommand::ToggleDefaultOutputMuteIfHotkeysEnabled,
                                     );
                                 }
+                                HotKeyAction::ToggleInputMute => {
+                                    client_for_events.send(
+                                        EngineCommand::ToggleDefaultInputMuteIfHotkeysEnabled,
+                                    );
+                                }
                                 HotKeyAction::TogglePopover => {
                                     let (anchor_x, anchor_y) = fallback_top_right_anchor();
                                     toggle_popover(
@@ -258,6 +281,9 @@ fn main() {
                         }
                         UiSignal::Tray(TrayEvent::ToggleOutputMute) => {
                             client_for_events.send(EngineCommand::ToggleDefaultOutputMute);
+                        }
+                        UiSignal::Tray(TrayEvent::ToggleInputMute) => {
+                            client_for_events.send(EngineCommand::ToggleDefaultInputMute);
                         }
                         UiSignal::Tray(TrayEvent::Quit) => {
                             app.quit();

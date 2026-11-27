@@ -7,7 +7,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, select, tick};
-use sound_mix_dsp::{EQ_BAND_COUNT, VuReading, sanitize_balance, sanitize_band_db};
+use sound_mix_dsp::{
+    EQ_BAND_COUNT, VuReading, combine_eq_bands, sanitize_balance, sanitize_band_db,
+};
 use sound_mix_hal::{
     AudioAppInfo, AudioDeviceInfo, CallDuckingGuard, DeviceKind, GROUP_UID_PREFIX, GroupOwnerLock,
     HalEvent, HalListenerGuard, OutputGroupSession, ProcessTapSession, TapInitialDsp,
@@ -21,8 +23,8 @@ use tracing::{debug, info, warn};
 use crate::config::{
     AppRule, CustomEqPreset, HotkeyBinding, HotkeySlot, MAX_PINNED_APPS, OutputGroupConfig,
     PinnedAppConfig, SoundMixConfig, TapDecisionInput, allocate_unique_group_id,
-    allocate_unique_preset_id, app_keys_match, canonical_app_key, is_unpinnable_app_key,
-    is_valid_app_bundle_path, should_tap_app,
+    allocate_unique_preset_id, app_keys_match, canonical_app_key, clean_display_label,
+    is_unpinnable_app_key, is_valid_app_bundle_path, pick_auto_switch_target, should_tap_app,
 };
 
 /// Number of consecutive all-zero buffers (~2s at 48 kHz / 512 frames) across active
@@ -84,6 +86,16 @@ pub struct MixerSnapshot {
     pub config: SoundMixConfig,
 }
 
+/// Atomic UID-based mutation on an Output or Input auto-switch priority list so rapid UI edits
+/// never clobber each other across asynchronous snapshots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DevicePriorityEdit {
+    Add(String),
+    Remove(String),
+    MoveUp(String),
+    MoveDown(String),
+}
+
 /// Commands sent from the UI or CLI to the background engine thread.
 #[derive(Debug, Clone)]
 pub enum EngineCommand {
@@ -106,7 +118,35 @@ pub enum EngineCommand {
     /// Hotkey-triggered mute toggle: checks `config.global_hotkeys_enabled` on the engine
     /// thread so a queued hotkey action can never execute after shortcuts were disabled.
     ToggleDefaultOutputMuteIfHotkeysEnabled,
+    /// Reads live default-input (microphone) mute state directly from HAL and toggles it.
+    ToggleDefaultInputMute,
+    /// Hotkey-triggered microphone mute toggle gated on `config.global_hotkeys_enabled`.
+    ToggleDefaultInputMuteIfHotkeysEnabled,
     SetAlertVolume(f32),
+    SetDeviceEqEnabled {
+        uid: String,
+        enabled: bool,
+    },
+    SetDeviceEqBand {
+        uid: String,
+        band: usize,
+        gain_db: f32,
+    },
+    ApplyDeviceEqPreset {
+        uid: String,
+        preset_id: String,
+    },
+    ResetDeviceEq {
+        uid: String,
+    },
+    SetDeviceAutoSwitch {
+        is_input: bool,
+        enabled: bool,
+    },
+    EditDevicePriority {
+        is_input: bool,
+        edit: DevicePriorityEdit,
+    },
     SetAppVolume {
         app_key: String,
         volume: f32,
@@ -314,10 +354,12 @@ impl std::fmt::Debug for EngineClient {
 pub struct TrayHotkeyState {
     pub revision: u64,
     pub output_muted: Option<bool>,
+    pub input_muted: Option<bool>,
     pub call_unduck_active: bool,
     pub global_hotkeys_enabled: bool,
     pub popover_hotkey: HotkeyBinding,
     pub mute_hotkey: HotkeyBinding,
+    pub mic_mute_hotkey: HotkeyBinding,
 }
 
 impl Default for TrayHotkeyState {
@@ -325,10 +367,12 @@ impl Default for TrayHotkeyState {
         Self {
             revision: 0,
             output_muted: None,
+            input_muted: None,
             call_unduck_active: false,
             global_hotkeys_enabled: true,
             popover_hotkey: HotkeyBinding::default_popover(),
             mute_hotkey: HotkeyBinding::default_mute(),
+            mic_mute_hotkey: HotkeyBinding::default_mic_mute(),
         }
     }
 }
@@ -357,10 +401,12 @@ impl EngineClient {
             |g| TrayHotkeyState {
                 revision: g.revision,
                 output_muted: g.output_muted,
+                input_muted: g.input_muted,
                 call_unduck_active: g.call_unduck_active,
                 global_hotkeys_enabled: g.config.global_hotkeys_enabled,
                 popover_hotkey: g.config.popover_hotkey,
                 mute_hotkey: g.config.mute_hotkey,
+                mic_mute_hotkey: g.config.mic_mute_hotkey,
             },
         )
     }
@@ -420,6 +466,14 @@ struct EngineRunner {
     ever_heard_nonzero_audio: bool,
     last_call_unduck_active: bool,
     last_hw_controls: HardwareControlState,
+    /// Previous live eligible Output/Input UID sets, pre-transition defaults, and pending retries.
+    prev_live_output_uids: HashSet<String>,
+    prev_live_input_uids: HashSet<String>,
+    prev_default_output_uid: Option<String>,
+    prev_default_input_uid: Option<String>,
+    pending_auto_switch_output: Option<String>,
+    pending_auto_switch_input: Option<String>,
+    has_initialized_device_sets: bool,
     listener_guard: Option<HalListenerGuard>,
     hal_rx: Receiver<HalEvent>,
 }
@@ -500,6 +554,13 @@ impl EngineRunner {
             ever_heard_nonzero_audio: false,
             last_call_unduck_active: false,
             last_hw_controls: HardwareControlState::default(),
+            prev_live_output_uids: HashSet::new(),
+            prev_live_input_uids: HashSet::new(),
+            prev_default_output_uid: None,
+            prev_default_input_uid: None,
+            pending_auto_switch_output: None,
+            pending_auto_switch_input: None,
+            has_initialized_device_sets: false,
             listener_guard,
             hal_rx,
         }
@@ -585,6 +646,8 @@ impl EngineRunner {
                     Ok(()) => match kind {
                         DeviceKind::Output => {
                             self.pending_default_output_uid = None;
+                            self.pending_auto_switch_output = None;
+                            self.prev_default_output_uid = Some(uid.clone());
                             let next_pref = is_soundmix_group_uid(&uid)
                                 .then(|| uid.trim_start_matches(GROUP_UID_PREFIX).to_owned());
                             if self.config.preferred_default_output_group_id != next_pref {
@@ -595,7 +658,10 @@ impl EngineRunner {
                         DeviceKind::SystemAlert => {
                             self.pending_default_system_uid = None;
                         }
-                        DeviceKind::Input => {}
+                        DeviceKind::Input => {
+                            self.pending_auto_switch_input = None;
+                            self.prev_default_input_uid = Some(uid.clone());
+                        }
                     },
                     Err(err) => {
                         warn!(?kind, %uid, error = %err, "Failed to set default device");
@@ -644,11 +710,178 @@ impl EngineRunner {
                     self.publish_snapshot();
                 }
             }
+            EngineCommand::ToggleDefaultInputMute => {
+                self.toggle_default_input_mute();
+            }
+            EngineCommand::ToggleDefaultInputMuteIfHotkeysEnabled => {
+                if !self.config.global_hotkeys_enabled {
+                    return;
+                }
+                self.toggle_default_input_mute();
+            }
             EngineCommand::SetAlertVolume(vol) => {
                 if let Err(err) = set_alert_volume(vol) {
                     warn!(error = %err, "Failed to set macOS alert volume");
                 }
                 self.publish_snapshot();
+            }
+            EngineCommand::SetDeviceEqEnabled { uid, enabled } => {
+                if uid.trim().is_empty() || !self.device_supports_eq(&uid) {
+                    return;
+                }
+                self.failed_open.clear();
+                self.stall_rebuilds.clear();
+                self.permission_suspected_denied = false;
+                let entry = self.config.device_eq.entry(uid).or_default();
+                entry.enabled = enabled;
+                self.save_config_now();
+                self.reconcile_taps(&HashSet::new());
+                self.publish_snapshot();
+            }
+            EngineCommand::SetDeviceEqBand { uid, band, gain_db } => {
+                if uid.trim().is_empty() || band >= EQ_BAND_COUNT || !self.device_supports_eq(&uid)
+                {
+                    return;
+                }
+                self.failed_open.clear();
+                self.stall_rebuilds.clear();
+                self.permission_suspected_denied = false;
+                let clean = sanitize_band_db(gain_db);
+                let entry = self.config.device_eq.entry(uid).or_default();
+                entry.bands_db[band] = clean;
+                entry.preset = None;
+                if clean.abs() > 0.05 {
+                    entry.enabled = true;
+                }
+                self.mark_config_dirty();
+                self.reconcile_taps(&HashSet::new());
+                self.publish_snapshot();
+            }
+            EngineCommand::ApplyDeviceEqPreset { uid, preset_id } => {
+                if uid.trim().is_empty() || !self.device_supports_eq(&uid) {
+                    return;
+                }
+                let Some((resolved_id, is_flat, gains_db)) =
+                    self.config.resolve_eq_preset(&preset_id)
+                else {
+                    return;
+                };
+                self.failed_open.clear();
+                self.stall_rebuilds.clear();
+                self.permission_suspected_denied = false;
+                let entry = self.config.device_eq.entry(uid).or_default();
+                entry.bands_db = gains_db;
+                entry.preset = Some(resolved_id);
+                entry.enabled = !is_flat;
+                self.save_config_now();
+                self.reconcile_taps(&HashSet::new());
+                self.publish_snapshot();
+            }
+            EngineCommand::ResetDeviceEq { uid } => {
+                self.config.device_eq.remove(&uid);
+                self.save_config_now();
+                self.reconcile_taps(&HashSet::new());
+                self.publish_snapshot();
+            }
+            EngineCommand::SetDeviceAutoSwitch { is_input, enabled } => {
+                if is_input {
+                    self.config.device_priority.input_auto_switch = enabled;
+                    if !enabled {
+                        self.pending_auto_switch_input = None;
+                    }
+                } else {
+                    self.config.device_priority.output_auto_switch = enabled;
+                    if !enabled {
+                        self.pending_auto_switch_output = None;
+                    }
+                }
+                self.save_config_now();
+                let switched = self.reconcile_device_priority_auto_switch(
+                    !is_input && enabled,
+                    is_input && enabled,
+                );
+                if switched {
+                    self.reconcile_all(true);
+                } else {
+                    self.publish_snapshot();
+                }
+            }
+            EngineCommand::EditDevicePriority { is_input, edit } => {
+                let live_eligible: HashSet<&str> = self
+                    .devices
+                    .iter()
+                    .filter(|d| {
+                        d.is_alive
+                            && if is_input {
+                                d.input_channels > 0 && d.can_be_default_input
+                            } else {
+                                d.output_channels > 0 && d.can_be_default_output
+                            }
+                    })
+                    .map(|d| d.uid.as_str())
+                    .collect();
+                let list = if is_input {
+                    &mut self.config.device_priority.input_priority_uids
+                } else {
+                    &mut self.config.device_priority.output_priority_uids
+                };
+                let old_best = list
+                    .iter()
+                    .find(|u| live_eligible.contains(u.as_str()))
+                    .cloned();
+                match edit {
+                    DevicePriorityEdit::Add(uid) => {
+                        if !uid.trim().is_empty() && !list.iter().any(|u| u == &uid) {
+                            list.push(uid);
+                        }
+                    }
+                    DevicePriorityEdit::Remove(uid) => {
+                        list.retain(|u| u != &uid);
+                    }
+                    DevicePriorityEdit::MoveUp(uid) => {
+                        if let Some(pos) = list.iter().position(|u| u == &uid)
+                            && pos > 0
+                        {
+                            list.swap(pos - 1, pos);
+                        }
+                    }
+                    DevicePriorityEdit::MoveDown(uid) => {
+                        if let Some(pos) = list.iter().position(|u| u == &uid)
+                            && pos + 1 < list.len()
+                        {
+                            list.swap(pos, pos + 1);
+                        }
+                    }
+                }
+                self.config.device_priority.sanitize();
+                let new_best = if is_input {
+                    self.config
+                        .device_priority
+                        .input_priority_uids
+                        .iter()
+                        .find(|u| live_eligible.contains(u.as_str()))
+                        .cloned()
+                } else {
+                    self.config
+                        .device_priority
+                        .output_priority_uids
+                        .iter()
+                        .find(|u| live_eligible.contains(u.as_str()))
+                        .cloned()
+                };
+                self.cache_priority_device_names();
+                self.save_config_now();
+                let best_changed = old_best != new_best;
+                let force_out =
+                    !is_input && self.config.device_priority.output_auto_switch && best_changed;
+                let force_in =
+                    is_input && self.config.device_priority.input_auto_switch && best_changed;
+                let switched = self.reconcile_device_priority_auto_switch(force_out, force_in);
+                if switched {
+                    self.reconcile_all(true);
+                } else {
+                    self.publish_snapshot();
+                }
             }
             EngineCommand::SetAppVolume { app_key, volume } => {
                 self.failed_open.remove(&app_key);
@@ -766,8 +999,11 @@ impl EngineRunner {
                 self.permission_suspected_denied = false;
                 let rule = self.config.apps.entry(app_key.clone()).or_default();
                 rule.eq_enabled = enabled;
+                let rule_snapshot = rule.clone();
                 if let Some(entry) = self.taps.get(&app_key) {
-                    entry.session.set_eq_enabled(enabled);
+                    let (eff_en, eff_bands) =
+                        self.effective_eq_for_output(&rule_snapshot, entry.session.output_uid());
+                    entry.session.set_eq(eff_en, &eff_bands);
                 }
                 self.save_config_now();
                 self.reconcile_taps(&HashSet::new());
@@ -792,9 +1028,11 @@ impl EngineRunner {
                 if clean.abs() > 0.05 {
                     rule.eq_enabled = true;
                 }
-                let (eq_en, eq_bands) = (rule.eq_enabled, rule.eq_bands_db);
+                let rule_snapshot = rule.clone();
                 if let Some(entry) = self.taps.get(&app_key) {
-                    entry.session.set_eq(eq_en, &eq_bands);
+                    let (eff_en, eff_bands) =
+                        self.effective_eq_for_output(&rule_snapshot, entry.session.output_uid());
+                    entry.session.set_eq(eff_en, &eff_bands);
                 }
                 self.mark_config_dirty();
                 self.reconcile_taps(&HashSet::new());
@@ -813,9 +1051,11 @@ impl EngineRunner {
                 rule.eq_bands_db = gains_db;
                 rule.eq_preset = Some(resolved_id);
                 rule.eq_enabled = !is_flat;
-                let (eq_en, eq_bands) = (rule.eq_enabled, rule.eq_bands_db);
+                let rule_snapshot = rule.clone();
                 if let Some(entry) = self.taps.get(&app_key) {
-                    entry.session.set_eq(eq_en, &eq_bands);
+                    let (eff_en, eff_bands) =
+                        self.effective_eq_for_output(&rule_snapshot, entry.session.output_uid());
+                    entry.session.set_eq(eff_en, &eff_bands);
                 }
                 self.save_config_now();
                 self.reconcile_taps(&HashSet::new());
@@ -864,6 +1104,11 @@ impl EngineRunner {
                 for rule in self.config.apps.values_mut() {
                     if rule.eq_preset.as_deref() == Some(preset_id.as_str()) {
                         rule.eq_preset = None;
+                    }
+                }
+                for dev_eq in self.config.device_eq.values_mut() {
+                    if dev_eq.preset.as_deref() == Some(preset_id.as_str()) {
+                        dev_eq.preset = None;
                     }
                 }
                 self.save_config_now();
@@ -966,8 +1211,16 @@ impl EngineRunner {
                     return;
                 }
                 let conflicts_other = match slot {
-                    HotkeySlot::Popover => self.config.mute_hotkey == binding,
-                    HotkeySlot::Mute => self.config.popover_hotkey == binding,
+                    HotkeySlot::Popover => {
+                        self.config.mute_hotkey == binding || self.config.mic_mute_hotkey == binding
+                    }
+                    HotkeySlot::Mute => {
+                        self.config.popover_hotkey == binding
+                            || self.config.mic_mute_hotkey == binding
+                    }
+                    HotkeySlot::MicMute => {
+                        self.config.popover_hotkey == binding || self.config.mute_hotkey == binding
+                    }
                 };
                 if conflicts_other {
                     return;
@@ -975,6 +1228,7 @@ impl EngineRunner {
                 match slot {
                     HotkeySlot::Popover => self.config.popover_hotkey = binding,
                     HotkeySlot::Mute => self.config.mute_hotkey = binding,
+                    HotkeySlot::MicMute => self.config.mic_mute_hotkey = binding,
                 }
                 self.save_config_now();
                 self.publish_snapshot();
@@ -982,6 +1236,7 @@ impl EngineRunner {
             EngineCommand::ResetHotkeysToDefault => {
                 self.config.popover_hotkey = HotkeyBinding::default_popover();
                 self.config.mute_hotkey = HotkeyBinding::default_mute();
+                self.config.mic_mute_hotkey = HotkeyBinding::default_mic_mute();
                 self.save_config_now();
                 self.publish_snapshot();
             }
@@ -1039,6 +1294,12 @@ impl EngineRunner {
                         rule.output_uid = None;
                     }
                 }
+                self.config.device_eq.remove(&deleted_uid);
+                self.config
+                    .device_priority
+                    .output_priority_uids
+                    .retain(|u| u != &deleted_uid);
+                self.config.known_device_names.remove(&deleted_uid);
                 self.restore_default_output_if_in_groups(Some(&deleted_uid));
                 self.groups.remove(&group_id);
                 self.save_config_now();
@@ -1087,6 +1348,217 @@ impl EngineRunner {
             }
             EngineCommand::Shutdown => {}
         }
+    }
+
+    fn device_supports_eq(&self, uid: &str) -> bool {
+        self.devices
+            .iter()
+            .find(|d| d.uid == uid)
+            .is_some_and(AudioDeviceInfo::supports_device_eq)
+    }
+
+    fn effective_eq_for_output(
+        &self,
+        rule: &AppRule,
+        target_output_uid: &str,
+    ) -> (bool, [f32; EQ_BAND_COUNT]) {
+        if !self.device_supports_eq(target_output_uid) {
+            return combine_eq_bands(
+                rule.eq_enabled,
+                &rule.eq_bands_db,
+                false,
+                &[0.0; EQ_BAND_COUNT],
+            );
+        }
+        let dev_eq = self.config.device_eq_for(target_output_uid);
+        combine_eq_bands(
+            rule.eq_enabled,
+            &rule.eq_bands_db,
+            dev_eq.enabled,
+            &dev_eq.bands_db,
+        )
+    }
+
+    /// Toggles hardware microphone mute (`kAudioDevicePropertyMute`) on the active default input.
+    ///
+    /// Never fakes a muted icon using volume scalar `0.0` (which on macOS microphones can be
+    /// finite attenuation such as `-12 dB` or cover only a stereo pair on multichannel interfaces).
+    fn toggle_default_input_mute(&mut self) {
+        if let Ok(uid) = default_device_uid(DeviceKind::Input) {
+            let Ok(cur) = get_device_mute(&uid, true) else {
+                warn!(%uid, "Default input device does not expose full-channel hardware mute");
+                return;
+            };
+            if let Err(err) = set_device_mute(&uid, true, !cur) {
+                warn!(%uid, error = %err, "Failed to toggle default input hardware mute");
+            }
+            self.publish_snapshot();
+        }
+    }
+
+    fn cache_priority_device_names(&mut self) -> bool {
+        let mut dirty = false;
+        let tracked: HashSet<&str> = self
+            .config
+            .device_priority
+            .output_priority_uids
+            .iter()
+            .chain(self.config.device_priority.input_priority_uids.iter())
+            .map(String::as_str)
+            .collect();
+        for d in &self.devices {
+            if tracked.contains(d.uid.as_str()) {
+                let clean = clean_display_label(&d.name);
+                if !clean.is_empty()
+                    && self
+                        .config
+                        .known_device_names
+                        .get(&d.uid)
+                        .map(String::as_str)
+                        != Some(clean.as_str())
+                {
+                    self.config.known_device_names.insert(d.uid.clone(), clean);
+                    dirty = true;
+                }
+            }
+        }
+        if dirty {
+            self.mark_config_dirty();
+        }
+        dirty
+    }
+
+    /// Evaluates opt-in Output and Input Device Priority Auto-Switching on hardware connect/disconnect
+    /// (or immediately when `force_output` / `force_input` is true).
+    fn reconcile_device_priority_auto_switch(
+        &mut self,
+        force_output: bool,
+        force_input: bool,
+    ) -> bool {
+        let curr_out: HashSet<String> = self
+            .devices
+            .iter()
+            .filter(|d| d.output_channels > 0 && d.is_alive && d.can_be_default_output)
+            .map(|d| d.uid.clone())
+            .collect();
+        let curr_in: HashSet<String> = self
+            .devices
+            .iter()
+            .filter(|d| d.input_channels > 0 && d.is_alive && d.can_be_default_input)
+            .map(|d| d.uid.clone())
+            .collect();
+        let cur_out_def = default_device_uid(DeviceKind::Output).ok();
+        let cur_in_def = default_device_uid(DeviceKind::Input).ok();
+
+        self.cache_priority_device_names();
+
+        if !self.has_initialized_device_sets {
+            self.prev_live_output_uids = curr_out.clone();
+            self.prev_live_input_uids = curr_in.clone();
+            self.prev_default_output_uid.clone_from(&cur_out_def);
+            self.prev_default_input_uid.clone_from(&cur_in_def);
+            self.has_initialized_device_sets = true;
+            if !force_output && !force_input {
+                return false;
+            }
+        }
+
+        let mut switched = false;
+        let mut next_out_def = cur_out_def.clone();
+        if self.config.device_priority.output_auto_switch {
+            let new_target = pick_auto_switch_target(
+                &self.config.device_priority.output_priority_uids,
+                &self.prev_live_output_uids,
+                &curr_out,
+                self.prev_default_output_uid.as_deref(),
+                cur_out_def.as_deref(),
+                force_output,
+            );
+            // Clear stale pending retry if user manually switched or pending device went offline.
+            if let Some(ref pend) = self.pending_auto_switch_output
+                && (!curr_out.contains(pend)
+                    || cur_out_def.as_deref() == Some(pend.as_str())
+                    || (self.prev_default_output_uid != cur_out_def
+                        && cur_out_def.as_deref().is_some_and(|c| curr_out.contains(c))
+                        && self
+                            .prev_default_output_uid
+                            .as_deref()
+                            .is_some_and(|p| curr_out.contains(p))))
+            {
+                self.pending_auto_switch_output = None;
+            }
+            let target_opt = new_target.or_else(|| self.pending_auto_switch_output.clone());
+            if let Some(target_uid) = target_opt {
+                match set_default_device_by_uid(DeviceKind::Output, &target_uid) {
+                    Ok(()) => {
+                        info!(uid = %target_uid, "Auto-switched default output device by priority");
+                        self.pending_default_output_uid = None;
+                        self.pending_auto_switch_output = None;
+                        next_out_def = Some(target_uid.clone());
+                        let next_pref = is_soundmix_group_uid(&target_uid)
+                            .then(|| target_uid.trim_start_matches(GROUP_UID_PREFIX).to_owned());
+                        if self.config.preferred_default_output_group_id != next_pref {
+                            self.config.preferred_default_output_group_id = next_pref;
+                            self.save_config_now();
+                        }
+                        switched = true;
+                    }
+                    Err(err) => {
+                        warn!(uid = %target_uid, error = %err, "Output auto-switch failed; retaining pending retry");
+                        self.pending_auto_switch_output = Some(target_uid);
+                    }
+                }
+            }
+        } else {
+            self.pending_auto_switch_output = None;
+        }
+
+        let mut next_in_def = cur_in_def.clone();
+        if self.config.device_priority.input_auto_switch {
+            let new_target = pick_auto_switch_target(
+                &self.config.device_priority.input_priority_uids,
+                &self.prev_live_input_uids,
+                &curr_in,
+                self.prev_default_input_uid.as_deref(),
+                cur_in_def.as_deref(),
+                force_input,
+            );
+            if let Some(ref pend) = self.pending_auto_switch_input
+                && (!curr_in.contains(pend)
+                    || cur_in_def.as_deref() == Some(pend.as_str())
+                    || (self.prev_default_input_uid != cur_in_def
+                        && cur_in_def.as_deref().is_some_and(|c| curr_in.contains(c))
+                        && self
+                            .prev_default_input_uid
+                            .as_deref()
+                            .is_some_and(|p| curr_in.contains(p))))
+            {
+                self.pending_auto_switch_input = None;
+            }
+            let target_opt = new_target.or_else(|| self.pending_auto_switch_input.clone());
+            if let Some(target_uid) = target_opt {
+                match set_default_device_by_uid(DeviceKind::Input, &target_uid) {
+                    Ok(()) => {
+                        info!(uid = %target_uid, "Auto-switched default input device by priority");
+                        self.pending_auto_switch_input = None;
+                        next_in_def = Some(target_uid);
+                        switched = true;
+                    }
+                    Err(err) => {
+                        warn!(uid = %target_uid, error = %err, "Input auto-switch failed; retaining pending retry");
+                        self.pending_auto_switch_input = Some(target_uid);
+                    }
+                }
+            }
+        } else {
+            self.pending_auto_switch_input = None;
+        }
+
+        self.prev_live_output_uids = curr_out;
+        self.prev_live_input_uids = curr_in;
+        self.prev_default_output_uid = next_out_def;
+        self.prev_default_input_uid = next_in_def;
+        switched
     }
 
     fn live_output_device_ids(&self) -> Vec<u32> {
@@ -1379,6 +1851,7 @@ impl EngineRunner {
     fn reconcile_all(&mut self, force_publish: bool) {
         let (devices_changed, changed_hw_uids) = self.refresh_devices_and_diff();
         let groups_changed = self.reconcile_groups(&changed_hw_uids);
+        let auto_switched = self.reconcile_device_priority_auto_switch(false, false);
 
         let mut apps_changed = false;
         if let Ok(apps) = list_audio_apps() {
@@ -1401,6 +1874,7 @@ impl EngineRunner {
         if force_publish
             || devices_changed
             || groups_changed
+            || auto_switched
             || apps_changed
             || running_changed
             || taps_changed
@@ -1510,6 +1984,45 @@ impl EngineRunner {
 
         for app in &self.apps {
             let rule = self.config.rule_for(&app.app_key);
+
+            // Resolve the app's real output target:
+            // - Explicit SoundMix rule route takes precedence.
+            // - Otherwise inspect `app.output_device_ids` (`kAudioProcessPropertyDevices` OUTPUT)
+            //   so turning on Device EQ for Speakers NEVER hijacks a DAW rendering to a USB DAC,
+            //   and multi-device DAWs are never collapsed onto a single output.
+            let explicit_target = rule.output_uid.as_deref().filter(|uid| {
+                !self
+                    .resolve_tap_hw_outputs(uid, &live_output_uids)
+                    .is_empty()
+            });
+            let mut unique_observed: Vec<&str> = Vec::new();
+            for &obj_id in &app.output_device_ids {
+                if let Some(uid) = self
+                    .devices
+                    .iter()
+                    .find(|d| d.object_id == obj_id && !d.is_soundmix_private())
+                    .map(|d| d.uid.as_str())
+                    && !unique_observed.contains(&uid)
+                {
+                    unique_observed.push(uid);
+                }
+            }
+
+            let (target_uid, device_eq_target) = if let Some(explicit) = explicit_target {
+                (Some(explicit), Some(explicit))
+            } else if app.output_devices_complete && unique_observed.len() == 1 {
+                let actual = unique_observed[0];
+                (Some(actual), Some(actual))
+            } else {
+                // Incomplete discovery or multi-output app (e.g. DAW outputting to multiple
+                // interfaces): never start a Device-EQ-only tap that could reroute the app.
+                (default_out_uid.as_deref(), None)
+            };
+
+            let target_device_has_active_eq = device_eq_target.is_some_and(|uid| {
+                self.device_supports_eq(uid) && self.config.device_eq_for(uid).has_active_eq()
+            });
+
             let call_bypassed = self.config.auto_bypass_calls && app.is_active_voice_call();
             let hold_existing_tap = self.taps.contains_key(&app.app_key)
                 && app.is_playing_output
@@ -1528,6 +2041,7 @@ impl EngineRunner {
                         any_active_call_on_mac: any_active_call,
                         keep_volume_during_calls: self.config.keep_volume_during_calls,
                         auto_bypass_calls: self.config.auto_bypass_calls,
+                        target_device_has_active_eq,
                     }));
 
             if !want_tap {
@@ -1538,16 +2052,6 @@ impl EngineRunner {
                 continue;
             }
 
-            let target_uid = rule
-                .output_uid
-                .as_deref()
-                .filter(|uid| {
-                    !self
-                        .resolve_tap_hw_outputs(uid, &live_output_uids)
-                        .is_empty()
-                })
-                .or(default_out_uid.as_deref());
-
             let Some(target_uid) = target_uid else {
                 self.taps.remove(&app.app_key);
                 continue;
@@ -1557,6 +2061,8 @@ impl EngineRunner {
                 self.taps.remove(&app.app_key);
                 continue;
             }
+
+            let (eff_eq_enabled, eff_eq_bands) = self.effective_eq_for_output(&rule, target_uid);
 
             let needs_rebuild = match self.taps.get(&app.app_key) {
                 None => true,
@@ -1584,8 +2090,8 @@ impl EngineRunner {
                         ramp_mono_from_stereo: rule.mono_downmix
                             && app.is_playing_output
                             && !was_existing_tap,
-                        eq_enabled: rule.eq_enabled,
-                        eq_bands_db: rule.eq_bands_db,
+                        eq_enabled: eff_eq_enabled,
+                        eq_bands_db: eff_eq_bands,
                     },
                 ) {
                     Ok(session) => {
@@ -1608,7 +2114,7 @@ impl EngineRunner {
                 entry
                     .session
                     .set_balance_and_mono(rule.balance, rule.mono_downmix);
-                entry.session.set_eq(rule.eq_enabled, &rule.eq_bands_db);
+                entry.session.set_eq(eff_eq_enabled, &eff_eq_bands);
                 if entry.session.process_obj_ids() != app.process_obj_ids.as_slice()
                     && let Err(err) = entry.session.update_processes(app.process_obj_ids.clone())
                 {
@@ -1635,6 +2141,7 @@ impl EngineRunner {
 
         let (devices_changed, changed_hw_uids) = self.refresh_devices_and_diff();
         let groups_changed = self.reconcile_groups(&changed_hw_uids);
+        let auto_switched = self.reconcile_device_priority_auto_switch(false, false);
         let mut apps_changed = false;
         if let Ok(apps) = list_audio_apps() {
             let live_keys: HashSet<&str> = apps.iter().map(|a| a.app_key.as_str()).collect();
@@ -1705,7 +2212,7 @@ impl EngineRunner {
         }
 
         let mut state_changed =
-            devices_changed || groups_changed || apps_changed || running_changed;
+            devices_changed || groups_changed || auto_switched || apps_changed || running_changed;
         if !self.ever_heard_nonzero_audio
             && active_audible_taps > 0
             && sustained_zero_taps.len() == active_audible_taps
@@ -1785,10 +2292,10 @@ impl EngineRunner {
         let output_muted = default_output_uid
             .as_deref()
             .and_then(|u| get_device_mute(u, false).ok());
-        let input_volume_pct = default_input_uid
+        let input_volume = default_input_uid
             .as_deref()
-            .and_then(|u| get_device_volume(u, true).ok())
-            .map(|v| (v * 1000.0).round() as i32);
+            .and_then(|u| get_device_volume(u, true).ok());
+        let input_volume_pct = input_volume.map(|v| (v * 1000.0).round() as i32);
         let input_muted = default_input_uid
             .as_deref()
             .and_then(|u| get_device_mute(u, true).ok());
@@ -1960,6 +2467,8 @@ fn merge_and_sort_app_rows(
                 root_pid: 0,
                 pids: Vec::new(),
                 process_obj_ids: Vec::new(),
+                output_device_ids: Vec::new(),
+                output_devices_complete: false,
                 is_playing_output: false,
                 is_capturing_input: false,
                 is_user_app: true,
@@ -2018,6 +2527,8 @@ mod tests {
             root_pid: 100,
             pids: vec![100],
             process_obj_ids: vec![10],
+            output_device_ids: Vec::new(),
+            output_devices_complete: true,
             is_playing_output: playing,
             is_capturing_input: capturing,
             is_user_app: true,

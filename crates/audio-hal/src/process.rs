@@ -33,6 +33,14 @@ pub struct AudioAppInfo {
     pub pids: Vec<i32>,
     /// All Core Audio Process `AudioObjectID`s to pass to `CATapDescription`.
     pub process_obj_ids: Vec<u32>,
+    /// Core Audio output `AudioDeviceID`s this process is currently rendering to
+    /// (from `kAudioProcessPropertyDevices` on `OUTPUT` scope).
+    #[serde(default)]
+    pub output_device_ids: Vec<u32>,
+    /// True iff every playing Core Audio process in this app group reported a non-empty
+    /// output device list cleanly (false if any playing process failed discovery).
+    #[serde(default)]
+    pub output_devices_complete: bool,
     /// True if any process in this group is actively rendering output audio.
     pub is_playing_output: bool,
     /// True if any process in this group is actively capturing microphone/input audio.
@@ -83,6 +91,75 @@ fn responsible_pid(pid: i32) -> i32 {
         }
     }
     pid
+}
+
+#[link(name = "CoreAudio", kind = "framework")]
+unsafe extern "C" {
+    fn AudioObjectGetPropertyDataSize(
+        in_object_id: u32,
+        in_address: *const ca::PropAddr,
+        in_qualifier_data_size: u32,
+        in_qualifier_data: *const std::ffi::c_void,
+        out_data_size: *mut u32,
+    ) -> i32;
+    fn AudioObjectGetPropertyData(
+        in_object_id: u32,
+        in_address: *const ca::PropAddr,
+        in_qualifier_data_size: u32,
+        in_qualifier_data: *const std::ffi::c_void,
+        io_data_size: *mut u32,
+        out_data: *mut std::ffi::c_void,
+    ) -> i32;
+}
+
+const SEL_PROCESS_DEVICES: ca::PropSelector = ca::PropSelector(u32::from_be_bytes(*b"pdv#"));
+
+/// Reads Core Audio `kAudioProcessPropertyDevices` on `OUTPUT` scope for one process object.
+/// Returns `None` if Core Audio returns an error or an empty device list while playing.
+fn process_output_device_ids(proc_obj_id: u32) -> Option<Vec<u32>> {
+    let addr = ca::PropAddr {
+        selector: SEL_PROCESS_DEVICES,
+        scope: ca::PropScope::OUTPUT,
+        element: ca::PropElement::MAIN,
+    };
+    let mut size: u32 = 0;
+    // SAFETY: Standard Core Audio read-only property size query with valid out-pointer.
+    let st = unsafe {
+        AudioObjectGetPropertyDataSize(
+            proc_obj_id,
+            std::ptr::addr_of!(addr),
+            0,
+            std::ptr::null(),
+            std::ptr::addr_of_mut!(size),
+        )
+    };
+    if st != 0 || size == 0 {
+        return None;
+    }
+    let count = (size as usize) / std::mem::size_of::<u32>();
+    if count == 0 {
+        return None;
+    }
+    let mut ids = vec![0u32; count];
+    let mut byte_size = (count * std::mem::size_of::<u32>()) as u32;
+    // SAFETY: `ids` has exact capacity `byte_size` bytes for Core Audio `AudioDeviceID` (`u32`) output.
+    let st2 = unsafe {
+        AudioObjectGetPropertyData(
+            proc_obj_id,
+            std::ptr::addr_of!(addr),
+            0,
+            std::ptr::null(),
+            std::ptr::addr_of_mut!(byte_size),
+            ids.as_mut_ptr().cast(),
+        )
+    };
+    if st2 != 0 {
+        return None;
+    }
+    let actual_count = ((byte_size as usize) / std::mem::size_of::<u32>()).min(ids.len());
+    ids.truncate(actual_count);
+    ids.retain(|&id| id != 0);
+    (!ids.is_empty()).then_some(ids)
 }
 
 #[link(name = "System", kind = "dylib")]
@@ -278,6 +355,8 @@ fn list_audio_apps_inner() -> Result<Vec<AudioAppInfo>> {
                 root_pid: resp_pid,
                 pids: Vec::new(),
                 process_obj_ids: Vec::new(),
+                output_device_ids: Vec::new(),
+                output_devices_complete: true,
                 is_playing_output: false,
                 is_capturing_input: false,
                 is_user_app,
@@ -290,6 +369,17 @@ fn list_audio_apps_inner() -> Result<Vec<AudioAppInfo>> {
         let obj_id = proc_obj.0.0;
         if !entry.process_obj_ids.contains(&obj_id) {
             entry.process_obj_ids.push(obj_id);
+        }
+        if is_playing_output {
+            if let Some(dev_ids) = process_output_device_ids(obj_id) {
+                for dev_id in dev_ids {
+                    if !entry.output_device_ids.contains(&dev_id) {
+                        entry.output_device_ids.push(dev_id);
+                    }
+                }
+            } else {
+                entry.output_devices_complete = false;
+            }
         }
         entry.is_playing_output |= is_playing_output;
         entry.is_capturing_input |= is_capturing_input;
