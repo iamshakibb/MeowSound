@@ -19,9 +19,10 @@ use sound_mix_hal::{
 use tracing::{debug, info, warn};
 
 use crate::config::{
-    AppRule, CustomEqPreset, MAX_PINNED_APPS, OutputGroupConfig, PinnedAppConfig, SoundMixConfig,
-    TapDecisionInput, allocate_unique_group_id, allocate_unique_preset_id, app_keys_match,
-    canonical_app_key, is_unpinnable_app_key, is_valid_app_bundle_path, should_tap_app,
+    AppRule, CustomEqPreset, HotkeyBinding, HotkeySlot, MAX_PINNED_APPS, OutputGroupConfig,
+    PinnedAppConfig, SoundMixConfig, TapDecisionInput, allocate_unique_group_id,
+    allocate_unique_preset_id, app_keys_match, canonical_app_key, is_unpinnable_app_key,
+    is_valid_app_bundle_path, should_tap_app,
 };
 
 /// Number of consecutive all-zero buffers (~2s at 48 kHz / 512 frames) across active
@@ -174,6 +175,11 @@ pub enum EngineCommand {
     },
     SetShowInactiveApps(bool),
     SetGlobalHotkeysEnabled(bool),
+    SetHotkeyBinding {
+        slot: HotkeySlot,
+        binding: HotkeyBinding,
+    },
+    ResetHotkeysToDefault,
     ResetApp {
         app_key: String,
     },
@@ -303,6 +309,30 @@ impl std::fmt::Debug for EngineClient {
     }
 }
 
+/// Lightweight snapshot slice for the menu bar icon and global hotkey manager.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrayHotkeyState {
+    pub revision: u64,
+    pub output_muted: Option<bool>,
+    pub call_unduck_active: bool,
+    pub global_hotkeys_enabled: bool,
+    pub popover_hotkey: HotkeyBinding,
+    pub mute_hotkey: HotkeyBinding,
+}
+
+impl Default for TrayHotkeyState {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            output_muted: None,
+            call_unduck_active: false,
+            global_hotkeys_enabled: true,
+            popover_hotkey: HotkeyBinding::default_popover(),
+            mute_hotkey: HotkeyBinding::default_mute(),
+        }
+    }
+}
+
 impl EngineClient {
     pub fn send(&self, cmd: EngineCommand) {
         let _ = self.cmd_tx.try_send(cmd);
@@ -319,18 +349,20 @@ impl EngineClient {
         self.snapshot.read().map(|g| g.clone()).unwrap_or_default()
     }
 
-    /// Cheap lock-read returning `(revision, output_muted, call_unduck_active, global_hotkeys_enabled)`
-    /// without cloning the full `MixerSnapshot` on every VU wake.
+    /// Cheap lock-read returning tray icon & global shortcut state without cloning `MixerSnapshot`.
     #[must_use]
-    pub fn tray_and_hotkey_state(&self) -> (u64, Option<bool>, bool, bool) {
-        self.snapshot.read().map_or((0, None, false, true), |g| {
-            (
-                g.revision,
-                g.output_muted,
-                g.call_unduck_active,
-                g.config.global_hotkeys_enabled,
-            )
-        })
+    pub fn tray_and_hotkey_state(&self) -> TrayHotkeyState {
+        self.snapshot.read().map_or_else(
+            |_| TrayHotkeyState::default(),
+            |g| TrayHotkeyState {
+                revision: g.revision,
+                output_muted: g.output_muted,
+                call_unduck_active: g.call_unduck_active,
+                global_hotkeys_enabled: g.config.global_hotkeys_enabled,
+                popover_hotkey: g.config.popover_hotkey,
+                mute_hotkey: g.config.mute_hotkey,
+            },
+        )
     }
 }
 
@@ -926,6 +958,30 @@ impl EngineRunner {
             }
             EngineCommand::SetGlobalHotkeysEnabled(enabled) => {
                 self.config.global_hotkeys_enabled = enabled;
+                self.save_config_now();
+                self.publish_snapshot();
+            }
+            EngineCommand::SetHotkeyBinding { slot, binding } => {
+                if !binding.is_valid() {
+                    return;
+                }
+                let conflicts_other = match slot {
+                    HotkeySlot::Popover => self.config.mute_hotkey == binding,
+                    HotkeySlot::Mute => self.config.popover_hotkey == binding,
+                };
+                if conflicts_other {
+                    return;
+                }
+                match slot {
+                    HotkeySlot::Popover => self.config.popover_hotkey = binding,
+                    HotkeySlot::Mute => self.config.mute_hotkey = binding,
+                }
+                self.save_config_now();
+                self.publish_snapshot();
+            }
+            EngineCommand::ResetHotkeysToDefault => {
+                self.config.popover_hotkey = HotkeyBinding::default_popover();
+                self.config.mute_hotkey = HotkeyBinding::default_mute();
                 self.save_config_now();
                 self.publish_snapshot();
             }

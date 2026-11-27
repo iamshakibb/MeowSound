@@ -19,14 +19,14 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, Focusable as _, Global, Image, ImageFormat,
+    App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, Global, Image, ImageFormat,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, img, px,
 };
 use sound_mix_dsp::{EQ_BAND_COUNT, EQ_LABELS, EQ_MAX_DB, EQ_MIN_DB, EQ_PRESETS};
 use sound_mix_engine::{
-    AppMixerRow, EngineClient, EngineCommand, MixerSnapshot, OutputGroupConfig, OutputGroupStatus,
-    canonical_app_key,
+    AppMixerRow, EngineClient, EngineCommand, HotkeyBinding, HotkeySlot, MixerSnapshot,
+    OutputGroupConfig, OutputGroupStatus, canonical_app_key, hotkey_code_from_key_name,
 };
 use sound_mix_hal::{AudioDeviceInfo, DeviceKind};
 
@@ -43,6 +43,7 @@ const MAX_CACHED_ICONS: usize = 64;
 #[derive(Debug, Default)]
 pub struct HotkeyStatusGlobal {
     pub enabled: bool,
+    pub suspended: bool,
     pub error: Option<String>,
 }
 
@@ -92,9 +93,12 @@ pub struct SoundMixView {
     show_daemons: bool,
     open_picker: Option<OpenPicker>,
 
-    // Launch at Login state
+    // Launch at Login & Shortcut Recorder state
     launch_at_login: bool,
     login_item_error: Option<String>,
+    focus_handle: FocusHandle,
+    recording_hotkey: Option<HotkeySlot>,
+    hotkey_record_hint: Option<String>,
 
     // System sliders
     out_slider: Entity<SliderState>,
@@ -244,6 +248,7 @@ impl SoundMixView {
                 if this.cancel_active_drag() {
                     this.sync_from_engine(window, cx);
                 }
+                this.stop_hotkey_recording(cx);
                 if this.visible && !this.pinned {
                     this.set_visible(false, window, cx);
                 }
@@ -256,6 +261,8 @@ impl SoundMixView {
             }));
         }
 
+        let focus_handle = cx.focus_handle();
+
         let mut view = Self {
             engine,
             snapshot,
@@ -266,6 +273,9 @@ impl SoundMixView {
             open_picker: None,
             launch_at_login: is_launch_at_login_enabled(),
             login_item_error: None,
+            focus_handle,
+            recording_hotkey: None,
+            hotkey_record_hint: None,
             out_slider,
             in_slider,
             alert_slider,
@@ -330,6 +340,28 @@ impl SoundMixView {
         self.add_app_catalog.clear();
     }
 
+    fn start_hotkey_recording(
+        &mut self,
+        slot: HotkeySlot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.recording_hotkey = Some(slot);
+        self.hotkey_record_hint =
+            Some("Press a shortcut with ⌘, ⌥, or ⌃ (Esc to cancel)".to_owned());
+        crate::set_hotkeys_suspended(cx, true);
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn stop_hotkey_recording(&mut self, cx: &mut Context<Self>) {
+        if self.recording_hotkey.take().is_some() {
+            self.hotkey_record_hint = None;
+            crate::set_hotkeys_suspended(cx, false);
+            cx.notify();
+        }
+    }
+
     fn refresh_add_picker_running_flags(&mut self) {
         if !self.add_app_open || self.add_app_catalog.is_empty() {
             return;
@@ -390,6 +422,7 @@ impl SoundMixView {
             self.saving_preset = false;
             self.app_action_error = None;
             self.close_add_app_picker();
+            self.stop_hotkey_recording(cx);
             self.cancel_active_drag();
             self.meter_task = None;
             hide_popover_window(window);
@@ -884,6 +917,7 @@ impl SoundMixView {
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.cancel_active_drag();
+                                this.stop_hotkey_recording(cx);
                                 this.show_settings = !this.show_settings;
                                 this.open_picker = None;
                                 this.group_editor = None;
@@ -2327,11 +2361,79 @@ impl SoundMixView {
             )
     }
 
+    fn render_hotkey_row(
+        &self,
+        label: &'static str,
+        slot: HotkeySlot,
+        binding: HotkeyBinding,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let border = theme.border;
+        let secondary = theme.secondary;
+        let fg = theme.foreground;
+        let muted_fg = theme.muted_foreground;
+        let accent = theme.accent;
+        let accent_fg = theme.accent_foreground;
+
+        let enabled = self.snapshot.config.global_hotkeys_enabled;
+        let is_recording = self.recording_hotkey == Some(slot);
+        let pill_id = match slot {
+            HotkeySlot::Popover => "hk-record-popover",
+            HotkeySlot::Mute => "hk-record-mute",
+        };
+        let pill_text = if is_recording {
+            "Press shortcut…".to_owned()
+        } else {
+            binding.format_display()
+        };
+
+        h_flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(if enabled { fg } else { muted_fg })
+                    .child(label),
+            )
+            .child(
+                div()
+                    .id(pill_id)
+                    .px_2()
+                    .py_0p5()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(if is_recording { accent } else { border })
+                    .bg(if is_recording { accent } else { secondary })
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(if is_recording {
+                        accent_fg
+                    } else if enabled {
+                        fg
+                    } else {
+                        muted_fg
+                    })
+                    .child(pill_text)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.recording_hotkey == Some(slot) {
+                            this.stop_hotkey_recording(cx);
+                        } else {
+                            this.start_hotkey_recording(slot, window, cx);
+                        }
+                    })),
+            )
+    }
+
     fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let border = theme.border;
         let muted_fg = theme.muted_foreground;
         let danger = theme.danger;
+        let warning = theme.warning;
         let keep_calls = self.snapshot.config.keep_volume_during_calls;
         let auto_bypass = self.snapshot.config.auto_bypass_calls;
         let show_daemons = self.show_daemons;
@@ -2439,18 +2541,85 @@ impl SoundMixView {
                     })),
             )
             .child(
-                Switch::new("sw-hotkeys")
-                    .small()
-                    .checked(self.snapshot.config.global_hotkeys_enabled)
-                    .label("Global shortcuts (⌥⇧S popover · ⌥⇧M mute)")
-                    .on_change(cx.listener(|this, checked, _, cx| {
-                        if cx.has_global::<HotkeyStatusGlobal>() {
-                            cx.global_mut::<HotkeyStatusGlobal>().enabled = *checked;
-                        }
-                        this.engine
-                            .send(EngineCommand::SetGlobalHotkeysEnabled(*checked));
-                    })),
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        Switch::new("sw-hotkeys")
+                            .small()
+                            .checked(self.snapshot.config.global_hotkeys_enabled)
+                            .label("Global shortcuts")
+                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                if !*checked {
+                                    this.stop_hotkey_recording(cx);
+                                }
+                                this.snapshot.config.global_hotkeys_enabled = *checked;
+                                crate::apply_hotkeys_now(
+                                    cx,
+                                    *checked,
+                                    this.snapshot.config.popover_hotkey,
+                                    this.snapshot.config.mute_hotkey,
+                                );
+                                this.engine
+                                    .send(EngineCommand::SetGlobalHotkeysEnabled(*checked));
+                                cx.notify();
+                            })),
+                    )
+                    .when(
+                        self.snapshot.config.popover_hotkey != HotkeyBinding::default_popover()
+                            || self.snapshot.config.mute_hotkey != HotkeyBinding::default_mute(),
+                        |el| {
+                            el.child(
+                                Button::new("hk-reset-btn")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Reset")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.stop_hotkey_recording(cx);
+                                        let def_pop = HotkeyBinding::default_popover();
+                                        let def_mute = HotkeyBinding::default_mute();
+                                        this.snapshot.config.popover_hotkey = def_pop;
+                                        this.snapshot.config.mute_hotkey = def_mute;
+                                        crate::apply_hotkeys_now(
+                                            cx,
+                                            this.snapshot.config.global_hotkeys_enabled,
+                                            def_pop,
+                                            def_mute,
+                                        );
+                                        this.engine.send(EngineCommand::ResetHotkeysToDefault);
+                                        cx.notify();
+                                    })),
+                            )
+                        },
+                    ),
             )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .pl_1()
+                    .child(self.render_hotkey_row(
+                        "Toggle Popover",
+                        HotkeySlot::Popover,
+                        self.snapshot.config.popover_hotkey,
+                        cx,
+                    ))
+                    .child(self.render_hotkey_row(
+                        "Toggle Output Mute",
+                        HotkeySlot::Mute,
+                        self.snapshot.config.mute_hotkey,
+                        cx,
+                    )),
+            )
+            .when_some(self.hotkey_record_hint.clone(), |el, msg| {
+                let is_warn = msg.starts_with("Already") || msg.starts_with("Unsupported");
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(if is_warn { warning } else { muted_fg })
+                        .child(msg),
+                )
+            })
             .when_some(
                 cx.try_global::<HotkeyStatusGlobal>()
                     .and_then(|s| s.error.clone()),
@@ -3000,6 +3169,7 @@ impl Render for SoundMixView {
 
         v_flex()
             .id("soundmix-root")
+            .track_focus(&self.focus_handle)
             .size_full()
             .bg(bg)
             .text_color(fg)
@@ -3008,6 +3178,89 @@ impl Render for SoundMixView {
             .rounded_lg()
             .overflow_hidden()
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if let Some(slot) = this.recording_hotkey {
+                    let key_lower = ev.keystroke.key.to_ascii_lowercase();
+                    if key_lower == "escape" {
+                        this.stop_hotkey_recording(cx);
+                        return;
+                    }
+                    // Wait until the user presses a non-modifier key.
+                    if matches!(
+                        key_lower.as_str(),
+                        "control"
+                            | "alt"
+                            | "option"
+                            | "shift"
+                            | "platform"
+                            | "cmd"
+                            | "command"
+                            | "meta"
+                            | "super"
+                            | "capslock"
+                            | "fn"
+                    ) {
+                        return;
+                    }
+                    let Some(key_code) = hotkey_code_from_key_name(&key_lower) else {
+                        this.hotkey_record_hint = Some(
+                            "Unsupported key — use A–Z, 0–9, F1–F12, Space, arrows, or punctuation (Esc to cancel)"
+                                .to_owned(),
+                        );
+                        cx.notify();
+                        return;
+                    };
+                    let mods = ev.keystroke.modifiers;
+                    let candidate = HotkeyBinding {
+                        key_code,
+                        command: mods.platform,
+                        option: mods.alt,
+                        control: mods.control,
+                        shift: mods.shift,
+                    };
+                    if !candidate.is_valid() {
+                        this.hotkey_record_hint = Some(
+                            "Press a shortcut with ⌘, ⌥, or ⌃ (Esc to cancel)".to_owned(),
+                        );
+                        cx.notify();
+                        return;
+                    }
+                    let other_conflict = match slot {
+                        HotkeySlot::Popover => {
+                            (this.snapshot.config.mute_hotkey == candidate)
+                                .then_some("Toggle Output Mute")
+                        }
+                        HotkeySlot::Mute => {
+                            (this.snapshot.config.popover_hotkey == candidate)
+                                .then_some("Toggle Popover")
+                        }
+                    };
+                    if let Some(other_name) = other_conflict {
+                        this.hotkey_record_hint = Some(format!(
+                            "Already assigned to {other_name} — press another shortcut (Esc to cancel)"
+                        ));
+                        cx.notify();
+                        return;
+                    }
+                    match slot {
+                        HotkeySlot::Popover => this.snapshot.config.popover_hotkey = candidate,
+                        HotkeySlot::Mute => this.snapshot.config.mute_hotkey = candidate,
+                    }
+                    this.recording_hotkey = None;
+                    this.hotkey_record_hint = None;
+                    crate::set_hotkeys_suspended(cx, false);
+                    crate::apply_hotkeys_now(
+                        cx,
+                        this.snapshot.config.global_hotkeys_enabled,
+                        this.snapshot.config.popover_hotkey,
+                        this.snapshot.config.mute_hotkey,
+                    );
+                    this.engine.send(EngineCommand::SetHotkeyBinding {
+                        slot,
+                        binding: candidate,
+                    });
+                    cx.notify();
+                    return;
+                }
                 if ev.keystroke.key == "escape" {
                     if this.add_app_open {
                         this.close_add_app_picker();

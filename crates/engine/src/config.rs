@@ -327,6 +327,260 @@ impl AppRule {
     }
 }
 
+/// Which global shortcut slot is being configured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HotkeySlot {
+    Popover,
+    Mute,
+}
+
+/// Persistent macOS global keyboard shortcut binding (Carbon ANSI virtual keycode + modifiers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct HotkeyBinding {
+    /// macOS HIToolbox ANSI virtual keycode (`Events.h`, e.g. `0x01` = S, `0x2E` = M).
+    pub key_code: u32,
+    #[serde(default)]
+    pub command: bool,
+    #[serde(default)]
+    pub option: bool,
+    #[serde(default)]
+    pub control: bool,
+    #[serde(default)]
+    pub shift: bool,
+}
+
+impl HotkeyBinding {
+    /// Default global shortcut to toggle the SoundMix popover: `⌃⌥⌘S`.
+    #[must_use]
+    pub const fn default_popover() -> Self {
+        Self {
+            key_code: 0x01, // kVK_ANSI_S
+            command: true,
+            option: true,
+            control: true,
+            shift: false,
+        }
+    }
+
+    /// Default global shortcut to toggle default output mute: `⌃⌥⌘M`.
+    #[must_use]
+    pub const fn default_mute() -> Self {
+        Self {
+            key_code: 0x2E, // kVK_ANSI_M
+            command: true,
+            option: true,
+            control: true,
+            shift: false,
+        }
+    }
+
+    /// Returns the Carbon `RegisterEventHotKey` modifier bitmask (`cmdKey | shiftKey | optionKey | controlKey`).
+    #[must_use]
+    pub const fn carbon_modifiers(self) -> u32 {
+        let mut mods = 0u32;
+        if self.command {
+            mods |= 1 << 8; // cmdKey
+        }
+        if self.shift {
+            mods |= 1 << 9; // shiftKey
+        }
+        if self.option {
+            mods |= 1 << 11; // optionKey
+        }
+        if self.control {
+            mods |= 1 << 12; // controlKey
+        }
+        mods
+    }
+
+    /// Returns true if the keycode is recognized and paired with safe global shortcut modifiers
+    /// (`⌘`, `⌥`, or `⌃`; or `⇧` with a function key `F1`–`F12`) so typing is never hijacked.
+    #[must_use]
+    pub const fn is_valid(self) -> bool {
+        if hotkey_label_for_code(self.key_code).is_none() {
+            return false;
+        }
+        self.command
+            || self.option
+            || self.control
+            || (is_function_key_code(self.key_code) && self.shift)
+    }
+
+    /// Formats the shortcut in standard macOS menu-bar symbol order (`⌃⌥⇧⌘S`).
+    #[must_use]
+    pub fn format_display(self) -> String {
+        let mut out = String::with_capacity(8);
+        if self.control {
+            out.push('⌃');
+        }
+        if self.option {
+            out.push('⌥');
+        }
+        if self.shift {
+            out.push('⇧');
+        }
+        if self.command {
+            out.push('⌘');
+        }
+        out.push_str(hotkey_label_for_code(self.key_code).unwrap_or("?"));
+        out
+    }
+}
+
+/// Returns true if `key_code` is a macOS `F1`–`F12` virtual keycode.
+#[must_use]
+pub const fn is_function_key_code(key_code: u32) -> bool {
+    matches!(
+        key_code,
+        0x7A | 0x78 | 0x63 | 0x76 | 0x60 | 0x61 | 0x62 | 0x64 | 0x65 | 0x6D | 0x67 | 0x6F
+    )
+}
+
+/// Maps a GPUI key name (e.g. `"s"`, `"m"`, `"1"`, `"f5"`, `"space"`, `"up"`) to its
+/// macOS HIToolbox ANSI virtual keycode (`Carbon/HIToolbox/Events.h`).
+#[must_use]
+pub fn hotkey_code_from_key_name(key: &str) -> Option<u32> {
+    match key.to_ascii_lowercase().as_str() {
+        "a" => Some(0x00),
+        "s" => Some(0x01),
+        "d" => Some(0x02),
+        "f" => Some(0x03),
+        "h" => Some(0x04),
+        "g" => Some(0x05),
+        "z" => Some(0x06),
+        "x" => Some(0x07),
+        "c" => Some(0x08),
+        "v" => Some(0x09),
+        "b" => Some(0x0B),
+        "q" => Some(0x0C),
+        "w" => Some(0x0D),
+        "e" => Some(0x0E),
+        "r" => Some(0x0F),
+        "y" => Some(0x10),
+        "t" => Some(0x11),
+        "1" | "!" => Some(0x12),
+        "2" | "@" => Some(0x13),
+        "3" | "#" => Some(0x14),
+        "4" | "$" => Some(0x15),
+        "6" | "^" => Some(0x16),
+        "5" | "%" => Some(0x17),
+        "=" | "+" => Some(0x18),
+        "9" | "(" => Some(0x19),
+        "7" | "&" => Some(0x1A),
+        "-" | "_" => Some(0x1B),
+        "8" | "*" => Some(0x1C),
+        "0" | ")" => Some(0x1D),
+        "]" | "}" => Some(0x1E),
+        "o" => Some(0x1F),
+        "u" => Some(0x20),
+        "[" | "{" => Some(0x21),
+        "i" => Some(0x22),
+        "p" => Some(0x23),
+        "l" => Some(0x25),
+        "j" => Some(0x26),
+        "'" | "\"" => Some(0x27),
+        "k" => Some(0x28),
+        ";" | ":" => Some(0x29),
+        "\\" | "|" => Some(0x2A),
+        "," | "<" => Some(0x2B),
+        "/" | "?" => Some(0x2C),
+        "n" => Some(0x2D),
+        "m" => Some(0x2E),
+        "." | ">" => Some(0x2F),
+        "space" | " " => Some(0x31),
+        "`" | "~" => Some(0x32),
+        "f1" => Some(0x7A),
+        "f2" => Some(0x78),
+        "f3" => Some(0x63),
+        "f4" => Some(0x76),
+        "f5" => Some(0x60),
+        "f6" => Some(0x61),
+        "f7" => Some(0x62),
+        "f8" => Some(0x64),
+        "f9" => Some(0x65),
+        "f10" => Some(0x6D),
+        "f11" => Some(0x67),
+        "f12" => Some(0x6F),
+        "left" => Some(0x7B),
+        "right" => Some(0x7C),
+        "down" => Some(0x7D),
+        "up" => Some(0x7E),
+        _ => None,
+    }
+}
+
+/// Returns the human-readable macOS key cap label for a supported virtual keycode.
+#[must_use]
+pub const fn hotkey_label_for_code(key_code: u32) -> Option<&'static str> {
+    match key_code {
+        0x00 => Some("A"),
+        0x01 => Some("S"),
+        0x02 => Some("D"),
+        0x03 => Some("F"),
+        0x04 => Some("H"),
+        0x05 => Some("G"),
+        0x06 => Some("Z"),
+        0x07 => Some("X"),
+        0x08 => Some("C"),
+        0x09 => Some("V"),
+        0x0B => Some("B"),
+        0x0C => Some("Q"),
+        0x0D => Some("W"),
+        0x0E => Some("E"),
+        0x0F => Some("R"),
+        0x10 => Some("Y"),
+        0x11 => Some("T"),
+        0x12 => Some("1"),
+        0x13 => Some("2"),
+        0x14 => Some("3"),
+        0x15 => Some("4"),
+        0x16 => Some("6"),
+        0x17 => Some("5"),
+        0x18 => Some("="),
+        0x19 => Some("9"),
+        0x1A => Some("7"),
+        0x1B => Some("-"),
+        0x1C => Some("8"),
+        0x1D => Some("0"),
+        0x1E => Some("]"),
+        0x1F => Some("O"),
+        0x20 => Some("U"),
+        0x21 => Some("["),
+        0x22 => Some("I"),
+        0x23 => Some("P"),
+        0x25 => Some("L"),
+        0x26 => Some("J"),
+        0x27 => Some("'"),
+        0x28 => Some("K"),
+        0x29 => Some(";"),
+        0x2A => Some("\\"),
+        0x2B => Some(","),
+        0x2C => Some("/"),
+        0x2D => Some("N"),
+        0x2E => Some("M"),
+        0x2F => Some("."),
+        0x31 => Some("Space"),
+        0x32 => Some("`"),
+        0x7A => Some("F1"),
+        0x78 => Some("F2"),
+        0x63 => Some("F3"),
+        0x76 => Some("F4"),
+        0x60 => Some("F5"),
+        0x61 => Some("F6"),
+        0x62 => Some("F7"),
+        0x64 => Some("F8"),
+        0x65 => Some("F9"),
+        0x6D => Some("F10"),
+        0x67 => Some("F11"),
+        0x6F => Some("F12"),
+        0x7B => Some("←"),
+        0x7C => Some("→"),
+        0x7D => Some("↓"),
+        0x7E => Some("↑"),
+        _ => None,
+    }
+}
+
 /// Top-level persisted SoundMix configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SoundMixConfig {
@@ -339,6 +593,12 @@ pub struct SoundMixConfig {
     pub auto_bypass_calls: bool,
     #[serde(default = "default_true")]
     pub global_hotkeys_enabled: bool,
+    /// Global shortcut to toggle the SoundMix popover (default: `⌃⌥⌘S`).
+    #[serde(default = "HotkeyBinding::default_popover")]
+    pub popover_hotkey: HotkeyBinding,
+    /// Global shortcut to toggle default output mute (default: `⌃⌥⌘M`).
+    #[serde(default = "HotkeyBinding::default_mute")]
+    pub mute_hotkey: HotkeyBinding,
     #[serde(default)]
     pub apps: BTreeMap<String, AppRule>,
     #[serde(default)]
@@ -369,6 +629,8 @@ impl Default for SoundMixConfig {
             keep_volume_during_calls: true,
             auto_bypass_calls: false,
             global_hotkeys_enabled: true,
+            popover_hotkey: HotkeyBinding::default_popover(),
+            mute_hotkey: HotkeyBinding::default_mute(),
             apps: BTreeMap::new(),
             output_groups: Vec::new(),
             custom_eq_presets: Vec::new(),
@@ -505,6 +767,19 @@ impl SoundMixConfig {
                     && !cfg.output_groups.iter().any(|g| &g.id == pref_id)
                 {
                     cfg.preferred_default_output_group_id = None;
+                }
+                if !cfg.popover_hotkey.is_valid() {
+                    cfg.popover_hotkey = HotkeyBinding::default_popover();
+                }
+                if !cfg.mute_hotkey.is_valid() {
+                    cfg.mute_hotkey = HotkeyBinding::default_mute();
+                }
+                if cfg.popover_hotkey == cfg.mute_hotkey {
+                    if cfg.popover_hotkey == HotkeyBinding::default_mute() {
+                        cfg.popover_hotkey = HotkeyBinding::default_popover();
+                    } else {
+                        cfg.mute_hotkey = HotkeyBinding::default_mute();
+                    }
                 }
                 cfg
             }
@@ -1088,6 +1363,58 @@ bundle_path = "/System/Applications/Music.app"
             pin_loaded.pinned_apps[1].bundle_path,
             Some(PathBuf::from("/System/Applications/Music.app"))
         );
+
+        // HotkeyBinding defaults (⌃⌥⌘S / ⌃⌥⌘M), Carbon bitmask, validation, and sanitization.
+        assert_eq!(HotkeyBinding::default_popover().format_display(), "⌃⌥⌘S");
+        assert_eq!(HotkeyBinding::default_mute().format_display(), "⌃⌥⌘M");
+        assert_eq!(
+            HotkeyBinding::default_popover().carbon_modifiers(),
+            4096 | 2048 | 256
+        );
+        assert!(HotkeyBinding::default_popover().is_valid());
+        assert!(HotkeyBinding::default_mute().is_valid());
+        // Bare key or Shift-only letter must be rejected so typing is never hijacked.
+        assert!(
+            !HotkeyBinding {
+                key_code: 0x01,
+                command: false,
+                option: false,
+                control: false,
+                shift: true,
+            }
+            .is_valid()
+        );
+        // Shift + F5 is allowed.
+        assert!(
+            HotkeyBinding {
+                key_code: hotkey_code_from_key_name("f5").unwrap(),
+                command: false,
+                option: false,
+                control: false,
+                shift: true,
+            }
+            .is_valid()
+        );
+        // Invalid/duplicate bindings in TOML sanitize cleanly back to non-colliding defaults.
+        let bad_hk_toml = r"
+[popover_hotkey]
+key_code = 1
+command = true
+option = false
+control = false
+shift = false
+
+[mute_hotkey]
+key_code = 1
+command = true
+option = false
+control = false
+shift = false
+";
+        fs::write(&path, bad_hk_toml).unwrap();
+        let hk_loaded = SoundMixConfig::load_from(&path);
+        assert_eq!(hk_loaded.popover_hotkey.format_display(), "⌘S");
+        assert_eq!(hk_loaded.mute_hotkey, HotkeyBinding::default_mute());
         let _ = fs::remove_dir_all(&dir);
     }
 }

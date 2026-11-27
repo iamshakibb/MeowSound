@@ -11,12 +11,12 @@ Lightweight, native macOS menu bar audio controller written in Rust using [GPUI 
 - **Bluetooth-Resilient Multi-Device Output Groups:** Stacked Core Audio `AggregateDevice` groups keyed by stable `DeviceUID` (never transient `AudioObjectID`), hardware clock-master ranking, drift compensation on secondary members, automatic offline member eviction, 16 kHz BT HFP warning badges, and non-nested Process Tap routing.
 - **Call Un-Ducking (`AudioDeviceDuck`) & Call App Volume Control:** Keeps media apps at full volume during FaceTime / WhatsApp / Teams / Zoom calls while letting you directly adjust calling app output volume, mute, EQ, and routing (never touches your microphone; untouched call apps at 100% stay on direct hardware audio, with opt-in `Auto-bypass` in Settings).
 - **Focused Applications List & Pin/Start Favorites:** By default shows only apps actively outputting sound or using voice/mic plus your starred (`★`) favorites (with an opt-in toggle in Settings for silent apps). Click **`+ Add`** to search and pin or launch any installed macOS app ahead of time so its volume, EQ, and route are ready before audio starts.
-- **Menu Bar Polish & Global Hotkeys:** Native macOS app icons in popover rows, live menu bar mute/call status icon, hide noisy virtual devices from pickers, opt-in Launch at Login (`KeepAlive = false`), and zero-permission Carbon global hotkeys (`⌥⇧S` toggle popover, `⌥⇧M` toggle mute — ANSI key positions; can be toggled off anytime in Settings if your keyboard layout uses `⌥⇧S`/`⌥⇧M` for characters).
+- **Menu Bar Polish & Global Hotkeys:** Native macOS app icons in popover rows, live menu bar mute/call status icon, hide noisy virtual devices from pickers, opt-in Launch at Login (`KeepAlive = false`), and customizable zero-permission Carbon global hotkeys (defaults: `⌃⌥⌘S` toggle popover, `⌃⌥⌘M` toggle mute — rebindable or toggleable anytime in Settings).
 - **Low RAM & 0 FPS Idle:** Menu bar popover is created lazily on first click and renders zero frames when hidden (~53 MB idle RSS, 0.0% idle CPU).
 
 ## Requirements
 
-- macOS 14.2+ (tested on macOS 26.6.2, Apple Silicon; global `⌥⇧` shortcuts require macOS 15.2+ if running Sequoia)
+- macOS 14.2+ (tested on macOS 26.6.2, Apple Silicon)
 - Rust 1.91+ (tested on Rust 1.99.0)
 - Xcode Command Line Tools (`swift` + `iconutil` for generating `SoundMix.icns`; bundling continues cleanly without an icon if `swift` is absent)
 

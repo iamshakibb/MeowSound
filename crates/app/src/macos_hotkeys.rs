@@ -1,14 +1,15 @@
 //! Global macOS keyboard shortcuts via Carbon `RegisterEventHotKey` (HIToolbox).
 //!
-//! Uses Apple's Carbon HotKey API so global shortcuts (`⌥⇧S` to toggle popover,
-//! `⌥⇧M` to toggle default output mute) work across apps with zero macOS
-//! Accessibility or Input Monitoring permissions required.
+//! Uses Apple's Carbon HotKey API so customizable global shortcuts (defaulting to
+//! `⌃⌥⌘S` to toggle the popover and `⌃⌥⌘M` to toggle default output mute) work across
+//! apps with zero macOS Accessibility or Input Monitoring permissions required.
 
 use std::ffi::{c_ulong, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossbeam_channel::Sender;
 use objc2::MainThreadMarker;
+use sound_mix_engine::HotkeyBinding;
 use tracing::{debug, warn};
 
 /// Global hotkey actions emitted to the GPUI app loop.
@@ -33,11 +34,6 @@ const K_EVENT_HOT_KEY_EXCLUSIVE: u32 = 1;
 const HOTKEY_SIGNATURE: u32 = u32::from_be_bytes(*b"SMIX");
 const HOTKEY_ID_TOGGLE_POPOVER: u32 = 1;
 const HOTKEY_ID_TOGGLE_MUTE: u32 = 2;
-
-// macOS ANSI virtual keycodes (HIToolbox Events.h) + Option|Shift modifiers.
-const K_VK_ANSI_S: u32 = 1;
-const K_VK_ANSI_M: u32 = 46;
-const MOD_OPTION_SHIFT: u32 = 2048 | 512;
 
 struct CallbackContext {
     tx: Sender<HotKeyAction>,
@@ -146,13 +142,19 @@ fn is_gone_status(status: i32) -> bool {
     status == 0 || status == PARAM_ERR || status == EVENT_NOT_FOUND_ERR
 }
 
-/// RAII manager for global Carbon hotkeys (`⌥⇧S` and `⌥⇧M`), dynamically toggleable at runtime.
+/// RAII manager for global Carbon hotkeys, dynamically rebindable and toggleable at runtime.
 pub struct HotKeyManager {
     ctx_ptr: *mut CallbackContext,
     handler_ref: *mut c_void,
     popover_key_ref: *mut c_void,
     mute_key_ref: *mut c_void,
     desired_enabled: bool,
+    desired_popover: HotkeyBinding,
+    desired_mute: HotkeyBinding,
+    registered_popover: Option<HotkeyBinding>,
+    registered_mute: Option<HotkeyBinding>,
+    /// Temporarily unregisters global shortcuts while the user is recording a new keystroke.
+    suspended: bool,
     last_error: Option<String>,
 }
 
@@ -160,6 +162,9 @@ impl std::fmt::Debug for HotKeyManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HotKeyManager")
             .field("desired_enabled", &self.desired_enabled)
+            .field("suspended", &self.suspended)
+            .field("desired_popover", &self.desired_popover)
+            .field("desired_mute", &self.desired_mute)
             .field("popover_registered", &(!self.popover_key_ref.is_null()))
             .field("mute_registered", &(!self.mute_key_ref.is_null()))
             .field("last_error", &self.last_error)
@@ -170,7 +175,12 @@ impl std::fmt::Debug for HotKeyManager {
 impl HotKeyManager {
     /// Creates the hotkey manager on the main thread and registers shortcuts if `enabled`.
     #[must_use]
-    pub fn new(tx: Sender<HotKeyAction>, enabled: bool) -> Self {
+    pub fn new(
+        tx: Sender<HotKeyAction>,
+        enabled: bool,
+        popover: HotkeyBinding,
+        mute: HotkeyBinding,
+    ) -> Self {
         let ctx_ptr = Box::into_raw(Box::new(CallbackContext {
             tx,
             disarmed: AtomicBool::new(false),
@@ -181,10 +191,15 @@ impl HotKeyManager {
             popover_key_ref: std::ptr::null_mut(),
             mute_key_ref: std::ptr::null_mut(),
             desired_enabled: false,
+            desired_popover: popover,
+            desired_mute: mute,
+            registered_popover: None,
+            registered_mute: None,
+            suspended: false,
             last_error: None,
         };
         if enabled {
-            mgr.set_enabled(true);
+            mgr.sync(true, popover, mute);
         }
         mgr
     }
@@ -193,6 +208,33 @@ impl HotKeyManager {
     #[must_use]
     pub fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
+    }
+
+    /// Temporarily suspends Carbon registration while recording a custom shortcut so existing
+    /// global bindings do not intercept keystrokes destined for the recorder UI.
+    pub fn set_suspended(&mut self, suspended: bool) {
+        if self.suspended == suspended {
+            return;
+        }
+        self.suspended = suspended;
+        self.apply_registration();
+    }
+
+    /// Dynamically registers, rebinds, or unregisters the global shortcuts.
+    ///
+    /// Only calls Carbon APIs when `enabled` or either binding actually changed (so routine
+    /// engine wakes never churn Carbon or spam warnings when another app owns a shortcut).
+    pub fn sync(&mut self, enabled: bool, popover: HotkeyBinding, mute: HotkeyBinding) {
+        if self.desired_enabled == enabled
+            && self.desired_popover == popover
+            && self.desired_mute == mute
+        {
+            return;
+        }
+        self.desired_enabled = enabled;
+        self.desired_popover = popover;
+        self.desired_mute = mute;
+        self.apply_registration();
     }
 
     fn ensure_handler_installed(&mut self) -> Result<(), String> {
@@ -233,18 +275,9 @@ impl HotKeyManager {
         }
     }
 
-    /// Dynamically registers or unregisters the global shortcuts (`⌥⇧S`, `⌥⇧M`).
-    ///
-    /// Only retries failed registrations on explicit `false -> true` transitions (so routine
-    /// engine wakes never spam Carbon calls or warnings when another app owns a shortcut).
-    pub fn set_enabled(&mut self, enabled: bool) {
-        if self.desired_enabled == enabled {
-            return;
-        }
-        self.desired_enabled = enabled;
-
+    fn apply_registration(&mut self) {
         if MainThreadMarker::new().is_none() {
-            if enabled {
+            if self.desired_enabled && !self.suspended {
                 self.last_error = Some("Global shortcuts require the main thread".to_owned());
             } else {
                 self.last_error = None;
@@ -252,15 +285,33 @@ impl HotKeyManager {
             return;
         }
 
-        if !enabled {
+        if !self.desired_enabled || self.suspended {
             self.unregister_keys();
-            self.last_error = None;
+            if !self.desired_enabled {
+                self.last_error = None;
+            }
             return;
         }
 
         if let Err(err) = self.ensure_handler_installed() {
             self.last_error = Some(err);
             return;
+        }
+
+        let popover = self.desired_popover;
+        let mute = self.desired_mute;
+
+        // Unregister any changed bindings BEFORE registering new ones so swapping or reassigning
+        // shortcuts between the two slots never self-collides inside Carbon.
+        let need_popover_unregister =
+            !self.popover_key_ref.is_null() && self.registered_popover != Some(popover);
+        let need_mute_unregister =
+            !self.mute_key_ref.is_null() && self.registered_mute != Some(mute);
+        if need_popover_unregister {
+            self.unregister_popover_key();
+        }
+        if need_mute_unregister {
+            self.unregister_mute_key();
         }
 
         // SAFETY: Verified on the main thread; Carbon out-refs are written into local pointers
@@ -272,12 +323,12 @@ impl HotKeyManager {
                 return;
             }
 
-            let mut failed: Vec<&'static str> = Vec::new();
+            let mut failed: Vec<String> = Vec::new();
             if self.popover_key_ref.is_null() {
                 let mut key_ref: *mut c_void = std::ptr::null_mut();
                 let s1 = RegisterEventHotKey(
-                    K_VK_ANSI_S,
-                    MOD_OPTION_SHIFT,
+                    popover.key_code,
+                    popover.carbon_modifiers(),
                     EventHotKeyID {
                         signature: HOTKEY_SIGNATURE,
                         id: HOTKEY_ID_TOGGLE_POPOVER,
@@ -288,17 +339,19 @@ impl HotKeyManager {
                 );
                 if s1 == 0 && !key_ref.is_null() {
                     self.popover_key_ref = key_ref;
+                    self.registered_popover = Some(popover);
                 } else {
-                    warn!(status = s1, "Failed to register global hotkey ⌥⇧S");
-                    failed.push("⌥⇧S");
+                    let label = popover.format_display();
+                    warn!(status = s1, shortcut = %label, "Failed to register popover global hotkey");
+                    failed.push(label);
                 }
             }
 
             if self.mute_key_ref.is_null() {
                 let mut key_ref: *mut c_void = std::ptr::null_mut();
                 let s2 = RegisterEventHotKey(
-                    K_VK_ANSI_M,
-                    MOD_OPTION_SHIFT,
+                    mute.key_code,
+                    mute.carbon_modifiers(),
                     EventHotKeyID {
                         signature: HOTKEY_SIGNATURE,
                         id: HOTKEY_ID_TOGGLE_MUTE,
@@ -309,15 +362,21 @@ impl HotKeyManager {
                 );
                 if s2 == 0 && !key_ref.is_null() {
                     self.mute_key_ref = key_ref;
+                    self.registered_mute = Some(mute);
                 } else {
-                    warn!(status = s2, "Failed to register global hotkey ⌥⇧M");
-                    failed.push("⌥⇧M");
+                    let label = mute.format_display();
+                    warn!(status = s2, shortcut = %label, "Failed to register mute global hotkey");
+                    failed.push(label);
                 }
             }
 
             if failed.is_empty() {
                 self.last_error = None;
-                debug!("Registered global hotkeys: ⌥⇧S (popover), ⌥⇧M (mute)");
+                debug!(
+                    popover = %popover.format_display(),
+                    mute = %mute.format_display(),
+                    "Registered global hotkeys"
+                );
             } else {
                 self.last_error = Some(format!(
                     "Could not register {} (already in use by another app or macOS)",
@@ -327,30 +386,43 @@ impl HotKeyManager {
         }
     }
 
-    fn unregister_keys(&mut self) {
-        if MainThreadMarker::new().is_none() {
+    fn unregister_popover_key(&mut self) {
+        if MainThreadMarker::new().is_none() || self.popover_key_ref.is_null() {
             return;
         }
-        // SAFETY: Unregisters previously registered Carbon hotkey refs on the main thread;
-        // retains any ref whose unregistration failed unexpectedly so cleanup can retry later.
-        unsafe {
-            if !self.popover_key_ref.is_null() {
-                let st = UnregisterEventHotKey(self.popover_key_ref);
-                if is_gone_status(st) {
-                    self.popover_key_ref = std::ptr::null_mut();
-                } else {
-                    warn!(status = st, "UnregisterEventHotKey failed for ⌥⇧S");
-                }
-            }
-            if !self.mute_key_ref.is_null() {
-                let st = UnregisterEventHotKey(self.mute_key_ref);
-                if is_gone_status(st) {
-                    self.mute_key_ref = std::ptr::null_mut();
-                } else {
-                    warn!(status = st, "UnregisterEventHotKey failed for ⌥⇧M");
-                }
-            }
+        // SAFETY: Unregisters previously registered Carbon hotkey ref on the main thread.
+        let st = unsafe { UnregisterEventHotKey(self.popover_key_ref) };
+        if is_gone_status(st) {
+            self.popover_key_ref = std::ptr::null_mut();
+            self.registered_popover = None;
+        } else {
+            warn!(
+                status = st,
+                "UnregisterEventHotKey failed for popover shortcut"
+            );
         }
+    }
+
+    fn unregister_mute_key(&mut self) {
+        if MainThreadMarker::new().is_none() || self.mute_key_ref.is_null() {
+            return;
+        }
+        // SAFETY: Unregisters previously registered Carbon hotkey ref on the main thread.
+        let st = unsafe { UnregisterEventHotKey(self.mute_key_ref) };
+        if is_gone_status(st) {
+            self.mute_key_ref = std::ptr::null_mut();
+            self.registered_mute = None;
+        } else {
+            warn!(
+                status = st,
+                "UnregisterEventHotKey failed for mute shortcut"
+            );
+        }
+    }
+
+    fn unregister_keys(&mut self) {
+        self.unregister_popover_key();
+        self.unregister_mute_key();
     }
 }
 

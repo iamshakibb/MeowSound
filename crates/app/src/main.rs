@@ -14,7 +14,7 @@ use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{
     App, AppContext as _, Bounds, Global, WindowBounds, WindowKind, WindowOptions, px, size,
 };
-use sound_mix_engine::{AudioEngineHandle, EngineCommand};
+use sound_mix_engine::{AudioEngineHandle, EngineCommand, HotkeyBinding};
 use tracing_subscriber::EnvFilter;
 
 use crate::macos_hotkeys::{HotKeyAction, HotKeyManager};
@@ -32,6 +32,36 @@ struct AppGlobals {
 }
 
 impl Global for AppGlobals {}
+
+/// Temporarily suspends or resumes Carbon global hotkeys while recording a custom shortcut.
+pub fn set_hotkeys_suspended(cx: &mut App, suspended: bool) {
+    let mut hk_err = None;
+    if cx.has_global::<AppGlobals>() {
+        let globals = cx.global_mut::<AppGlobals>();
+        globals.hotkeys.set_suspended(suspended);
+        hk_err = globals.hotkeys.last_error().map(str::to_owned);
+    }
+    if cx.has_global::<HotkeyStatusGlobal>() {
+        let status = cx.global_mut::<HotkeyStatusGlobal>();
+        status.suspended = suspended;
+        status.error = hk_err;
+    }
+}
+
+/// Immediately applies updated global hotkey settings to Carbon without waiting for an engine tick.
+pub fn apply_hotkeys_now(cx: &mut App, enabled: bool, popover: HotkeyBinding, mute: HotkeyBinding) {
+    let mut hk_err = None;
+    if cx.has_global::<AppGlobals>() {
+        let globals = cx.global_mut::<AppGlobals>();
+        globals.hotkeys.sync(enabled, popover, mute);
+        hk_err = globals.hotkeys.last_error().map(str::to_owned);
+    }
+    if cx.has_global::<HotkeyStatusGlobal>() {
+        let status = cx.global_mut::<HotkeyStatusGlobal>();
+        status.enabled = enabled;
+        status.error = hk_err;
+    }
+}
 
 fn icon_state_from_flags(output_muted: Option<bool>, call_unduck_active: bool) -> TrayIconState {
     if output_muted.unwrap_or(false) {
@@ -83,14 +113,23 @@ fn main() {
             }
             set_accessory_activation_policy();
 
-            let (_, init_muted, init_unduck, init_hotkeys_enabled) = client.tray_and_hotkey_state();
+            let init_state = client.tray_and_hotkey_state();
             let mut tray = TrayHandle::install(tray_tx);
             if let Some(ref mut t) = tray {
-                t.set_status_icon(icon_state_from_flags(init_muted, init_unduck));
+                t.set_status_icon(icon_state_from_flags(
+                    init_state.output_muted,
+                    init_state.call_unduck_active,
+                ));
             }
-            let hotkeys = HotKeyManager::new(hotkey_tx, init_hotkeys_enabled);
+            let hotkeys = HotKeyManager::new(
+                hotkey_tx,
+                init_state.global_hotkeys_enabled,
+                init_state.popover_hotkey,
+                init_state.mute_hotkey,
+            );
             cx.set_global(HotkeyStatusGlobal {
-                enabled: init_hotkeys_enabled,
+                enabled: init_state.global_hotkeys_enabled,
+                suspended: false,
                 error: hotkeys.last_error().map(str::to_owned),
             });
             let quit_sub = cx.on_app_quit(|cx| {
@@ -151,9 +190,8 @@ fn main() {
                     cx.update(|app| match sig {
                         UiSignal::Idle => {}
                         UiSignal::EngineChanged => {
-                            let (_, out_muted, call_unduck, hotkeys_enabled) =
-                                client_for_events.tray_and_hotkey_state();
-                            if !hotkeys_enabled {
+                            let state = client_for_events.tray_and_hotkey_state();
+                            if !state.global_hotkeys_enabled {
                                 // Drain any stale hotkey actions queued before disablement.
                                 while hotkey_rx.try_recv().is_ok() {}
                             }
@@ -162,16 +200,20 @@ fn main() {
                                 let globals = app.global_mut::<AppGlobals>();
                                 if let Some(ref mut t) = globals.tray {
                                     t.set_status_icon(icon_state_from_flags(
-                                        out_muted,
-                                        call_unduck,
+                                        state.output_muted,
+                                        state.call_unduck_active,
                                     ));
                                 }
-                                globals.hotkeys.set_enabled(hotkeys_enabled);
+                                globals.hotkeys.sync(
+                                    state.global_hotkeys_enabled,
+                                    state.popover_hotkey,
+                                    state.mute_hotkey,
+                                );
                                 hk_err = globals.hotkeys.last_error().map(str::to_owned);
                             }
                             if app.has_global::<HotkeyStatusGlobal>() {
                                 let hk_global = app.global_mut::<HotkeyStatusGlobal>();
-                                hk_global.enabled = hotkeys_enabled;
+                                hk_global.enabled = state.global_hotkeys_enabled;
                                 hk_global.error = hk_err;
                             }
                             if let Some((window_handle, view_entity)) = &popover {
@@ -187,8 +229,12 @@ fn main() {
                         UiSignal::HotKey(action) => {
                             let ui_allows = app
                                 .try_global::<HotkeyStatusGlobal>()
-                                .is_none_or(|g| g.enabled);
-                            if !ui_allows || !client_for_events.tray_and_hotkey_state().3 {
+                                .is_none_or(|g| g.enabled && !g.suspended);
+                            if !ui_allows
+                                || !client_for_events
+                                    .tray_and_hotkey_state()
+                                    .global_hotkeys_enabled
+                            {
                                 return;
                             }
                             match action {
