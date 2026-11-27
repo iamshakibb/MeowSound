@@ -1,0 +1,322 @@
+//! Core Audio process discovery and responsible-application grouping.
+//!
+//! Browsers (Zen, Firefox, Chrome, Arc) and Electron apps emit audio from helper
+//! processes (`plugin-container`, `Renderer`, `Helper`). We resolve each PID's
+//! responsible parent app via macOS `responsibility_get_pid_responsible_for_pid`
+//! and `NSRunningApplication`, grouping all helper `AudioObjectID`s under one app.
+
+use std::collections::BTreeMap;
+use std::ffi::CStr;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use cidre::core_audio as ca;
+use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{HalError, Result};
+
+/// Grouped application currently registered with Core Audio.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioAppInfo {
+    /// Stable identifier for persisting per-app settings (bundle ID or executable name).
+    pub app_key: String,
+    /// Human-readable display name (e.g., "Zen", "Spotify", "WhatsApp").
+    pub display_name: String,
+    /// macOS bundle identifier if the app is a bundle.
+    pub bundle_id: Option<String>,
+    /// Path to the `.app` bundle (used by the UI to load the native app icon).
+    pub bundle_path: Option<PathBuf>,
+    /// Responsible root PID.
+    pub root_pid: i32,
+    /// All active Core Audio process PIDs belonging to this app.
+    pub pids: Vec<i32>,
+    /// All Core Audio Process `AudioObjectID`s to pass to `CATapDescription`.
+    pub process_obj_ids: Vec<u32>,
+    /// True if any process in this group is actively rendering output audio.
+    pub is_playing_output: bool,
+    /// True if any process in this group is actively capturing microphone/input audio.
+    pub is_capturing_input: bool,
+    /// True for normal user-facing GUI applications (false for headless macOS system daemons).
+    pub is_user_app: bool,
+    /// True for macOS system call daemons (`avconferenced`, `callservicesd`) used to detect
+    /// active FaceTime/Continuity calls even when no user app owns the VPAU stream.
+    pub is_system_call_daemon: bool,
+}
+
+impl AudioAppInfo {
+    /// True when the app is simultaneously playing output and capturing input
+    /// (duplex voice/video call like WhatsApp, FaceTime, Zoom, Teams, Discord),
+    /// or is a system call daemon actively streaming call audio.
+    #[must_use]
+    pub fn is_active_voice_call(&self) -> bool {
+        (self.is_playing_output && self.is_capturing_input)
+            || (self.is_system_call_daemon && (self.is_playing_output || self.is_capturing_input))
+    }
+}
+
+type ResponsibilityFn = unsafe extern "C" fn(libc::pid_t) -> libc::pid_t;
+
+fn responsible_pid(pid: i32) -> i32 {
+    static SYM: OnceLock<Option<ResponsibilityFn>> = OnceLock::new();
+    let func = *SYM.get_or_init(|| {
+        // SAFETY: `dlsym(RTLD_DEFAULT, ...)` resolves macOS's exported
+        // `responsibility_get_pid_responsible_for_pid` symbol if available.
+        unsafe {
+            let ptr = libc::dlsym(
+                libc::RTLD_DEFAULT,
+                c"responsibility_get_pid_responsible_for_pid".as_ptr(),
+            );
+            if ptr.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<*mut std::ffi::c_void, ResponsibilityFn>(ptr))
+            }
+        }
+    });
+
+    if let Some(f) = func {
+        // SAFETY: Passing a valid POSIX pid_t returns the responsible parent pid_t or <= 0 on error.
+        let resp = unsafe { f(pid) };
+        if resp > 0 {
+            return resp;
+        }
+    }
+    pid
+}
+
+#[link(name = "System", kind = "dylib")]
+unsafe extern "C" {
+    fn proc_pidpath(pid: libc::c_int, buffer: *mut libc::c_void, buffersize: u32) -> libc::c_int;
+}
+
+fn executable_name_for_pid(pid: i32) -> Option<String> {
+    let mut buf = [0u8; 4096];
+    // SAFETY: `proc_pidpath` writes at most `buf.len()` bytes including NUL terminator.
+    let len = unsafe { proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if len <= 0 {
+        return None;
+    }
+    let slice = &buf[..(len as usize).min(buf.len())];
+    let path_str = CStr::from_bytes_until_nul(slice)
+        .ok()
+        .and_then(|c| c.to_str().ok())
+        .or_else(|| std::str::from_utf8(slice).ok())?;
+    PathBuf::from(path_str)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(ToOwned::to_owned)
+}
+
+struct RunningAppMeta {
+    bundle_id: Option<String>,
+    display_name: Option<String>,
+    bundle_path: Option<PathBuf>,
+    is_regular_or_accessory: bool,
+}
+
+fn clean_display_name(raw: &str) -> String {
+    raw.trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{feff}'
+            )
+    })
+    .to_owned()
+}
+
+fn running_app_meta(pid: i32) -> RunningAppMeta {
+    let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid);
+    let Some(app) = app else {
+        return RunningAppMeta {
+            bundle_id: None,
+            display_name: None,
+            bundle_path: None,
+            is_regular_or_accessory: false,
+        };
+    };
+    let bundle_id = app.bundleIdentifier().map(|s| s.to_string());
+    let display_name = app
+        .localizedName()
+        .map(|s| clean_display_name(&s.to_string()))
+        .filter(|s| !s.is_empty());
+    let bundle_path = app
+        .bundleURL()
+        .and_then(|u| u.path())
+        .map(|p| PathBuf::from(p.to_string()));
+    let policy = app.activationPolicy();
+    let is_regular_or_accessory = matches!(
+        policy,
+        NSApplicationActivationPolicy::Regular | NSApplicationActivationPolicy::Accessory
+    );
+    RunningAppMeta {
+        bundle_id,
+        display_name,
+        bundle_path,
+        is_regular_or_accessory,
+    }
+}
+
+/// Lists all audio-capable applications grouped by responsible parent app.
+///
+/// Automatically excludes SoundMix's own PID to prevent feedback loops, and wraps
+/// AppKit/Foundation queries in an `autoreleasepool` so background worker threads
+/// never leak autoreleased Obj-C objects.
+pub fn list_audio_apps() -> Result<Vec<AudioAppInfo>> {
+    objc2::rc::autoreleasepool(|_| list_audio_apps_inner())
+}
+
+fn list_audio_apps_inner() -> Result<Vec<AudioAppInfo>> {
+    let self_pid = std::process::id() as i32;
+    let procs = ca::System::processes()
+        .map_err(|e| HalError::from_status(e.0.get(), "System::processes"))?;
+
+    let mut groups: BTreeMap<String, AudioAppInfo> = BTreeMap::new();
+
+    for proc_obj in procs {
+        let Ok(pid) = proc_obj.pid() else {
+            continue;
+        };
+        if pid == self_pid || pid <= 0 {
+            continue;
+        }
+
+        let resp_pid = responsible_pid(pid);
+        if resp_pid == self_pid {
+            continue;
+        }
+
+        let ca_bundle_id = proc_obj
+            .bundle_id()
+            .ok()
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty());
+
+        let is_playing_output = proc_obj.is_running_output().unwrap_or(false);
+        let is_capturing_input = proc_obj.is_running_input().unwrap_or(false);
+
+        let resp_meta = running_app_meta(resp_pid);
+        let self_meta = if resp_meta.bundle_id.is_none() && resp_pid != pid {
+            running_app_meta(pid)
+        } else {
+            RunningAppMeta {
+                bundle_id: None,
+                display_name: None,
+                bundle_path: None,
+                is_regular_or_accessory: false,
+            }
+        };
+
+        let bundle_id = resp_meta.bundle_id.or(self_meta.bundle_id).or(ca_bundle_id);
+
+        // Skip internal system audio daemons that should never be tapped.
+        if let Some(ref bid) = bundle_id
+            && is_excluded_daemon_bundle(bid)
+        {
+            continue;
+        }
+
+        let exec_name = executable_name_for_pid(resp_pid)
+            .or_else(|| executable_name_for_pid(pid))
+            .unwrap_or_else(|| format!("pid-{resp_pid}"));
+
+        let display_name = resp_meta
+            .display_name
+            .or(self_meta.display_name)
+            .unwrap_or_else(|| clean_display_name(&exec_name));
+
+        let app_key = bundle_id
+            .clone()
+            .unwrap_or_else(|| format!("exec:{exec_name}"));
+
+        let bundle_path = resp_meta.bundle_path.or(self_meta.bundle_path);
+        let is_system_call_daemon = bundle_id
+            .as_deref()
+            .is_some_and(is_apple_call_daemon_bundle);
+        let is_apple_background = bundle_id.as_deref().is_some_and(is_apple_background_bundle);
+        let is_user_app = !is_system_call_daemon
+            && !is_apple_background
+            && (resp_meta.is_regular_or_accessory
+                || self_meta.is_regular_or_accessory
+                || bundle_path
+                    .as_ref()
+                    .and_then(|p| p.to_str())
+                    .is_some_and(|p| p.contains("/Applications/")));
+
+        let entry = groups
+            .entry(app_key.clone())
+            .or_insert_with(|| AudioAppInfo {
+                app_key,
+                display_name,
+                bundle_id,
+                bundle_path,
+                root_pid: resp_pid,
+                pids: Vec::new(),
+                process_obj_ids: Vec::new(),
+                is_playing_output: false,
+                is_capturing_input: false,
+                is_user_app,
+                is_system_call_daemon,
+            });
+
+        if !entry.pids.contains(&pid) {
+            entry.pids.push(pid);
+        }
+        let obj_id = proc_obj.0.0;
+        if !entry.process_obj_ids.contains(&obj_id) {
+            entry.process_obj_ids.push(obj_id);
+        }
+        entry.is_playing_output |= is_playing_output;
+        entry.is_capturing_input |= is_capturing_input;
+        entry.is_user_app |= is_user_app;
+    }
+
+    let mut apps: Vec<AudioAppInfo> = groups.into_values().collect();
+    apps.sort_by(|a, b| {
+        b.is_playing_output
+            .cmp(&a.is_playing_output)
+            .then_with(|| b.is_user_app.cmp(&a.is_user_app))
+            .then_with(|| {
+                a.display_name
+                    .to_lowercase()
+                    .cmp(&b.display_name.to_lowercase())
+            })
+    });
+    Ok(apps)
+}
+
+fn is_excluded_daemon_bundle(bundle_id: &str) -> bool {
+    matches!(
+        bundle_id,
+        "dev.soundmix.app"
+            | "com.apple.audio.coreaudiod"
+            | "com.apple.systemsoundserverd"
+            | "com.apple.Siri"
+            | "com.apple.siri.embeddedspeech"
+            | "com.rogueamoeba.arkaudiod"
+    )
+}
+
+fn is_apple_call_daemon_bundle(bundle_id: &str) -> bool {
+    matches!(
+        bundle_id,
+        "com.apple.avconferenced" | "com.apple.TelephonyUtilities"
+    )
+}
+
+fn is_apple_background_bundle(bundle_id: &str) -> bool {
+    matches!(
+        bundle_id,
+        "com.apple.controlcenter"
+            | "com.apple.loginwindow"
+            | "com.apple.universalaccessd"
+            | "com.apple.assistantd"
+            | "com.apple.audiomxd"
+            | "com.apple.mediaremoted"
+            | "com.apple.CoreSpeech"
+            | "com.apple.accessibility.heard"
+            | "com.apple.cmio.ContinuityCaptureAgent"
+            | "com.apple.audio.Core-Audio-Driver-Service.helper"
+    )
+}

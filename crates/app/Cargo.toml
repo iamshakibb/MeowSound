@@ -1,0 +1,22 @@
+[package]
+name = "sound-mix-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+crossbeam-channel.workspace = true
+gpui-kit.workspace = true
+objc2.workspace = true
+objc2-app-kit.workspace = true
+objc2-foundation.workspace = true
+raw-window-handle.workspace = true
+sound-mix-dsp = { path = "../dsp" }
+sound-mix-engine = { path = "../engine" }
+sound-mix-hal = { path = "../audio-hal" }
+tracing.workspace = true
+tracing-subscriber.workspace = true

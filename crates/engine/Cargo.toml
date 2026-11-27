@@ -1,0 +1,18 @@
+[package]
+name = "sound-mix-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+crossbeam-channel.workspace = true
+directories.workspace = true
+serde.workspace = true
+sound-mix-dsp = { path = "../dsp" }
+sound-mix-hal = { path = "../audio-hal" }
+thiserror.workspace = true
+toml.workspace = true
+tracing.workspace = true

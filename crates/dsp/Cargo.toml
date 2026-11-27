@@ -1,0 +1,10 @@
+[package]
+name = "sound-mix-dsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

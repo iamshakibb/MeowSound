@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Builds and signs SoundMix.app with LSUIElement=true and NSAudioCaptureUsageDescription.
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+PROFILE="${1:-release}"
+CERT_NAME="${SOUNDMIX_CERT_NAME:-SoundMix Local Dev}"
+
+if [[ "${PROFILE}" == "release" ]]; then
+  cargo build --manifest-path "${ROOT_DIR}/Cargo.toml" --release -p sound-mix-app -p sound-mix-cli
+  BIN_DIR="${ROOT_DIR}/target/release"
+else
+  cargo build --manifest-path "${ROOT_DIR}/Cargo.toml" -p sound-mix-app -p sound-mix-cli
+  BIN_DIR="${ROOT_DIR}/target/debug"
+fi
+
+APP_DIR="${BIN_DIR}/SoundMix.app"
+rm -rf "${APP_DIR}"
+mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
+
+cp "${BIN_DIR}/sound-mix-app" "${APP_DIR}/Contents/MacOS/SoundMix"
+cp "${BIN_DIR}/sound-mix" "${APP_DIR}/Contents/MacOS/sound-mix"
+
+cat > "${APP_DIR}/Contents/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleExecutable</key>
+  <string>SoundMix</string>
+  <key>CFBundleIdentifier</key>
+  <string>dev.soundmix.app</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>SoundMix</string>
+  <key>CFBundleDisplayName</key>
+  <string>SoundMix</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>0.1.0</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>14.2</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>SoundMix uses local System Audio Recording solely for real-time per-app volume, mute, and output routing. No audio is recorded or transmitted.</string>
+</dict>
+</plist>
+EOF
+
+SIGN_ID="-"
+CERT_HASH="$(security find-identity -p codesigning | grep -F "\"${CERT_NAME}\"" | head -n 1 | awk '{print $2}' || true)"
+if [[ -n "${CERT_HASH}" ]]; then
+  SIGN_ID="${CERT_HASH}"
+else
+  echo "Warning: '${CERT_NAME}' not found; falling back to ad-hoc signing (run ./scripts/make_cert.sh for stable TCC permissions)."
+fi
+
+codesign --force --deep --sign "${SIGN_ID}" "${APP_DIR}"
+codesign --verify --deep --strict "${APP_DIR}"
+echo "Built and signed: ${APP_DIR} (identity: ${SIGN_ID})"
