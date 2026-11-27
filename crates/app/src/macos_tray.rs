@@ -216,15 +216,26 @@ pub fn fallback_top_right_anchor() -> (f64, f64) {
     (x, y)
 }
 
+/// Visual status states reflected in the macOS menu bar icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayIconState {
+    Normal,
+    OutputMuted,
+    CallUnDuck,
+}
+
 /// Owns the macOS `NSStatusItem` and Obj-C click target for the process lifetime.
 pub struct TrayHandle {
-    _status_item: Retained<NSStatusItem>,
+    status_item: Retained<NSStatusItem>,
     _target: Retained<TrayTarget>,
+    icon_state: TrayIconState,
 }
 
 impl std::fmt::Debug for TrayHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TrayHandle").finish_non_exhaustive()
+        f.debug_struct("TrayHandle")
+            .field("icon_state", &self.icon_state)
+            .finish_non_exhaustive()
     }
 }
 
@@ -238,23 +249,7 @@ impl TrayHandle {
         let target = TrayTarget::new(mtm, tx);
 
         if let Some(button) = status_item.button(mtm) {
-            let sym = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-                &NSString::from_str("slider.horizontal.3"),
-                Some(&NSString::from_str("SoundMix")),
-            )
-            .or_else(|| {
-                NSImage::imageWithSystemSymbolName_accessibilityDescription(
-                    &NSString::from_str("speaker.wave.2.fill"),
-                    Some(&NSString::from_str("SoundMix")),
-                )
-            });
-
-            if let Some(img) = sym {
-                img.setTemplate(true);
-                button.setImage(Some(&img));
-            } else {
-                button.setTitle(&NSString::from_str("SM"));
-            }
+            Self::apply_icon_to_button(&button, TrayIconState::Normal);
 
             // Receive both left- and right-click releases.
             let mask = NSEventMask::LeftMouseUp | NSEventMask::RightMouseUp;
@@ -267,9 +262,59 @@ impl TrayHandle {
         }
 
         Some(Self {
-            _status_item: status_item,
+            status_item,
             _target: target,
+            icon_state: TrayIconState::Normal,
         })
+    }
+
+    /// Updates the menu bar SF Symbol and tooltip only when `state` changes (zero idle work).
+    pub fn set_status_icon(&mut self, state: TrayIconState) {
+        if self.icon_state == state {
+            return;
+        }
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        if let Some(button) = self.status_item.button(mtm) {
+            Self::apply_icon_to_button(&button, state);
+            self.icon_state = state;
+        }
+    }
+
+    fn apply_icon_to_button(button: &objc2_app_kit::NSStatusBarButton, state: TrayIconState) {
+        let (primary_sym, fallback_sym, tooltip) = match state {
+            TrayIconState::Normal => ("slider.horizontal.3", "speaker.wave.2.fill", "SoundMix"),
+            TrayIconState::OutputMuted => (
+                "speaker.slash.fill",
+                "speaker.slash",
+                "SoundMix — Output Muted",
+            ),
+            TrayIconState::CallUnDuck => (
+                "speaker.wave.2.fill",
+                "slider.horizontal.3",
+                "SoundMix — Call Un-Duck active",
+            ),
+        };
+        let sym = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            &NSString::from_str(primary_sym),
+            Some(&NSString::from_str(tooltip)),
+        )
+        .or_else(|| {
+            NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &NSString::from_str(fallback_sym),
+                Some(&NSString::from_str(tooltip)),
+            )
+        });
+        button.setToolTip(Some(&NSString::from_str(tooltip)));
+        if let Some(img) = sym {
+            img.setTemplate(true);
+            button.setTitle(&NSString::new());
+            button.setImage(Some(&img));
+        } else {
+            button.setImage(None);
+            button.setTitle(&NSString::from_str("SM"));
+        }
     }
 }
 

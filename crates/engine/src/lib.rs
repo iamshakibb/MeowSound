@@ -9,8 +9,8 @@ pub mod config;
 pub mod engine;
 
 pub use config::{
-    AppRule, OutputGroupConfig, SoundMixConfig, TapDecisionInput, allocate_unique_group_id,
-    sanitize_group_id, should_tap_app,
+    AppRule, CustomEqPreset, OutputGroupConfig, SoundMixConfig, TapDecisionInput,
+    allocate_unique_group_id, allocate_unique_preset_id, sanitize_group_id, should_tap_app,
 };
 pub use engine::{
     AppMixerRow, AudioEngineHandle, EngineClient, EngineCommand, MixerSnapshot, OutputGroupStatus,

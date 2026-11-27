@@ -1,17 +1,20 @@
-//! Real-time per-tap audio buffer processor (10-band EQ + smoothed gain + soft limiter + VU).
+//! Real-time per-tap audio buffer processor (10-band EQ + mono downmix + L/R balance + gain + soft limiter + VU).
 
 use crate::eq::{AtomicEqParams, GraphicEq};
-use crate::gain::{AtomicGainParams, GainSmoother};
+use crate::gain::{AtomicGainParams, GainSmoother, balance_gains};
 use crate::limiter::soft_limit;
 use crate::meter::AtomicVuMeter;
 
-/// Default ramp time constant (ms) for click-free volume and mute transitions.
+/// Default ramp time constant (ms) for click-free volume, balance, and mute transitions.
 pub const DEFAULT_RAMP_MS: f32 = 5.0;
 
 /// Per-tap RT audio processor owned exclusively by the Core Audio `IOProc` thread.
 #[derive(Debug)]
 pub struct TapDspProcessor {
     smoother: GainSmoother,
+    pan_l_smoother: GainSmoother,
+    pan_r_smoother: GainSmoother,
+    mono_smoother: GainSmoother,
     eq: GraphicEq,
     /// Number of consecutive all-zero input buffers observed (used to detect
     /// silent TCC permission denial without touching the RT thread's timing).
@@ -30,8 +33,31 @@ pub struct BufferStats {
 impl TapDspProcessor {
     #[must_use]
     pub fn new(initial_gain: f32, sample_rate_hz: f32) -> Self {
+        Self::with_stereo(initial_gain, 0.0, false, sample_rate_hz)
+    }
+
+    #[must_use]
+    pub fn with_balance(initial_gain: f32, initial_balance: f32, sample_rate_hz: f32) -> Self {
+        Self::with_stereo(initial_gain, initial_balance, false, sample_rate_hz)
+    }
+
+    #[must_use]
+    pub fn with_stereo(
+        initial_gain: f32,
+        initial_balance: f32,
+        initial_mono: bool,
+        sample_rate_hz: f32,
+    ) -> Self {
+        let (init_l, init_r) = balance_gains(initial_balance);
         Self {
             smoother: GainSmoother::new(initial_gain, sample_rate_hz, DEFAULT_RAMP_MS),
+            pan_l_smoother: GainSmoother::new(init_l, sample_rate_hz, DEFAULT_RAMP_MS),
+            pan_r_smoother: GainSmoother::new(init_r, sample_rate_hz, DEFAULT_RAMP_MS),
+            mono_smoother: GainSmoother::new(
+                if initial_mono { 1.0 } else { 0.0 },
+                sample_rate_hz,
+                DEFAULT_RAMP_MS,
+            ),
             eq: GraphicEq::new(sample_rate_hz),
             consecutive_zero_buffers: 0,
         }
@@ -49,30 +75,74 @@ impl TapDspProcessor {
         self.smoother.next(target)
     }
 
+    /// Applies channel scaling + smooth boost soft-limiter to an EQ-processed sample.
+    ///
+    /// Limiter activation and the `(1.0, 1.15]` crossfade blend are driven by the shared
+    /// `app_gain` and EQ boost state (not per-channel pan) so both stereo channels follow the
+    /// exact same monotonic shaping curve and panning can never make the attenuated channel
+    /// louder than the favored channel.
+    #[inline]
+    fn shape_post_eq(&self, eq_out: f32, app_gain: f32, channel_gain: f32) -> f32 {
+        let scaled = eq_out * channel_gain;
+        if self.eq.has_positive_boost() {
+            soft_limit(scaled)
+        } else if app_gain <= 1.0 {
+            scaled.clamp(-1.0, 1.0)
+        } else {
+            // Smoothly crossfade from linear unity to soft-limiter across (1.0, 1.15] so crossing
+            // 100% -> 101% never causes a step discontinuity on full-scale audio.
+            let blend = ((app_gain - 1.0) / 0.15).clamp(0.0, 1.0);
+            let linear = scaled.clamp(-1.0, 1.0);
+            let limited = soft_limit(scaled);
+            linear + (limited - linear) * blend
+        }
+    }
+
     /// Processes a single sample on `channel` through optional 10-band EQ, gain, and limiter.
     ///
-    /// Returns `(abs_clean_input, shaped_output)` so silence detection always reflects
-    /// pre-EQ/pre-gain input activity.
+    /// Returns `(abs_clean_input, shaped_output)` so callers can track pre-gain input silence
+    /// detection accurately even while muted.
     #[inline]
     #[must_use]
     pub fn process_sample(&mut self, channel: usize, raw: f32, gain: f32) -> (f32, f32) {
         let clean_in = if raw.is_finite() { raw } else { 0.0 };
         let eq_out = self.eq.process_sample(channel, clean_in);
-        let scaled = eq_out * gain;
-        let out = if self.eq.has_positive_boost() {
-            // Positive EQ boost can push unity-gain audio above 0 dBFS; soft-limit cleanly.
-            soft_limit(scaled)
-        } else if gain <= 1.0 {
-            scaled.clamp(-1.0, 1.0)
-        } else {
-            // Smooth crossfade into soft_limit across (1.0, 1.15] so direct(100%) -> tapped(101%)
-            // has no step discontinuity even on full-scale 1.0 PCM.
-            let blend = ((gain - 1.0) / 0.15).clamp(0.0, 1.0);
-            let linear = scaled.clamp(-1.0, 1.0);
-            let limited = soft_limit(scaled);
-            linear + (limited - linear) * blend
-        };
-        (clean_in.abs(), out)
+        (clean_in.abs(), self.shape_post_eq(eq_out, gain, gain))
+    }
+
+    /// Processes a stereo pair `(raw_l, raw_r)` through 10-band EQ, click-free smoothed mono
+    /// downmix, smoothed L/R balance, smoothed gain, and soft limiter.
+    ///
+    /// Returns `(abs_clean_input_peak, out_l, out_r)`.
+    #[inline]
+    #[must_use]
+    pub fn process_stereo_frame(
+        &mut self,
+        raw_l: f32,
+        raw_r: f32,
+        gain: f32,
+        target_pan_l: f32,
+        target_pan_r: f32,
+        mono: bool,
+    ) -> (f32, f32, f32) {
+        let clean_l = if raw_l.is_finite() { raw_l } else { 0.0 };
+        let clean_r = if raw_r.is_finite() { raw_r } else { 0.0 };
+        let in_peak = clean_l.abs().max(clean_r.abs());
+
+        let mut eq_l = self.eq.process_sample(0, clean_l);
+        let mut eq_r = self.eq.process_sample(1, clean_r);
+        let mono_mix = self.mono_smoother.next(if mono { 1.0 } else { 0.0 });
+        if mono_mix > 0.0 {
+            let mid = f32::midpoint(eq_l, eq_r);
+            eq_l += (mid - eq_l) * mono_mix;
+            eq_r += (mid - eq_r) * mono_mix;
+        }
+
+        let pan_l = self.pan_l_smoother.next(target_pan_l);
+        let pan_r = self.pan_r_smoother.next(target_pan_r);
+        let out_l = self.shape_post_eq(eq_l, gain, gain * pan_l);
+        let out_r = self.shape_post_eq(eq_r, gain, gain * pan_r);
+        (in_peak, out_l, out_r)
     }
 
     /// Records per-buffer peak VU and updates the silence streak counter once per callback.
@@ -103,12 +173,17 @@ impl TapDspProcessor {
         let sample_count = input.len().min(output.len());
         let frame_count = sample_count / ch;
         let target = params.effective_target();
+        let (balance, mono) = params.load_stereo();
+        let (target_pan_l, target_pan_r) = balance_gains(balance);
 
         let mut in_peak = 0.0_f32;
         let mut out_peak_l = 0.0_f32;
         let mut out_peak_r = 0.0_f32;
 
         if target == 0.0 && self.smoother.current() == 0.0 {
+            self.pan_l_smoother.snap(target_pan_l);
+            self.pan_r_smoother.snap(target_pan_r);
+            self.mono_smoother.snap(if mono { 1.0 } else { 0.0 });
             for &s in &input[..frame_count * ch] {
                 if s.is_finite() {
                     in_peak = in_peak.max(s.abs());
@@ -121,17 +196,30 @@ impl TapDspProcessor {
         for frame in 0..frame_count {
             let gain = self.smoother.next(target);
             let base = frame * ch;
-            for c in 0..ch {
-                let (abs_in, shaped) = self.process_sample(c, input[base + c], gain);
-                in_peak = in_peak.max(abs_in);
-                output[base + c] = shaped;
-
-                let abs_out = shaped.abs();
-                if c == 0 {
-                    out_peak_l = out_peak_l.max(abs_out);
-                } else if c == 1 {
-                    out_peak_r = out_peak_r.max(abs_out);
+            if ch >= 2 {
+                let (frame_in, out_l, out_r) = self.process_stereo_frame(
+                    input[base],
+                    input[base + 1],
+                    gain,
+                    target_pan_l,
+                    target_pan_r,
+                    mono,
+                );
+                in_peak = in_peak.max(frame_in);
+                output[base] = out_l;
+                output[base + 1] = out_r;
+                out_peak_l = out_peak_l.max(out_l.abs());
+                out_peak_r = out_peak_r.max(out_r.abs());
+                for c in 2..ch {
+                    let (abs_in, shaped) = self.process_sample(c, input[base + c], gain);
+                    in_peak = in_peak.max(abs_in);
+                    output[base + c] = shaped;
                 }
+            } else {
+                let (abs_in, shaped) = self.process_sample(0, input[base], gain);
+                in_peak = in_peak.max(abs_in);
+                output[base] = shaped;
+                out_peak_l = out_peak_l.max(shaped.abs());
             }
         }
 
@@ -166,18 +254,28 @@ impl TapDspProcessor {
             return self.finish_buffer(0.0, 0.0, 0.0, meter);
         }
 
-        let frames = outputs[..ch_count]
+        let active_out_ch = if ch_count == 1 && outputs.len() >= 2 {
+            2
+        } else {
+            ch_count
+        };
+        let frames = outputs[..active_out_ch]
             .iter()
             .map(|o| o.len())
             .max()
             .unwrap_or(0);
         let target = params.effective_target();
+        let (balance, mono) = params.load_stereo();
+        let (target_pan_l, target_pan_r) = balance_gains(balance);
 
         let mut in_peak = 0.0_f32;
         let mut out_peak_l = 0.0_f32;
         let mut out_peak_r = 0.0_f32;
 
         if target == 0.0 && self.smoother.current() == 0.0 {
+            self.pan_l_smoother.snap(target_pan_l);
+            self.pan_r_smoother.snap(target_pan_r);
+            self.mono_smoother.snap(if mono { 1.0 } else { 0.0 });
             for ch_in in inputs.iter().take(ch_count) {
                 for &s in *ch_in {
                     if s.is_finite() {
@@ -193,42 +291,59 @@ impl TapDspProcessor {
 
         for frame in 0..frames {
             let gain = self.smoother.next(target);
-            for c in 0..ch_count {
-                let raw = inputs[c].get(frame).copied().unwrap_or(0.0);
-                let (abs_in, shaped) = self.process_sample(c, raw, gain);
-                in_peak = in_peak.max(abs_in);
-
-                if let Some(dst) = outputs[c].get_mut(frame) {
-                    *dst = shaped;
-                    let abs_out = shaped.abs();
-                    if c == 0 {
-                        out_peak_l = out_peak_l.max(abs_out);
-                    } else if c == 1 {
-                        out_peak_r = out_peak_r.max(abs_out);
+            if ch_count >= 2 {
+                let raw_l = inputs[0].get(frame).copied().unwrap_or(0.0);
+                let raw_r = inputs[1].get(frame).copied().unwrap_or(0.0);
+                let (frame_in, out_l, out_r) =
+                    self.process_stereo_frame(raw_l, raw_r, gain, target_pan_l, target_pan_r, mono);
+                in_peak = in_peak.max(frame_in);
+                if let Some(dst) = outputs[0].get_mut(frame) {
+                    *dst = out_l;
+                    out_peak_l = out_peak_l.max(out_l.abs());
+                }
+                if let Some(dst) = outputs[1].get_mut(frame) {
+                    *dst = out_r;
+                    out_peak_r = out_peak_r.max(out_r.abs());
+                }
+                for c in 2..ch_count {
+                    let raw = inputs[c].get(frame).copied().unwrap_or(0.0);
+                    let (abs_in, shaped) = self.process_sample(c, raw, gain);
+                    in_peak = in_peak.max(abs_in);
+                    if let Some(dst) = outputs[c].get_mut(frame) {
+                        *dst = shaped;
                     }
+                }
+            } else if outputs.len() >= 2 {
+                // Mono input mirrored into stereo output through the exact smoothed stereo path
+                // so balance smoothing, soft-limiting, and mismatched buffer lengths stay clean.
+                let raw = inputs[0].get(frame).copied().unwrap_or(0.0);
+                let (frame_in, out_l, out_r) =
+                    self.process_stereo_frame(raw, raw, gain, target_pan_l, target_pan_r, mono);
+                in_peak = in_peak.max(frame_in);
+                if let Some(dst) = outputs[0].get_mut(frame) {
+                    *dst = out_l;
+                    out_peak_l = out_peak_l.max(out_l.abs());
+                }
+                if let Some(dst) = outputs[1].get_mut(frame) {
+                    *dst = out_r;
+                    out_peak_r = out_peak_r.max(out_r.abs());
+                }
+            } else {
+                let raw = inputs[0].get(frame).copied().unwrap_or(0.0);
+                let (abs_in, shaped) = self.process_sample(0, raw, gain);
+                in_peak = in_peak.max(abs_in);
+                if let Some(dst) = outputs[0].get_mut(frame) {
+                    *dst = shaped;
+                    out_peak_l = out_peak_l.max(shaped.abs());
                 }
             }
         }
 
-        // Mirror mono input into stereo right channel when output has >= 2 channels.
-        if ch_count == 1 && outputs.len() >= 2 {
-            let (first, rest) = outputs.split_at_mut(1);
-            let copy_len = first[0].len().min(rest[0].len());
-            rest[0][..copy_len].copy_from_slice(&first[0][..copy_len]);
-            if rest[0].len() > copy_len {
-                rest[0][copy_len..].fill(0.0);
-            }
-            for extra in rest.iter_mut().skip(1) {
-                extra.fill(0.0);
-            }
+        for extra in outputs.iter_mut().skip(active_out_ch) {
+            extra.fill(0.0);
+        }
+        if active_out_ch == 1 {
             out_peak_r = out_peak_l;
-        } else {
-            for extra in outputs.iter_mut().skip(ch_count) {
-                extra.fill(0.0);
-            }
-            if ch_count == 1 {
-                out_peak_r = out_peak_l;
-            }
         }
 
         self.finish_buffer(in_peak, out_peak_l, out_peak_r, meter)
@@ -275,6 +390,112 @@ mod tests {
     }
 
     #[test]
+    fn stereo_balance_and_mono_downmix_behave_predictably() {
+        let eq = AtomicEqParams::default();
+        let meter = AtomicVuMeter::new();
+
+        // Full left balance (-1.0) silences right channel and preserves left.
+        let left_only = AtomicGainParams::with_stereo(1.0, false, -1.0, false);
+        let mut proc = TapDspProcessor::with_balance(1.0, -1.0, 48_000.0);
+        let input = [0.6_f32, 0.4, 0.6, 0.4];
+        let mut out = [0.0_f32; 4];
+        proc.process_interleaved(&input, &mut out, 2, &left_only, &eq, &meter);
+        assert!((out[0] - 0.6).abs() < 1e-5);
+        assert!(out[1].abs() < 1e-5);
+
+        // Mono downmix + right balance (+0.5): mid = (0.8 + 0.0)/2 = 0.4; L = 0.2, R = 0.4.
+        let mono_right = AtomicGainParams::with_stereo(1.0, false, 0.5, true);
+        let mut proc2 = TapDspProcessor::with_stereo(1.0, 0.5, true, 48_000.0);
+        let input2 = [0.8_f32, 0.0, 0.8, 0.0];
+        let mut out2 = [0.0_f32; 4];
+        proc2.process_interleaved(&input2, &mut out2, 2, &mono_right, &eq, &meter);
+        assert!((out2[0] - 0.2).abs() < 1e-5, "out2={out2:?}");
+        assert!((out2[1] - 0.4).abs() < 1e-5, "out2={out2:?}");
+    }
+
+    #[test]
+    fn mono_toggle_crossfades_smoothly_without_clicks() {
+        let params = AtomicGainParams::with_stereo(1.0, false, 0.0, false);
+        let eq = AtomicEqParams::default();
+        let meter = AtomicVuMeter::new();
+        let mut proc = TapDspProcessor::with_stereo(1.0, 0.0, false, 48_000.0);
+
+        let frames = 2048;
+        let mut input = Vec::with_capacity(frames * 2);
+        for _ in 0..frames {
+            input.push(0.8);
+            input.push(-0.8);
+        }
+        let mut out = vec![0.0_f32; frames * 2];
+
+        // Switch mono ON mid-playback; output must ramp smoothly from [0.8, -0.8] -> [0.0, 0.0].
+        params.set_mono(true);
+        proc.process_interleaved(&input, &mut out, 2, &params, &eq, &meter);
+
+        assert!(
+            (out[0] - 0.8).abs() < 0.02,
+            "first frame clicked: {}",
+            out[0]
+        );
+        for w in out.as_chunks::<2>().0.windows(2) {
+            let step_l = (w[1][0] - w[0][0]).abs();
+            let step_r = (w[1][1] - w[0][1]).abs();
+            assert!(step_l < 0.02, "left mono click: {step_l}");
+            assert!(step_r < 0.02, "right mono click: {step_r}");
+        }
+        assert!(out[out.len() - 2].abs() < 1e-3);
+        assert!(out[out.len() - 1].abs() < 1e-3);
+    }
+
+    #[test]
+    fn boost_with_balance_never_inverts_channel_levels() {
+        let params = AtomicGainParams::with_stereo(2.0, false, 0.5, false);
+        let eq = AtomicEqParams::default();
+        let meter = AtomicVuMeter::new();
+        let mut proc = TapDspProcessor::with_stereo(2.0, 0.5, false, 48_000.0);
+
+        let input = [1.0_f32, 1.0, 1.0, 1.0];
+        let mut out = [0.0_f32; 4];
+        proc.process_interleaved(&input, &mut out, 2, &params, &eq, &meter);
+
+        assert!(
+            out[0] < out[1],
+            "attenuated left ({}) must stay quieter than favored right ({})",
+            out[0],
+            out[1]
+        );
+        assert!(out[1] <= 0.991);
+    }
+
+    #[test]
+    fn planar_mono_balance_is_smoothed_and_handles_mismatched_lengths() {
+        let params = AtomicGainParams::with_stereo(1.0, false, 0.0, false);
+        let eq = AtomicEqParams::default();
+        let meter = AtomicVuMeter::new();
+        let mut proc = TapDspProcessor::with_stereo(1.0, 0.0, false, 48_000.0);
+
+        // Ramp to full Right (+1.0) on mono planar input with out_l longer than out_r.
+        params.set_balance(1.0);
+        let mono_in = vec![0.8_f32; 2048];
+        let mut out_l = vec![0.0_f32; 2048];
+        let mut out_r = vec![0.0_f32; 1024];
+        proc.process_planar(
+            &[&mono_in[..]],
+            &mut [&mut out_l[..], &mut out_r[..]],
+            &params,
+            &eq,
+            &meter,
+        );
+
+        // Smooth ramp on left without step click, and tail past out_r.len() is silenced.
+        for w in out_l.windows(2) {
+            assert!((w[1] - w[0]).abs() < 0.02, "planar mono pan click");
+        }
+        assert!(out_l[2047].abs() < 1e-3, "tail leaked: {}", out_l[2047]);
+        assert!((out_r[1023] - 0.8).abs() < 1e-3);
+    }
+
+    #[test]
     fn boost_200_percent_uses_soft_limiter_without_clipping() {
         let params = AtomicGainParams::new(2.0, false);
         let eq = AtomicEqParams::default();
@@ -298,7 +519,6 @@ mod tests {
         let meter = AtomicVuMeter::new();
         let mut proc = TapDspProcessor::new(1.0, 48_000.0);
 
-        // Loud 1 kHz stereo sine (0.6 peak * +12 dB ~= 2.4 peak before soft-limiter).
         let frames = 2048;
         let mut input = Vec::with_capacity(frames * 2);
         for i in 0..frames {

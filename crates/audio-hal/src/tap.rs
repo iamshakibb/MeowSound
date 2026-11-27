@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use cidre::{arc, cat, cf, core_audio as ca, ns, os};
 use sound_mix_dsp::{
     AtomicEqParams, AtomicGainParams, AtomicVuMeter, EQ_BAND_COUNT, TapDspProcessor, VuReading,
+    balance_gains,
 };
 use tracing::debug;
 
@@ -262,6 +263,8 @@ fn process_stacked_multi_stream(
     };
 
     let target = ctx.shared.params.effective_target();
+    let (balance, mono) = ctx.shared.params.load_stereo();
+    let (pan_l, pan_r) = balance_gains(balance);
     let mut in_peak = 0.0_f32;
     let mut left_peak = 0.0_f32;
     let mut right_peak = 0.0_f32;
@@ -280,13 +283,14 @@ fn process_stacked_multi_stream(
             )
         };
 
-        let (abs_l, out_l) = ctx.dsp.process_sample(0, raw_l, gain);
-        let (abs_r, out_r) = ctx.dsp.process_sample(1, raw_r, gain);
-        in_peak = in_peak.max(abs_l).max(abs_r);
+        let (frame_in, out_l, out_r) = ctx
+            .dsp
+            .process_stereo_frame(raw_l, raw_r, gain, pan_l, pan_r, mono);
+        in_peak = in_peak.max(frame_in);
         left_peak = left_peak.max(out_l.abs());
         right_peak = right_peak.max(out_r.abs());
 
-        let mono = f32::midpoint(out_l, out_r);
+        let mono_mix = f32::midpoint(out_l, out_r);
         for (buf_idx, ob) in out_bufs.iter_mut().enumerate() {
             if ob.data.is_null() {
                 continue;
@@ -309,7 +313,7 @@ fn process_stacked_multi_stream(
                 let ptr = ob.data.cast::<f32>().add(base);
                 match role {
                     StackedOutRole::MonoMix => {
-                        *ptr = mono;
+                        *ptr = mono_mix;
                     }
                     StackedOutRole::PlanarLeft => {
                         *ptr = out_l;
@@ -319,7 +323,7 @@ fn process_stacked_multi_stream(
                     }
                     StackedOutRole::StereoInterleaved => {
                         if out_ch == 1 {
-                            *ptr = mono;
+                            *ptr = mono_mix;
                         } else {
                             *ptr = out_l;
                             *ptr.add(1) = out_r;
@@ -366,6 +370,8 @@ fn process_single_to_single(
         ctx.dsp.sync_eq(&ctx.shared.eq_params);
         let frames = (in_slice.len() / in_ch).min(out_slice.len() / out_ch);
         let target = ctx.shared.params.effective_target();
+        let (balance, mono) = ctx.shared.params.load_stereo();
+        let (pan_l, pan_r) = balance_gains(balance);
         out_slice.fill(0.0);
 
         let mut in_peak = 0.0_f32;
@@ -382,9 +388,10 @@ fn process_single_to_single(
             } else {
                 raw_l
             };
-            let (in_l, out_l) = ctx.dsp.process_sample(0, raw_l, gain);
-            let (in_r, out_r) = ctx.dsp.process_sample(1, raw_r, gain);
-            in_peak = in_peak.max(in_l).max(in_r);
+            let (frame_in, out_l, out_r) = ctx
+                .dsp
+                .process_stereo_frame(raw_l, raw_r, gain, pan_l, pan_r, mono);
+            in_peak = in_peak.max(frame_in);
 
             if out_ch == 1 {
                 let mono = f32::midpoint(out_l, out_r);
@@ -464,6 +471,8 @@ fn process_interleaved_to_planar(
     }
 
     let target = ctx.shared.params.effective_target();
+    let (balance, mono) = ctx.shared.params.load_stereo();
+    let (pan_l, pan_r) = balance_gains(balance);
     let mut in_peak = 0.0_f32;
     let mut left_peak = 0.0_f32;
     let mut right_peak = 0.0_f32;
@@ -477,9 +486,10 @@ fn process_interleaved_to_planar(
         } else {
             raw_l
         };
-        let (in_l, out_l) = ctx.dsp.process_sample(0, raw_l, gain);
-        let (in_r, out_r) = ctx.dsp.process_sample(1, raw_r, gain);
-        in_peak = in_peak.max(in_l).max(in_r);
+        let (frame_in, out_l, out_r) = ctx
+            .dsp
+            .process_stereo_frame(raw_l, raw_r, gain, pan_l, pan_r, mono);
+        in_peak = in_peak.max(frame_in);
 
         let samples = [out_l, out_r];
         for (c, sample) in samples.iter().copied().enumerate().take(out_active) {
@@ -541,6 +551,8 @@ fn process_planar_to_interleaved(
 
     let frames = (out_slice.len() / out_ch).min(in_l.len().max(in_r.len()));
     let target = ctx.shared.params.effective_target();
+    let (balance, mono) = ctx.shared.params.load_stereo();
+    let (pan_l, pan_r) = balance_gains(balance);
     let mut in_peak = 0.0_f32;
     let mut left_peak = 0.0_f32;
     let mut right_peak = 0.0_f32;
@@ -553,9 +565,10 @@ fn process_planar_to_interleaved(
         } else {
             in_r.get(frame).copied().unwrap_or(0.0)
         };
-        let (abs_l, out_l) = ctx.dsp.process_sample(0, raw_l, gain);
-        let (abs_r, out_r) = ctx.dsp.process_sample(1, raw_r, gain);
-        in_peak = in_peak.max(abs_l).max(abs_r);
+        let (frame_in, out_l, out_r) = ctx
+            .dsp
+            .process_stereo_frame(raw_l, raw_r, gain, pan_l, pan_r, mono);
+        in_peak = in_peak.max(frame_in);
 
         let base = frame * out_ch;
         if out_ch == 1 {
@@ -692,9 +705,37 @@ impl std::fmt::Debug for ProcessTapSession {
     }
 }
 
+/// Initial lock-free DSP parameters applied from sample frame 0 of a new `ProcessTapSession`.
+#[derive(Debug, Clone, Copy)]
+pub struct TapInitialDsp {
+    pub gain: f32,
+    pub muted: bool,
+    pub balance: f32,
+    pub mono_downmix: bool,
+    /// When true on a newly attached live tap, start the mono smoother at stereo (`0.0`) so
+    /// enabling Mono on an already-playing app crossfades smoothly instead of clicking on frame 0.
+    pub ramp_mono_from_stereo: bool,
+    pub eq_enabled: bool,
+    pub eq_bands_db: [f32; EQ_BAND_COUNT],
+}
+
+impl Default for TapInitialDsp {
+    fn default() -> Self {
+        Self {
+            gain: 1.0,
+            muted: false,
+            balance: 0.0,
+            mono_downmix: false,
+            ramp_mono_from_stereo: false,
+            eq_enabled: false,
+            eq_bands_db: [0.0; EQ_BAND_COUNT],
+        }
+    }
+}
+
 impl ProcessTapSession {
     /// Creates and starts a live process tap for `process_obj_ids` routed to a single `output_uid`
-    /// with flat/disabled EQ.
+    /// with flat/disabled EQ and centered stereo balance.
     pub fn start(
         app_key: String,
         process_obj_ids: Vec<u32>,
@@ -703,31 +744,27 @@ impl ProcessTapSession {
         initial_muted: bool,
     ) -> Result<Self> {
         let hw_uids = vec![output_uid.clone()];
-        Self::start_with_eq(
+        Self::start_with_dsp(
             app_key,
             process_obj_ids,
             output_uid,
             hw_uids,
-            initial_gain,
-            initial_muted,
-            false,
-            &[0.0; EQ_BAND_COUNT],
+            TapInitialDsp {
+                gain: initial_gain,
+                muted: initial_muted,
+                ..Default::default()
+            },
         )
     }
 
-    /// Creates and starts a live process tap with initial 10-band EQ parameters and support
-    /// for one or more concrete hardware output sub-devices (supporting Multi-Device Output
-    /// Groups directly without forbidden nested Core Audio aggregates).
-    #[allow(clippy::too_many_arguments)]
-    pub fn start_with_eq(
+    /// Creates and starts a live process tap with initial gain, balance, mono, and 10-band EQ
+    /// parameters across one or more concrete hardware output sub-devices.
+    pub fn start_with_dsp(
         app_key: String,
         process_obj_ids: Vec<u32>,
         output_uid: String,
         hw_output_uids: Vec<String>,
-        initial_gain: f32,
-        initial_muted: bool,
-        eq_enabled: bool,
-        eq_bands_db: &[f32; EQ_BAND_COUNT],
+        initial: TapInitialDsp,
     ) -> Result<Self> {
         if process_obj_ids.is_empty() {
             return Err(HalError::EmptyProcessList);
@@ -879,17 +916,27 @@ impl ProcessTapSession {
         let tap_input_count = total_input_streams.saturating_sub(tap_input_start).max(1);
 
         let shared = Arc::new(RtShared {
-            params: AtomicGainParams::new(initial_gain, initial_muted),
-            eq_params: AtomicEqParams::new(eq_enabled, eq_bands_db),
+            params: AtomicGainParams::with_stereo(
+                initial.gain,
+                initial.muted,
+                initial.balance,
+                initial.mono_downmix,
+            ),
+            eq_params: AtomicEqParams::new(initial.eq_enabled, &initial.eq_bands_db),
             meter: AtomicVuMeter::new(),
             heartbeat: AtomicU64::new(0),
             consecutive_zeros: AtomicU32::new(0),
             unsupported_layout: AtomicBool::new(false),
         });
-        let effective_init = if initial_muted { 0.0 } else { initial_gain };
+        let effective_init = if initial.muted { 0.0 } else { initial.gain };
         let ctx_box = Box::new(IoProcContext {
             shared: Arc::clone(&shared),
-            dsp: TapDspProcessor::new(effective_init, primary_sample_rate),
+            dsp: TapDspProcessor::with_stereo(
+                effective_init,
+                initial.balance,
+                initial.mono_downmix && !initial.ramp_mono_from_stereo,
+                primary_sample_rate,
+            ),
             tap_input_start,
             tap_input_count,
             is_stacked,
@@ -954,7 +1001,9 @@ impl ProcessTapSession {
             hw_input_streams,
             total_input_streams,
             is_stacked,
-            eq_enabled,
+            eq_enabled = initial.eq_enabled,
+            balance = initial.balance,
+            mono = initial.mono_downmix,
             "Started ProcessTapSession"
         );
 
@@ -991,6 +1040,11 @@ impl ProcessTapSession {
     /// Updates gain & mute lock-free (takes effect smoothly on the very next audio sample).
     pub fn set_gain_and_mute(&self, gain: f32, muted: bool) {
         self.shared.params.set(gain, muted);
+    }
+
+    /// Updates stereo L/R balance (`[-1.0, 1.0]`) and mono-downmix lock-free.
+    pub fn set_balance_and_mono(&self, balance: f32, mono: bool) {
+        self.shared.params.set_stereo(balance, mono);
     }
 
     /// Updates 10-band EQ enable state and all band gains lock-free (no-op if unchanged).

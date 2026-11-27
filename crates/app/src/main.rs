@@ -1,6 +1,7 @@
 //! SoundMix — lightweight macOS menu bar audio controller built with Rust, GPUI Kit, and Core Audio Process Taps.
 
 mod login_item;
+mod macos_hotkeys;
 mod macos_tray;
 mod mixer_view;
 
@@ -16,19 +17,31 @@ use gpui_kit::{
 use sound_mix_engine::{AudioEngineHandle, EngineCommand};
 use tracing_subscriber::EnvFilter;
 
+use crate::macos_hotkeys::{HotKeyAction, HotKeyManager};
 use crate::macos_tray::{
-    POPOVER_HEIGHT, POPOVER_WIDTH, TrayEvent, TrayHandle, fallback_top_right_anchor,
+    POPOVER_HEIGHT, POPOVER_WIDTH, TrayEvent, TrayHandle, TrayIconState, fallback_top_right_anchor,
     set_accessory_activation_policy, show_popover_window,
 };
-use crate::mixer_view::SoundMixView;
+use crate::mixer_view::{HotkeyStatusGlobal, SoundMixView};
 
 struct AppGlobals {
     engine: AudioEngineHandle,
-    _tray: Option<TrayHandle>,
+    tray: Option<TrayHandle>,
+    hotkeys: HotKeyManager,
     _quit_sub: gpui_kit::Subscription,
 }
 
 impl Global for AppGlobals {}
+
+fn icon_state_from_flags(output_muted: Option<bool>, call_unduck_active: bool) -> TrayIconState {
+    if output_muted.unwrap_or(false) {
+        TrayIconState::OutputMuted
+    } else if call_unduck_active {
+        TrayIconState::CallUnDuck
+    } else {
+        TrayIconState::Normal
+    }
+}
 
 fn main() {
     tracing_subscriber::fmt()
@@ -57,6 +70,7 @@ fn main() {
     let client = engine.ui_client();
 
     let (tray_tx, tray_rx) = bounded::<TrayEvent>(16);
+    let (hotkey_tx, hotkey_rx) = bounded::<HotKeyAction>(16);
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -69,7 +83,16 @@ fn main() {
             }
             set_accessory_activation_policy();
 
-            let tray = TrayHandle::install(tray_tx);
+            let (_, init_muted, init_unduck, init_hotkeys_enabled) = client.tray_and_hotkey_state();
+            let mut tray = TrayHandle::install(tray_tx);
+            if let Some(ref mut t) = tray {
+                t.set_status_icon(icon_state_from_flags(init_muted, init_unduck));
+            }
+            let hotkeys = HotKeyManager::new(hotkey_tx, init_hotkeys_enabled);
+            cx.set_global(HotkeyStatusGlobal {
+                enabled: init_hotkeys_enabled,
+                error: hotkeys.last_error().map(str::to_owned),
+            });
             let quit_sub = cx.on_app_quit(|cx| {
                 if cx.has_global::<AppGlobals>() {
                     cx.global_mut::<AppGlobals>().engine.shutdown();
@@ -78,7 +101,8 @@ fn main() {
             });
             cx.set_global(AppGlobals {
                 engine,
-                _tray: tray,
+                tray,
+                hotkeys,
                 _quit_sub: quit_sub,
             });
 
@@ -97,8 +121,8 @@ fn main() {
                     None
                 };
 
-            // Event-driven bridge: blocks on a background executor waiting for tray clicks
-            // or engine state updates — zero polling / 0% idle CPU when closed.
+            // Event-driven bridge: blocks on a background executor waiting for tray clicks,
+            // global Carbon hotkeys, or engine state updates — zero polling / 0% idle CPU.
             let client_for_events = client.clone();
             cx.spawn(async move |cx| {
                 loop {
@@ -106,11 +130,13 @@ fn main() {
                         .background_executor()
                         .spawn({
                             let tray_rx = tray_rx.clone();
+                            let hotkey_rx = hotkey_rx.clone();
                             let wake_rx = wake_rx.clone();
                             async move {
                                 let timeout = crossbeam_channel::after(Duration::from_secs(60));
                                 crossbeam_channel::select! {
                                     recv(tray_rx) -> ev => ev.ok().map(UiSignal::Tray),
+                                    recv(hotkey_rx) -> hk => hk.ok().map(UiSignal::HotKey),
                                     recv(wake_rx) -> _ => Some(UiSignal::EngineChanged),
                                     recv(timeout) -> _ => Some(UiSignal::Idle),
                                 }
@@ -125,6 +151,29 @@ fn main() {
                     cx.update(|app| match sig {
                         UiSignal::Idle => {}
                         UiSignal::EngineChanged => {
+                            let (_, out_muted, call_unduck, hotkeys_enabled) =
+                                client_for_events.tray_and_hotkey_state();
+                            if !hotkeys_enabled {
+                                // Drain any stale hotkey actions queued before disablement.
+                                while hotkey_rx.try_recv().is_ok() {}
+                            }
+                            let mut hk_err: Option<String> = None;
+                            if app.has_global::<AppGlobals>() {
+                                let globals = app.global_mut::<AppGlobals>();
+                                if let Some(ref mut t) = globals.tray {
+                                    t.set_status_icon(icon_state_from_flags(
+                                        out_muted,
+                                        call_unduck,
+                                    ));
+                                }
+                                globals.hotkeys.set_enabled(hotkeys_enabled);
+                                hk_err = globals.hotkeys.last_error().map(str::to_owned);
+                            }
+                            if app.has_global::<HotkeyStatusGlobal>() {
+                                let hk_global = app.global_mut::<HotkeyStatusGlobal>();
+                                hk_global.enabled = hotkeys_enabled;
+                                hk_global.error = hk_err;
+                            }
                             if let Some((window_handle, view_entity)) = &popover {
                                 let _ = window_handle.update(app, |_, window, app| {
                                     view_entity.update(app, |view, cx| {
@@ -135,45 +184,47 @@ fn main() {
                                 });
                             }
                         }
-                        UiSignal::Tray(TrayEvent::Quit) => {
-                            app.quit();
+                        UiSignal::HotKey(action) => {
+                            let ui_allows = app
+                                .try_global::<HotkeyStatusGlobal>()
+                                .is_none_or(|g| g.enabled);
+                            if !ui_allows || !client_for_events.tray_and_hotkey_state().3 {
+                                return;
+                            }
+                            match action {
+                                HotKeyAction::ToggleOutputMute => {
+                                    client_for_events.send(
+                                        EngineCommand::ToggleDefaultOutputMuteIfHotkeysEnabled,
+                                    );
+                                }
+                                HotKeyAction::TogglePopover => {
+                                    let (anchor_x, anchor_y) = fallback_top_right_anchor();
+                                    toggle_popover(
+                                        app,
+                                        &mut popover,
+                                        &client_for_events,
+                                        sync_system_theme,
+                                        anchor_x,
+                                        anchor_y,
+                                    );
+                                }
+                            }
                         }
                         UiSignal::Tray(TrayEvent::ToggleOutputMute) => {
                             client_for_events.send(EngineCommand::ToggleDefaultOutputMute);
                         }
+                        UiSignal::Tray(TrayEvent::Quit) => {
+                            app.quit();
+                        }
                         UiSignal::Tray(TrayEvent::TogglePopover { anchor_x, anchor_y }) => {
-                            if let Some((window_handle, view_entity)) = &popover {
-                                let res = window_handle.update(app, |_, window, app| {
-                                    view_entity.update(app, |view, cx| {
-                                        if view.is_visible() {
-                                            view.set_visible(false, window, cx);
-                                        } else {
-                                            let pinned = view.is_pinned();
-                                            show_popover_window(
-                                                window, anchor_x, anchor_y, pinned, pinned,
-                                            );
-                                            view.set_visible(true, window, cx);
-                                        }
-                                    });
-                                });
-                                if res.is_err() {
-                                    popover = Some(create_popover_window(
-                                        app,
-                                        client_for_events.clone(),
-                                        sync_system_theme,
-                                        anchor_x,
-                                        anchor_y,
-                                    ));
-                                }
-                            } else {
-                                popover = Some(create_popover_window(
-                                    app,
-                                    client_for_events.clone(),
-                                    sync_system_theme,
-                                    anchor_x,
-                                    anchor_y,
-                                ));
-                            }
+                            toggle_popover(
+                                app,
+                                &mut popover,
+                                &client_for_events,
+                                sync_system_theme,
+                                anchor_x,
+                                anchor_y,
+                            );
                         }
                         UiSignal::Tray(TrayEvent::ShowPopover { anchor_x, anchor_y }) => {
                             if let Some((window_handle, view_entity)) = &popover {
@@ -212,6 +263,46 @@ fn main() {
         });
 }
 
+fn toggle_popover(
+    app: &mut App,
+    popover: &mut Option<(gpui_kit::AnyWindowHandle, gpui_kit::Entity<SoundMixView>)>,
+    client: &sound_mix_engine::EngineClient,
+    sync_system_theme: bool,
+    anchor_x: f64,
+    anchor_y: f64,
+) {
+    if let Some((window_handle, view_entity)) = popover.as_ref() {
+        let res = window_handle.update(app, |_, window, app| {
+            view_entity.update(app, |view, cx| {
+                if view.is_visible() {
+                    view.set_visible(false, window, cx);
+                } else {
+                    let pinned = view.is_pinned();
+                    show_popover_window(window, anchor_x, anchor_y, pinned, pinned);
+                    view.set_visible(true, window, cx);
+                }
+            });
+        });
+        if res.is_err() {
+            *popover = Some(create_popover_window(
+                app,
+                client.clone(),
+                sync_system_theme,
+                anchor_x,
+                anchor_y,
+            ));
+        }
+    } else {
+        *popover = Some(create_popover_window(
+            app,
+            client.clone(),
+            sync_system_theme,
+            anchor_x,
+            anchor_y,
+        ));
+    }
+}
+
 fn create_popover_window(
     cx: &mut App,
     client: sound_mix_engine::EngineClient,
@@ -245,6 +336,7 @@ fn create_popover_window(
 
 enum UiSignal {
     Tray(TrayEvent),
+    HotKey(HotKeyAction),
     EngineChanged,
     Idle,
 }

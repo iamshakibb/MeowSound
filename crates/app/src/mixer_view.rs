@@ -19,8 +19,8 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, Image, ImageFormat, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
+    App, AppContext as _, Context, Entity, Focusable as _, Global, Image, ImageFormat,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, img, px,
 };
 use sound_mix_dsp::{EQ_BAND_COUNT, EQ_LABELS, EQ_MAX_DB, EQ_MIN_DB, EQ_PRESETS};
@@ -35,6 +35,16 @@ use crate::macos_tray::{
 };
 
 const MAX_CACHED_ICONS: usize = 64;
+
+/// Shared global status published by `HotKeyManager` so Settings can surface registration errors
+/// and immediately invalidate queued popover hotkeys when toggled off.
+#[derive(Debug, Default)]
+pub struct HotkeyStatusGlobal {
+    pub enabled: bool,
+    pub error: Option<String>,
+}
+
+impl Global for HotkeyStatusGlobal {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum OpenPicker {
@@ -59,6 +69,9 @@ struct EqBandSliderEntry {
 struct EqDrawerState {
     app_key: String,
     bands: [EqBandSliderEntry; EQ_BAND_COUNT],
+    balance_slider: Entity<SliderState>,
+    _balance_sub: Subscription,
+    last_synced_balance_pct: f32,
 }
 
 struct GroupEditorState {
@@ -91,8 +104,11 @@ pub struct SoundMixView {
 
     // Per-app slider entities keyed by `app_key`
     app_sliders: HashMap<String, AppSliderEntry>,
-    /// Lazy 10-band EQ sliders allocated ONLY for the currently expanded app.
+    /// Lazy 10-band EQ + Balance sliders allocated ONLY for the currently expanded app.
     eq_drawer: Option<EqDrawerState>,
+    /// Inline "Save Custom EQ Preset" input inside the EQ drawer.
+    saving_preset: bool,
+    preset_name_input: Entity<InputState>,
     /// Tracks which slider is actively being dragged so lagging engine snapshots never jitter the thumb.
     dragging_slider: Option<String>,
 
@@ -143,6 +159,8 @@ impl SoundMixView {
         });
         let group_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Desk + Headphones"));
+        let preset_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Preset name (e.g. Warm)"));
 
         let mut subs = Vec::new();
 
@@ -243,6 +261,8 @@ impl SoundMixView {
             last_alert_vol: init_alert,
             app_sliders: HashMap::new(),
             eq_drawer: None,
+            saving_preset: false,
+            preset_name_input,
             dragging_slider: None,
             app_icons: HashMap::new(),
             group_editor: None,
@@ -275,8 +295,19 @@ impl SoundMixView {
             self.start_meter_loop(cx);
         } else {
             self.open_picker = None;
-            if self.dragging_slider.take().is_some() {
-                self.engine.send(EngineCommand::FlushConfig);
+            self.saving_preset = false;
+            if let Some(drag_key) = self.dragging_slider.take() {
+                if drag_key == "__bal__"
+                    && let Some(ref drawer) = self.eq_drawer
+                {
+                    self.engine.send(EngineCommand::SetAppBalance {
+                        app_key: drawer.app_key.clone(),
+                        balance: drawer.last_synced_balance_pct / 100.0,
+                        dragging: false,
+                    });
+                } else {
+                    self.engine.send(EngineCommand::FlushConfig);
+                }
             }
             self.meter_task = None;
             hide_popover_window(window);
@@ -359,6 +390,7 @@ impl SoundMixView {
         if let Some(ref drag_key) = self.dragging_slider
             && !drag_key.starts_with("__sys_")
             && !drag_key.starts_with("__eq_")
+            && drag_key != "__bal__"
         {
             let still_mountable =
                 self.snapshot.apps.iter().any(|a| {
@@ -422,30 +454,43 @@ impl SoundMixView {
     }
 
     fn toggle_eq_drawer(&mut self, app_key: &str, cx: &mut Context<Self>) {
+        self.saving_preset = false;
         if self
             .eq_drawer
             .as_ref()
             .is_some_and(|d| d.app_key == app_key)
         {
-            self.eq_drawer = None;
-            if self
-                .dragging_slider
-                .as_deref()
-                .is_some_and(|k| k.starts_with("__eq_"))
+            let closed = self.eq_drawer.take();
+            if let Some(drag_key) = self.dragging_slider.as_deref()
+                && (drag_key.starts_with("__eq_") || drag_key == "__bal__")
             {
+                let was_bal = drag_key == "__bal__";
                 self.dragging_slider = None;
-                self.engine.send(EngineCommand::FlushConfig);
+                if was_bal && let Some(drawer) = closed {
+                    self.engine.send(EngineCommand::SetAppBalance {
+                        app_key: drawer.app_key,
+                        balance: drawer.last_synced_balance_pct / 100.0,
+                        dragging: false,
+                    });
+                } else {
+                    self.engine.send(EngineCommand::FlushConfig);
+                }
             }
             cx.notify();
             return;
         }
 
-        let initial_bands = self
+        let (initial_bands, initial_balance_pct) = self
             .snapshot
             .apps
             .iter()
             .find(|a| a.info.app_key == app_key)
-            .map_or([0.0; EQ_BAND_COUNT], |a| a.rule.eq_bands_db);
+            .map_or(([0.0; EQ_BAND_COUNT], 0.0_f32), |a| {
+                (
+                    a.rule.eq_bands_db,
+                    (a.rule.balance * 100.0).round().clamp(-100.0, 100.0),
+                )
+            });
 
         let key_owned = app_key.to_owned();
         let bands = std::array::from_fn(|band_idx| {
@@ -488,9 +533,51 @@ impl SoundMixView {
             }
         });
 
+        let balance_slider = cx.new(|_| {
+            SliderState::new()
+                .min(-100.0)
+                .max(100.0)
+                .default_value(initial_balance_pct)
+                .step(5.0)
+        });
+        let app_k_bal = key_owned.clone();
+        let balance_sub = cx.subscribe(
+            &balance_slider,
+            move |this, _, ev: &SliderEvent, _| match ev {
+                SliderEvent::Change(val) => {
+                    this.dragging_slider = Some("__bal__".into());
+                    let pct = val.start().clamp(-100.0, 100.0);
+                    if let Some(ref mut drawer) = this.eq_drawer
+                        && drawer.app_key == app_k_bal
+                    {
+                        drawer.last_synced_balance_pct = pct;
+                    }
+                    this.engine.send(EngineCommand::SetAppBalance {
+                        app_key: app_k_bal.clone(),
+                        balance: pct / 100.0,
+                        dragging: true,
+                    });
+                }
+                SliderEvent::Release(val) => {
+                    if this.dragging_slider.as_deref() == Some("__bal__") {
+                        this.dragging_slider = None;
+                    }
+                    let pct = val.start().clamp(-100.0, 100.0);
+                    this.engine.send(EngineCommand::SetAppBalance {
+                        app_key: app_k_bal.clone(),
+                        balance: pct / 100.0,
+                        dragging: false,
+                    });
+                }
+            },
+        );
+
         self.eq_drawer = Some(EqDrawerState {
             app_key: key_owned,
             bands,
+            balance_slider,
+            _balance_sub: balance_sub,
+            last_synced_balance_pct: initial_balance_pct,
         });
         cx.notify();
     }
@@ -505,16 +592,27 @@ impl SoundMixView {
             })
         else {
             self.eq_drawer = None;
+            self.saving_preset = false;
             if self
                 .dragging_slider
                 .as_deref()
-                .is_some_and(|k| k.starts_with("__eq_"))
+                .is_some_and(|k| k.starts_with("__eq_") || k == "__bal__")
             {
                 self.dragging_slider = None;
                 self.engine.send(EngineCommand::FlushConfig);
             }
             return;
         };
+
+        let next_bal_pct = (row.rule.balance * 100.0).round().clamp(-100.0, 100.0);
+        if self.dragging_slider.as_deref() != Some("__bal__")
+            && (next_bal_pct - drawer.last_synced_balance_pct).abs() >= 1.0
+        {
+            drawer.last_synced_balance_pct = next_bal_pct;
+            drawer
+                .balance_slider
+                .update(cx, |s, cx| s.set_value(next_bal_pct, window, cx));
+        }
 
         for (i, band) in drawer.bands.iter_mut().enumerate() {
             let drag_tag = format!("__eq_{i}__");
@@ -562,11 +660,15 @@ impl SoundMixView {
             .map_or_else(|| fallback.to_owned(), |d| d.name.clone())
     }
 
-    fn output_devices(&self) -> Vec<AudioDeviceInfo> {
+    fn output_devices_for(&self, keep_selected_uid: Option<&str>) -> Vec<AudioDeviceInfo> {
         self.snapshot
             .devices
             .iter()
-            .filter(|d| d.output_channels > 0)
+            .filter(|d| {
+                d.output_channels > 0
+                    && (!self.snapshot.config.is_device_hidden(&d.uid)
+                        || keep_selected_uid == Some(d.uid.as_str()))
+            })
             .cloned()
             .collect()
     }
@@ -580,11 +682,15 @@ impl SoundMixView {
             .collect()
     }
 
-    fn input_devices(&self) -> Vec<AudioDeviceInfo> {
+    fn input_devices_for(&self, keep_selected_uid: Option<&str>) -> Vec<AudioDeviceInfo> {
         self.snapshot
             .devices
             .iter()
-            .filter(|d| d.input_channels > 0)
+            .filter(|d| {
+                d.input_channels > 0
+                    && (!self.snapshot.config.is_device_hidden(&d.uid)
+                        || keep_selected_uid == Some(d.uid.as_str()))
+            })
             .cloned()
             .collect()
     }
@@ -864,10 +970,8 @@ impl SoundMixView {
         let in_pct = format!("{:.0}%", self.last_in_vol);
         let alert_pct = format!("{:.0}%", self.last_alert_vol);
 
-        let outputs = self.output_devices();
-        let inputs = self.input_devices();
-
         let out_picker = (self.open_picker == Some(OpenPicker::SystemOutput)).then(|| {
+            let outputs = self.output_devices_for(self.snapshot.default_output_uid.as_deref());
             Self::render_device_picker_list(
                 &OpenPicker::SystemOutput,
                 &outputs,
@@ -878,6 +982,7 @@ impl SoundMixView {
             .into_any_element()
         });
         let in_picker = (self.open_picker == Some(OpenPicker::SystemInput)).then(|| {
+            let inputs = self.input_devices_for(self.snapshot.default_input_uid.as_deref());
             Self::render_device_picker_list(
                 &OpenPicker::SystemInput,
                 &inputs,
@@ -888,6 +993,7 @@ impl SoundMixView {
             .into_any_element()
         });
         let alert_picker = (self.open_picker == Some(OpenPicker::SystemAlert)).then(|| {
+            let outputs = self.output_devices_for(self.snapshot.default_system_uid.as_deref());
             Self::render_device_picker_list(
                 &OpenPicker::SystemAlert,
                 &outputs,
@@ -1100,6 +1206,7 @@ impl SoundMixView {
     }
 
     fn render_eq_drawer(
+        &self,
         row_idx: usize,
         row: &AppMixerRow,
         drawer: &EqDrawerState,
@@ -1115,10 +1222,18 @@ impl SoundMixView {
 
         let app_key = row.info.app_key.clone();
         let eq_enabled = row.rule.eq_enabled;
+        let mono_downmix = row.rule.mono_downmix;
+        let bal_pct = drawer.last_synced_balance_pct;
+        let bal_label = format_balance_label(bal_pct);
         let active_preset = row.rule.eq_preset.as_deref();
+        let custom_presets = self.snapshot.config.custom_eq_presets.clone();
+        let current_bands = row.rule.eq_bands_db;
 
         let k_toggle = app_key.clone();
         let k_flat = app_key.clone();
+        let k_mono = app_key.clone();
+        let k_bal_reset = app_key.clone();
+        let k_save_apply = app_key.clone();
 
         v_flex()
             .mt_1()
@@ -1128,6 +1243,62 @@ impl SoundMixView {
             .border_color(border)
             .bg(bg)
             .gap_1p5()
+            // Stereo Balance + Mono Downmix row
+            .child(
+                v_flex()
+                    .pb_1p5()
+                    .border_b_1()
+                    .border_color(border)
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(div().text_xs().text_color(muted).child("Balance"))
+                                    .child(div().text_xs().text_color(fg).child(bal_label))
+                                    .when(bal_pct.abs() >= 1.0, |el| {
+                                        el.child(
+                                            Button::new(("bal-center", row_idx))
+                                                .xsmall()
+                                                .ghost()
+                                                .label("Center")
+                                                .on_click(cx.listener(move |this, _, _, _| {
+                                                    this.engine.send(EngineCommand::SetAppBalance {
+                                                        app_key: k_bal_reset.clone(),
+                                                        balance: 0.0,
+                                                        dragging: false,
+                                                    });
+                                                })),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                Switch::new(("mono-toggle", row_idx))
+                                    .small()
+                                    .checked(mono_downmix)
+                                    .label("Mono")
+                                    .on_change(cx.listener(move |this, checked, _, _| {
+                                        this.engine.send(EngineCommand::SetAppMono {
+                                            app_key: k_mono.clone(),
+                                            mono: *checked,
+                                        });
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(div().text_xs().text_color(muted).child("L"))
+                            .child(div().flex_1().child(Slider::new(&drawer.balance_slider)))
+                            .child(div().text_xs().text_color(muted).child("R")),
+                    ),
+            )
+            // 10-Band EQ header + Save Custom Preset + Flat
             .child(
                 h_flex()
                     .items_center()
@@ -1145,19 +1316,105 @@ impl SoundMixView {
                             })),
                     )
                     .child(
-                        Button::new(("eq-flat", row_idx))
-                            .xsmall()
-                            .ghost()
-                            .label("Flat")
-                            .on_click(cx.listener(move |this, _, _, _| {
-                                this.engine.send(EngineCommand::ApplyAppEqPreset {
-                                    app_key: k_flat.clone(),
-                                    preset_id: "flat".into(),
-                                });
-                            })),
+                        h_flex()
+                            .items_center()
+                            .gap_0p5()
+                            .child(
+                                Button::new(("eq-save-toggle", row_idx))
+                                    .xsmall()
+                                    .ghost()
+                                    .label(if self.saving_preset { "Cancel" } else { "+ Save" })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.saving_preset = !this.saving_preset;
+                                        if this.saving_preset {
+                                            let fh = this.preset_name_input.update(cx, |inp, cx| {
+                                                inp.set_value(String::new(), window, cx);
+                                                inp.focus_handle(cx)
+                                            });
+                                            window.focus(&fh, cx);
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new(("eq-flat", row_idx))
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Flat")
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        this.engine.send(EngineCommand::ApplyAppEqPreset {
+                                            app_key: k_flat.clone(),
+                                            preset_id: "flat".into(),
+                                        });
+                                    })),
+                            ),
                     ),
             )
-            // Built-in presets (excluding "flat" since the Flat reset button sits in the header above)
+            // Inline Save Custom Preset row
+            .when(self.saving_preset, |el| {
+                let k_save_enter = k_save_apply.clone();
+                el.child(
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex_1()
+                                .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                                    if ev.keystroke.key == "enter" {
+                                        let name = this
+                                            .preset_name_input
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .to_owned();
+                                        let live_bands = this
+                                            .snapshot
+                                            .apps
+                                            .iter()
+                                            .find(|a| a.info.app_key == k_save_enter)
+                                            .map_or(current_bands, |a| a.rule.eq_bands_db);
+                                        this.saving_preset = false;
+                                        this.engine.send(EngineCommand::SaveCustomEqPreset {
+                                            name,
+                                            gains_db: live_bands,
+                                            apply_to_app: Some(k_save_enter.clone()),
+                                        });
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(Input::new(&self.preset_name_input).xsmall()),
+                        )
+                        .child(
+                            Button::new(("eq-save-confirm", row_idx))
+                                .xsmall()
+                                .primary()
+                                .label("Save")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let name = this
+                                        .preset_name_input
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .to_owned();
+                                    let live_bands = this
+                                        .snapshot
+                                        .apps
+                                        .iter()
+                                        .find(|a| a.info.app_key == k_save_apply)
+                                        .map_or(current_bands, |a| a.rule.eq_bands_db);
+                                    this.saving_preset = false;
+                                    this.engine.send(EngineCommand::SaveCustomEqPreset {
+                                        name,
+                                        gains_db: live_bands,
+                                        apply_to_app: Some(k_save_apply.clone()),
+                                    });
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            // Built-in presets
             .child(
                 h_flex()
                     .flex_wrap()
@@ -1192,6 +1449,59 @@ impl SoundMixView {
                             }),
                     ),
             )
+            // Custom user presets (with one-click apply + delete)
+            .when(!custom_presets.is_empty(), |el| {
+                el.child(
+                    h_flex().flex_wrap().gap_1().children(
+                        custom_presets.iter().enumerate().map(|(c_idx, preset)| {
+                            let is_selected = active_preset == Some(preset.id.as_str());
+                            let k_p = app_key.clone();
+                            let pid_apply = preset.id.clone();
+                            let pid_del = preset.id.clone();
+                            h_flex()
+                                .items_center()
+                                .gap_0p5()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(if is_selected { accent } else { border })
+                                .when(is_selected, |d| d.bg(accent).text_color(accent_fg))
+                                .when(!is_selected, |d| d.text_color(fg))
+                                .child(
+                                    div()
+                                        .id(("eq-custom-apply", row_idx * 1024 + c_idx))
+                                        .cursor_pointer()
+                                        .max_w(px(120.0))
+                                        .overflow_hidden()
+                                        .truncate()
+                                        .text_xs()
+                                        .child(preset.name.clone())
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            this.engine.send(EngineCommand::ApplyAppEqPreset {
+                                                app_key: k_p.clone(),
+                                                preset_id: pid_apply.clone(),
+                                            });
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id(("eq-custom-del", row_idx * 1024 + c_idx))
+                                        .cursor_pointer()
+                                        .pl_0p5()
+                                        .text_xs()
+                                        .text_color(if is_selected { accent_fg } else { muted })
+                                        .child("×")
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            this.engine.send(EngineCommand::DeleteCustomEqPreset {
+                                                preset_id: pid_del.clone(),
+                                            });
+                                        })),
+                                )
+                        }),
+                    ),
+                )
+            })
             // 10 vertical band sliders
             .child(
                 h_flex()
@@ -1273,7 +1583,6 @@ impl SoundMixView {
         &self,
         idx: usize,
         row: &AppMixerRow,
-        outputs: &[AudioDeviceInfo],
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let border = cx.theme().border;
@@ -1290,24 +1599,21 @@ impl SoundMixView {
         let ignored = row.rule.ignored;
         let pct = (row.rule.volume * 100.0).round();
         let is_boosted = pct > 100.5 && !muted;
-        let has_eq = row.rule.has_active_eq();
+        let has_fx =
+            row.rule.has_active_eq() || row.rule.balance.abs() > 0.01 || row.rule.mono_downmix;
         let eq_open = self
             .eq_drawer
             .as_ref()
             .is_some_and(|d| d.app_key == app_key);
 
-        let route_label = row
-            .rule
-            .output_uid
-            .as_deref()
-            .and_then(|u| outputs.iter().find(|d| d.uid == u))
-            .map_or_else(|| "Default Output".to_owned(), |d| d.name.clone());
+        let route_label = self.device_name(row.rule.output_uid.as_deref(), "Default Output");
 
         let picker_key = OpenPicker::AppOutput(app_key.clone());
         let picker_el = (self.open_picker.as_ref() == Some(&picker_key)).then(|| {
+            let outputs = self.output_devices_for(row.rule.output_uid.as_deref());
             Self::render_device_picker_list(
                 &picker_key,
-                outputs,
+                &outputs,
                 row.rule.output_uid.as_deref(),
                 true,
                 cx,
@@ -1318,7 +1624,7 @@ impl SoundMixView {
             .eq_drawer
             .as_ref()
             .filter(|d| d.app_key == app_key)
-            .map(|d| Self::render_eq_drawer(idx, row, d, cx).into_any_element());
+            .map(|d| self.render_eq_drawer(idx, row, d, cx).into_any_element());
 
         let peak = row.vu.mono_peak().clamp(0.0, 1.0);
         let meter_color = if peak > 0.85 {
@@ -1399,7 +1705,7 @@ impl SoundMixView {
                                     Button::new(("eq-app", idx))
                                         .xsmall()
                                         .ghost()
-                                        .label(if has_eq {
+                                        .label(if has_fx {
                                             "EQ ●"
                                         } else if eq_open {
                                             "EQ ▴"
@@ -1867,7 +2173,7 @@ impl SoundMixView {
                         cx.notify();
                     })),
             )
-            // Startup (Launch at Login — KeepAlive explicitly false)
+            // Startup & Global Shortcuts
             .child(
                 div()
                     .pt_2()
@@ -1876,7 +2182,7 @@ impl SoundMixView {
                     .text_xs()
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .text_color(muted_fg)
-                    .child("STARTUP"),
+                    .child("STARTUP & SHORTCUTS"),
             )
             .child(
                 Switch::new("sw-login-item")
@@ -1895,6 +2201,24 @@ impl SoundMixView {
                         }
                         cx.notify();
                     })),
+            )
+            .child(
+                Switch::new("sw-hotkeys")
+                    .small()
+                    .checked(self.snapshot.config.global_hotkeys_enabled)
+                    .label("Global shortcuts (⌥⇧S popover · ⌥⇧M mute)")
+                    .on_change(cx.listener(|this, checked, _, cx| {
+                        if cx.has_global::<HotkeyStatusGlobal>() {
+                            cx.global_mut::<HotkeyStatusGlobal>().enabled = *checked;
+                        }
+                        this.engine
+                            .send(EngineCommand::SetGlobalHotkeysEnabled(*checked));
+                    })),
+            )
+            .when_some(
+                cx.try_global::<HotkeyStatusGlobal>()
+                    .and_then(|s| s.error.clone()),
+                |el, msg| el.child(div().text_xs().text_color(danger).child(msg)),
             )
             .when_some(login_err, |el, msg| {
                 el.child(div().text_xs().text_color(danger).child(msg))
@@ -1949,6 +2273,67 @@ impl SoundMixView {
             })
             .children(group_rows)
             .children(editor_el)
+            // Device visibility (hide noisy virtual devices from quick-switcher pickers)
+            .child(
+                div()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(border)
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(muted_fg)
+                    .child("DEVICE VISIBILITY"),
+            )
+            .children(
+                self.snapshot
+                    .devices
+                    .iter()
+                    .filter(|d| !d.is_soundmix_group())
+                    .enumerate()
+                    .map(|(v_idx, dev)| {
+                        let hidden = self.snapshot.config.is_device_hidden(&dev.uid);
+                        let is_active_def = self.snapshot.default_output_uid.as_deref()
+                            == Some(dev.uid.as_str())
+                            || self.snapshot.default_input_uid.as_deref()
+                                == Some(dev.uid.as_str())
+                            || self.snapshot.default_system_uid.as_deref()
+                                == Some(dev.uid.as_str())
+                            || self
+                                .snapshot
+                                .apps
+                                .iter()
+                                .any(|a| a.rule.output_uid.as_deref() == Some(dev.uid.as_str()));
+                        let uid = dev.uid.clone();
+                        let fg_col = if hidden { muted_fg } else { cx.theme().foreground };
+                        h_flex()
+                            .id(("dev-vis", v_idx))
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(fg_col)
+                                    .child(if is_active_def {
+                                        format!("{} (Active)", dev.name)
+                                    } else {
+                                        dev.name.clone()
+                                    }),
+                            )
+                            .child(
+                                Button::new(("dev-vis-btn", v_idx))
+                                    .xsmall()
+                                    .ghost()
+                                    .label(if hidden { "Show" } else { "Hide" })
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        this.engine.send(EngineCommand::SetDeviceHidden {
+                                            uid: uid.clone(),
+                                            hidden: !hidden,
+                                        });
+                                    })),
+                            )
+                    }),
+            )
             // macOS Tools
             .child(
                 div()
@@ -2007,7 +2392,6 @@ impl Render for SoundMixView {
         let secondary = cx.theme().secondary;
         let muted_fg = cx.theme().muted_foreground;
 
-        let outputs = self.output_devices();
         let apps = self.visible_apps();
 
         let header = self.render_header(cx).into_any_element();
@@ -2023,10 +2407,7 @@ impl Render for SoundMixView {
             let app_rows: Vec<_> = apps
                 .iter()
                 .enumerate()
-                .map(|(idx, row)| {
-                    self.render_app_row(idx, row, &outputs, cx)
-                        .into_any_element()
-                })
+                .map(|(idx, row)| self.render_app_row(idx, row, cx).into_any_element())
                 .collect();
             let is_empty = app_rows.is_empty();
 
@@ -2129,6 +2510,17 @@ fn format_eq_db(db: f32) -> String {
     }
 }
 
+/// Formats a stereo balance slider percentage (`-100..=+100`) as a compact label.
+fn format_balance_label(pct: f32) -> String {
+    if !pct.is_finite() || pct.abs() < 1.0 {
+        "Center".to_owned()
+    } else if pct < 0.0 {
+        format!("L {:.0}%", (-pct).round())
+    } else {
+        format!("R {:.0}%", pct.round())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2142,5 +2534,14 @@ mod tests {
         assert_eq!(format_eq_db(1.5), "+2");
         assert_eq!(format_eq_db(-2.5), "-3");
         assert_eq!(format_eq_db(12.0), "+12");
+    }
+
+    #[test]
+    fn balance_labels_format_cleanly() {
+        assert_eq!(format_balance_label(0.0), "Center");
+        assert_eq!(format_balance_label(0.4), "Center");
+        assert_eq!(format_balance_label(-50.0), "L 50%");
+        assert_eq!(format_balance_label(100.0), "R 100%");
+        assert_eq!(format_balance_label(f32::NAN), "Center");
     }
 }

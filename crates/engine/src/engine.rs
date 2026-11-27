@@ -7,20 +7,20 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, select, tick};
-use sound_mix_dsp::{EQ_BAND_COUNT, VuReading, find_eq_preset, sanitize_band_db};
+use sound_mix_dsp::{EQ_BAND_COUNT, VuReading, sanitize_balance, sanitize_band_db};
 use sound_mix_hal::{
     AudioAppInfo, AudioDeviceInfo, CallDuckingGuard, DeviceKind, GROUP_UID_PREFIX, GroupOwnerLock,
-    HalEvent, HalListenerGuard, OutputGroupSession, ProcessTapSession, TransportKind,
-    default_device_uid, destroy_orphan_output_groups, get_alert_volume, get_device_mute,
-    get_device_volume, group_uid_for_id, is_soundmix_group_uid, list_audio_apps, list_devices,
-    select_group_members, set_alert_volume, set_default_device_by_uid, set_device_mute,
-    set_device_volume,
+    HalEvent, HalListenerGuard, OutputGroupSession, ProcessTapSession, TapInitialDsp,
+    TransportKind, default_device_uid, destroy_orphan_output_groups, get_alert_volume,
+    get_device_mute, get_device_volume, group_uid_for_id, is_soundmix_group_uid, list_audio_apps,
+    list_devices, select_group_members, set_alert_volume, set_default_device_by_uid,
+    set_device_mute, set_device_volume,
 };
 use tracing::{debug, info, warn};
 
 use crate::config::{
-    AppRule, OutputGroupConfig, SoundMixConfig, TapDecisionInput, allocate_unique_group_id,
-    should_tap_app,
+    AppRule, CustomEqPreset, OutputGroupConfig, SoundMixConfig, TapDecisionInput,
+    allocate_unique_group_id, allocate_unique_preset_id, should_tap_app,
 };
 
 /// Number of consecutive all-zero buffers (~2s at 48 kHz / 512 frames) across active
@@ -68,6 +68,9 @@ pub struct MixerSnapshot {
     pub alert_volume: f32,
     pub apps: Vec<AppMixerRow>,
     pub active_call_detected: bool,
+    /// True only when a call is active, un-ducking is enabled, and Core Audio actually holds
+    /// an active `AudioDeviceDuck` exemption on an output device.
+    pub call_unduck_active: bool,
     pub permission_suspected_denied: bool,
     pub config: SoundMixConfig,
 }
@@ -91,6 +94,9 @@ pub enum EngineCommand {
     },
     /// Reads live default-output mute state directly from HAL and toggles it.
     ToggleDefaultOutputMute,
+    /// Hotkey-triggered mute toggle: checks `config.global_hotkeys_enabled` on the engine
+    /// thread so a queued hotkey action can never execute after shortcuts were disabled.
+    ToggleDefaultOutputMuteIfHotkeysEnabled,
     SetAlertVolume(f32),
     SetAppVolume {
         app_key: String,
@@ -108,6 +114,17 @@ pub enum EngineCommand {
         app_key: String,
         ignored: bool,
     },
+    SetAppBalance {
+        app_key: String,
+        balance: f32,
+        /// True while the user is actively dragging the slider so crossing/holding `0%`
+        /// does not tear down the live tap until release (`dragging = false`).
+        dragging: bool,
+    },
+    SetAppMono {
+        app_key: String,
+        mono: bool,
+    },
     SetAppEqEnabled {
         app_key: String,
         enabled: bool,
@@ -121,6 +138,19 @@ pub enum EngineCommand {
         app_key: String,
         preset_id: String,
     },
+    SaveCustomEqPreset {
+        name: String,
+        gains_db: [f32; EQ_BAND_COUNT],
+        apply_to_app: Option<String>,
+    },
+    DeleteCustomEqPreset {
+        preset_id: String,
+    },
+    SetDeviceHidden {
+        uid: String,
+        hidden: bool,
+    },
+    SetGlobalHotkeysEnabled(bool),
     ResetApp {
         app_key: String,
     },
@@ -173,14 +203,21 @@ impl AudioEngineHandle {
         on_change: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
         let (cmd_tx, cmd_rx) = crossbeam_channel::bounded::<EngineCommand>(128);
-        let snapshot = Arc::new(RwLock::new(MixerSnapshot::default()));
+        // Load persisted preferences synchronously before returning so UI/hotkeys never observe
+        // default preferences (e.g. transiently registering disabled hotkeys) during startup.
+        let initial_config = SoundMixConfig::load_from(&config_path);
+        let snapshot = Arc::new(RwLock::new(MixerSnapshot {
+            config: initial_config.clone(),
+            ..MixerSnapshot::default()
+        }));
         let snap_clone = Arc::clone(&snapshot);
         let notify_clone = on_change.clone();
 
         let worker = thread::Builder::new()
             .name("sound-mix-engine".into())
             .spawn(move || {
-                let mut runner = EngineRunner::new(config_path, snap_clone, notify_clone);
+                let mut runner =
+                    EngineRunner::new(config_path, initial_config, snap_clone, notify_clone);
                 runner.run(&cmd_rx);
             })
             .expect("failed to spawn sound-mix-engine thread");
@@ -252,6 +289,20 @@ impl EngineClient {
     pub fn snapshot(&self) -> MixerSnapshot {
         self.snapshot.read().map(|g| g.clone()).unwrap_or_default()
     }
+
+    /// Cheap lock-read returning `(revision, output_muted, call_unduck_active, global_hotkeys_enabled)`
+    /// without cloning the full `MixerSnapshot` on every VU wake.
+    #[must_use]
+    pub fn tray_and_hotkey_state(&self) -> (u64, Option<bool>, bool, bool) {
+        self.snapshot.read().map_or((0, None, false, true), |g| {
+            (
+                g.revision,
+                g.output_muted,
+                g.call_unduck_active,
+                g.config.global_hotkeys_enabled,
+            )
+        })
+    }
 }
 
 struct ActiveTapEntry {
@@ -285,6 +336,11 @@ struct EngineRunner {
     pending_default_output_uid: Option<String>,
     pending_default_system_uid: Option<String>,
     taps: HashMap<String, ActiveTapEntry>,
+    /// Apps with an in-progress balance slider drag (kept tapped across 0% until release).
+    active_balance_drags: HashSet<String>,
+    /// Short keep-alive deadline for taps ramping back to stereo after disabling Mono so the
+    /// 5 ms crossfade finishes click-free across all reconciliation paths.
+    tap_keepalive_until: HashMap<String, Instant>,
     /// Persisted across tap recreations so a second stall cleanly fails open.
     stall_rebuilds: HashMap<String, u8>,
     failed_open: HashSet<String>,
@@ -299,6 +355,7 @@ struct EngineRunner {
     /// macOS System Audio Recording permission is confirmed granted and subsequent silent
     /// streams (e.g. paused WebAudio synths) will never trigger false TCC fail-open.
     ever_heard_nonzero_audio: bool,
+    last_call_unduck_active: bool,
     last_hw_controls: HardwareControlState,
     listener_guard: Option<HalListenerGuard>,
     hal_rx: Receiver<HalEvent>,
@@ -319,10 +376,10 @@ struct HardwareControlState {
 impl EngineRunner {
     fn new(
         config_path: PathBuf,
+        config: SoundMixConfig,
         snapshot: Arc<RwLock<MixerSnapshot>>,
         on_change: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
-        let config = SoundMixConfig::load_from(&config_path);
         let group_owner_lock =
             GroupOwnerLock::try_acquire(&config_path.with_extension("groups.lock"));
         let (pending_default_output_uid, pending_default_system_uid) = if let Some(ref lock) =
@@ -366,6 +423,8 @@ impl EngineRunner {
             pending_default_output_uid,
             pending_default_system_uid,
             taps: HashMap::new(),
+            active_balance_drags: HashSet::new(),
+            tap_keepalive_until: HashMap::new(),
             stall_rebuilds: HashMap::new(),
             failed_open: HashSet::new(),
             last_vu: HashMap::new(),
@@ -375,6 +434,7 @@ impl EngineRunner {
             revision: 0,
             permission_suspected_denied: false,
             ever_heard_nonzero_audio: false,
+            last_call_unduck_active: false,
             last_hw_controls: HardwareControlState::default(),
             listener_guard,
             hal_rx,
@@ -508,6 +568,18 @@ impl EngineRunner {
                     self.publish_snapshot();
                 }
             }
+            EngineCommand::ToggleDefaultOutputMuteIfHotkeysEnabled => {
+                if !self.config.global_hotkeys_enabled {
+                    return;
+                }
+                if let Ok(uid) = default_device_uid(DeviceKind::Output) {
+                    let cur = get_device_mute(&uid, false).unwrap_or(false);
+                    if let Err(err) = set_device_mute(&uid, false, !cur) {
+                        warn!(%uid, error = %err, "Failed to toggle default output mute");
+                    }
+                    self.publish_snapshot();
+                }
+            }
             EngineCommand::SetAlertVolume(vol) => {
                 if let Err(err) = set_alert_volume(vol) {
                     warn!(error = %err, "Failed to set macOS alert volume");
@@ -569,6 +641,53 @@ impl EngineRunner {
                 self.reconcile_taps(&HashSet::new());
                 self.publish_snapshot();
             }
+            EngineCommand::SetAppBalance {
+                app_key,
+                balance,
+                dragging,
+            } => {
+                self.failed_open.remove(&app_key);
+                self.stall_rebuilds.remove(&app_key);
+                self.permission_suspected_denied = false;
+                let clean = sanitize_balance(balance);
+                let rule = self.config.apps.entry(app_key.clone()).or_default();
+                rule.balance = clean;
+                let (bal, mono) = (rule.balance, rule.mono_downmix);
+                if let Some(entry) = self.taps.get(&app_key) {
+                    entry.session.set_balance_and_mono(bal, mono);
+                }
+                if dragging {
+                    self.active_balance_drags.insert(app_key);
+                    self.mark_config_dirty();
+                } else {
+                    self.active_balance_drags.remove(&app_key);
+                    self.save_config_now();
+                }
+                self.reconcile_taps(&HashSet::new());
+                self.publish_snapshot();
+            }
+            EngineCommand::SetAppMono { app_key, mono } => {
+                self.failed_open.remove(&app_key);
+                self.stall_rebuilds.remove(&app_key);
+                self.permission_suspected_denied = false;
+                let rule = self.config.apps.entry(app_key.clone()).or_default();
+                rule.mono_downmix = mono;
+                let (bal, m) = (rule.balance, rule.mono_downmix);
+                if let Some(entry) = self.taps.get(&app_key) {
+                    entry.session.set_balance_and_mono(bal, m);
+                    if mono {
+                        self.tap_keepalive_until.remove(&app_key);
+                    } else {
+                        // Hold the tap for 80 ms (~16x the 5 ms smoother time constant) across
+                        // all reconciliation paths so the mono-to-stereo crossfade completes.
+                        self.tap_keepalive_until
+                            .insert(app_key.clone(), Instant::now() + Duration::from_millis(80));
+                    }
+                }
+                self.save_config_now();
+                self.reconcile_taps(&HashSet::new());
+                self.publish_snapshot();
+            }
             EngineCommand::SetAppEqEnabled { app_key, enabled } => {
                 self.failed_open.remove(&app_key);
                 self.stall_rebuilds.remove(&app_key);
@@ -610,22 +729,88 @@ impl EngineRunner {
                 self.publish_snapshot();
             }
             EngineCommand::ApplyAppEqPreset { app_key, preset_id } => {
-                let Some(preset) = find_eq_preset(&preset_id) else {
+                let Some((resolved_id, is_flat, gains_db)) =
+                    self.config.resolve_eq_preset(&preset_id)
+                else {
                     return;
                 };
                 self.failed_open.remove(&app_key);
                 self.stall_rebuilds.remove(&app_key);
                 self.permission_suspected_denied = false;
                 let rule = self.config.apps.entry(app_key.clone()).or_default();
-                rule.eq_bands_db = preset.gains_db;
-                rule.eq_preset = Some(preset.id.to_owned());
-                rule.eq_enabled = preset.id != "flat";
+                rule.eq_bands_db = gains_db;
+                rule.eq_preset = Some(resolved_id);
+                rule.eq_enabled = !is_flat;
                 let (eq_en, eq_bands) = (rule.eq_enabled, rule.eq_bands_db);
                 if let Some(entry) = self.taps.get(&app_key) {
                     entry.session.set_eq(eq_en, &eq_bands);
                 }
                 self.save_config_now();
                 self.reconcile_taps(&HashSet::new());
+                self.publish_snapshot();
+            }
+            EngineCommand::SaveCustomEqPreset {
+                name,
+                gains_db,
+                apply_to_app,
+            } => {
+                // Capture the source app's authoritative bands in command order when saving from
+                // an app drawer so an in-flight band edit is never overwritten by a stale render.
+                let effective_gains = apply_to_app
+                    .as_deref()
+                    .and_then(|k| self.config.apps.get(k))
+                    .map_or(gains_db, |r| r.eq_bands_db);
+                let trimmed = name.trim();
+                let final_name = if trimmed.is_empty() {
+                    format!("Custom {}", self.config.custom_eq_presets.len() + 1)
+                } else {
+                    trimmed.to_owned()
+                };
+                let id = allocate_unique_preset_id(&self.config.custom_eq_presets, &final_name);
+                let mut preset = CustomEqPreset {
+                    id: id.clone(),
+                    name: final_name,
+                    gains_db: effective_gains,
+                };
+                preset.sanitize();
+                let sanitized_gains = preset.gains_db;
+                self.config.custom_eq_presets.push(preset);
+                if let Some(app_key) = apply_to_app {
+                    let rule = self.config.apps.entry(app_key).or_default();
+                    rule.eq_bands_db = sanitized_gains;
+                    rule.eq_preset = Some(id);
+                }
+                self.save_config_now();
+                self.publish_snapshot();
+            }
+            EngineCommand::DeleteCustomEqPreset { preset_id } => {
+                let before = self.config.custom_eq_presets.len();
+                self.config.custom_eq_presets.retain(|p| p.id != preset_id);
+                if self.config.custom_eq_presets.len() == before {
+                    return;
+                }
+                for rule in self.config.apps.values_mut() {
+                    if rule.eq_preset.as_deref() == Some(preset_id.as_str()) {
+                        rule.eq_preset = None;
+                    }
+                }
+                self.save_config_now();
+                self.publish_snapshot();
+            }
+            EngineCommand::SetDeviceHidden { uid, hidden } => {
+                if hidden {
+                    if !self.config.hidden_device_uids.contains(&uid) {
+                        self.config.hidden_device_uids.push(uid);
+                    }
+                } else {
+                    self.config.hidden_device_uids.retain(|u| u != &uid);
+                }
+                self.save_config_now();
+                self.publish_snapshot();
+            }
+            EngineCommand::SetGlobalHotkeysEnabled(enabled) => {
+                self.config.global_hotkeys_enabled = enabled;
+                self.save_config_now();
                 self.publish_snapshot();
             }
             EngineCommand::ResetApp { app_key } => {
@@ -1090,23 +1275,37 @@ impl EngineRunner {
 
         let prev_tap_keys: HashSet<String> = self.taps.keys().cloned().collect();
 
+        let now = Instant::now();
         let live_app_keys: HashSet<&str> = self.apps.iter().map(|a| a.app_key.as_str()).collect();
         self.taps.retain(|k, _| live_app_keys.contains(k.as_str()));
         self.last_vu
             .retain(|k, _| live_app_keys.contains(k.as_str()));
+        self.active_balance_drags
+            .retain(|k| live_app_keys.contains(k.as_str()));
+        self.tap_keepalive_until
+            .retain(|k, deadline| live_app_keys.contains(k.as_str()) && *deadline > now);
 
         for app in &self.apps {
             let rule = self.config.rule_for(&app.app_key);
-            let want_tap = !self.failed_open.contains(&app.app_key)
-                && should_tap_app(TapDecisionInput {
-                    rule: &rule,
-                    is_user_app: app.is_user_app,
-                    is_playing_output: app.is_playing_output,
-                    is_active_voice_call: app.is_active_voice_call(),
-                    any_active_call_on_mac: any_active_call,
-                    keep_volume_during_calls: self.config.keep_volume_during_calls,
-                    auto_bypass_calls: self.config.auto_bypass_calls,
-                });
+            let call_bypassed = self.config.auto_bypass_calls && app.is_active_voice_call();
+            let hold_existing_tap = self.taps.contains_key(&app.app_key)
+                && app.is_playing_output
+                && !rule.ignored
+                && !call_bypassed
+                && !self.failed_open.contains(&app.app_key)
+                && (self.active_balance_drags.contains(&app.app_key)
+                    || self.tap_keepalive_until.contains_key(&app.app_key));
+            let want_tap = hold_existing_tap
+                || (!self.failed_open.contains(&app.app_key)
+                    && should_tap_app(TapDecisionInput {
+                        rule: &rule,
+                        is_user_app: app.is_user_app,
+                        is_playing_output: app.is_playing_output,
+                        is_active_voice_call: app.is_active_voice_call(),
+                        any_active_call_on_mac: any_active_call,
+                        keep_volume_during_calls: self.config.keep_volume_during_calls,
+                        auto_bypass_calls: self.config.auto_bypass_calls,
+                    }));
 
             if !want_tap {
                 if self.taps.remove(&app.app_key).is_some() {
@@ -1148,16 +1347,23 @@ impl EngineRunner {
             };
 
             if needs_rebuild {
-                self.taps.remove(&app.app_key);
-                match ProcessTapSession::start_with_eq(
+                let was_existing_tap = self.taps.remove(&app.app_key).is_some();
+                match ProcessTapSession::start_with_dsp(
                     app.app_key.clone(),
                     app.process_obj_ids.clone(),
                     target_uid.to_owned(),
                     hw_uids,
-                    rule.volume,
-                    rule.muted,
-                    rule.eq_enabled,
-                    &rule.eq_bands_db,
+                    TapInitialDsp {
+                        gain: rule.volume,
+                        muted: rule.muted,
+                        balance: rule.balance,
+                        mono_downmix: rule.mono_downmix,
+                        ramp_mono_from_stereo: rule.mono_downmix
+                            && app.is_playing_output
+                            && !was_existing_tap,
+                        eq_enabled: rule.eq_enabled,
+                        eq_bands_db: rule.eq_bands_db,
+                    },
                 ) {
                     Ok(session) => {
                         self.taps.insert(
@@ -1176,6 +1382,9 @@ impl EngineRunner {
                 }
             } else if let Some(entry) = self.taps.get_mut(&app.app_key) {
                 entry.session.set_gain_and_mute(rule.volume, rule.muted);
+                entry
+                    .session
+                    .set_balance_and_mono(rule.balance, rule.mono_downmix);
                 entry.session.set_eq(rule.eq_enabled, &rule.eq_bands_db);
                 if entry.session.process_obj_ids() != app.process_obj_ids.as_slice()
                     && let Err(err) = entry.session.update_processes(app.process_obj_ids.clone())
@@ -1304,10 +1513,40 @@ impl EngineRunner {
         let taps_changed = self.reconcile_taps(&changed_hw_uids);
         self.sync_object_listeners();
 
-        let hw_changed = Self::current_hw_controls() != self.last_hw_controls;
-        if state_changed || taps_changed || hw_changed {
+        let hw_controls = Self::current_hw_controls();
+        let hw_changed = hw_controls != self.last_hw_controls;
+        let unduck_changed = self
+            .compute_call_unduck_active(hw_controls.default_output_uid.as_deref())
+            != self.last_call_unduck_active;
+        if state_changed || taps_changed || hw_changed || unduck_changed {
             self.publish_snapshot();
         }
+    }
+
+    /// Returns true only when an active voice call is detected, Call Un-Duck is enabled,
+    /// and Core Audio actually holds an `AudioDeviceDuck` exemption on the active default
+    /// output device (or at least one active hardware member of the default Output Group).
+    fn compute_call_unduck_active(&self, default_output_uid: Option<&str>) -> bool {
+        let active_call = self.apps.iter().any(AudioAppInfo::is_active_voice_call);
+        if !active_call || !self.config.keep_volume_during_calls {
+            return false;
+        }
+        let held = self.duck_guard.held_device_ids();
+        let Some(uid) = default_output_uid else {
+            return false;
+        };
+        if let Some(group) = self.group_statuses.iter().find(|g| g.uid == uid) {
+            return group.active_member_uids.iter().any(|m_uid| {
+                self.devices
+                    .iter()
+                    .find(|d| d.uid == *m_uid)
+                    .is_some_and(|d| held.contains(&d.object_id))
+            });
+        }
+        self.devices
+            .iter()
+            .find(|d| d.uid == uid)
+            .is_some_and(|d| held.contains(&d.object_id))
     }
 
     fn current_hw_controls() -> HardwareControlState {
@@ -1390,6 +1629,8 @@ impl EngineRunner {
         };
 
         let active_call_detected = self.apps.iter().any(AudioAppInfo::is_active_voice_call);
+        let call_unduck_active = self.compute_call_unduck_active(default_output_uid.as_deref());
+        self.last_call_unduck_active = call_unduck_active;
 
         let rows: Vec<AppMixerRow> = self
             .apps
@@ -1427,6 +1668,7 @@ impl EngineRunner {
             alert_volume,
             apps: rows,
             active_call_detected,
+            call_unduck_active,
             permission_suspected_denied: self.permission_suspected_denied,
             config: self.config.clone(),
         };

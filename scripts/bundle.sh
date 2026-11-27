@@ -21,7 +21,26 @@ mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
 cp "${BIN_DIR}/sound-mix-app" "${APP_DIR}/Contents/MacOS/SoundMix"
 cp "${BIN_DIR}/sound-mix" "${APP_DIR}/Contents/MacOS/sound-mix"
 
-cat > "${APP_DIR}/Contents/Info.plist" <<'EOF'
+ICON_PATH="${ROOT_DIR}/target/SoundMix.icns"
+USE_ICON=1
+if [[ ! -f "${ICON_PATH}" || "${ROOT_DIR}/scripts/make_icon.sh" -nt "${ICON_PATH}" ]]; then
+  ICON_TMP="${ROOT_DIR}/target/SoundMix.tmp.$$.icns"
+  if bash "${ROOT_DIR}/scripts/make_icon.sh" "${ICON_TMP}"; then
+    mv -f "${ICON_TMP}" "${ICON_PATH}"
+  else
+    rm -f "${ICON_TMP}"
+    echo "Warning: failed to generate fresh SoundMix.icns (omitting app icon from this bundle)." >&2
+    USE_ICON=0
+  fi
+fi
+
+ICON_PLIST_ENTRY=""
+if [[ "${USE_ICON}" -eq 1 && -f "${ICON_PATH}" ]]; then
+  cp "${ICON_PATH}" "${APP_DIR}/Contents/Resources/SoundMix.icns"
+  ICON_PLIST_ENTRY=$'  <key>CFBundleIconFile</key>\n  <string>SoundMix</string>\n'
+fi
+
+cat > "${APP_DIR}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -30,7 +49,7 @@ cat > "${APP_DIR}/Contents/Info.plist" <<'EOF'
   <string>en</string>
   <key>CFBundleExecutable</key>
   <string>SoundMix</string>
-  <key>CFBundleIdentifier</key>
+${ICON_PLIST_ENTRY}  <key>CFBundleIdentifier</key>
   <string>dev.soundmix.app</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>

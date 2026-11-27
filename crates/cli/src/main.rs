@@ -9,13 +9,13 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use sound_mix_dsp::{EQ_BAND_COUNT, EQ_PRESETS, find_eq_preset};
+use sound_mix_dsp::{EQ_BAND_COUNT, EQ_PRESETS};
 use sound_mix_engine::SoundMixConfig;
 use sound_mix_hal::{
     AudioDeviceInfo, CallDuckingGuard, DeviceKind, GROUP_UID_PREFIX, OutputGroupSession,
-    ProcessTapSession, default_device_uid, get_alert_volume, get_device_mute, get_device_volume,
-    is_soundmix_group_uid, list_audio_apps, list_devices, select_group_members, set_alert_volume,
-    set_default_device_by_uid, set_device_mute, set_device_volume,
+    ProcessTapSession, TapInitialDsp, default_device_uid, get_alert_volume, get_device_mute,
+    get_device_volume, is_soundmix_group_uid, list_audio_apps, list_devices, select_group_members,
+    set_alert_volume, set_default_device_by_uid, set_device_mute, set_device_volume,
 };
 
 fn print_usage() {
@@ -39,7 +39,7 @@ Modern subcommands:
   devices [--json]   list all live Core Audio devices (UID, sample rate, transport)
   apps [--json]      list audio apps grouped by responsible parent app
   groups             list configured Multi-Device Output Groups and live member status
-  presets            list built-in 10-band EQ presets
+  presets            list built-in and custom 10-band EQ presets
   doctor             check HAL plugins (ARK.driver), running arkaudiod, sample rates
   tap-test <app> [--volume 0.5] [--preset <id>] [--output <name|uid>] [--seconds 5] [--unduck]
                      run a live Process Tap smoke test (restores direct audio on exit)
@@ -215,7 +215,11 @@ fn cmd_groups() -> Result<()> {
 
 fn cmd_presets() {
     for p in EQ_PRESETS {
-        println!("{:<14} {:<12} {:?}", p.id, p.name, p.gains_db);
+        println!("{:<18} {:<16} {:?}", p.id, p.name, p.gains_db);
+    }
+    let cfg = SoundMixConfig::load_from(&SoundMixConfig::default_path());
+    for p in &cfg.custom_eq_presets {
+        println!("{:<18} {:<16} {:?} [custom]", p.id, p.name, p.gains_db);
     }
 }
 
@@ -378,10 +382,12 @@ fn cmd_tap_test(args: &[String]) -> Result<()> {
         }
     }
 
+    let cfg = SoundMixConfig::load_from(&SoundMixConfig::default_path());
     let (eq_enabled, eq_bands) = if let Some(ref pid) = preset_id {
-        let p = find_eq_preset(pid)
+        let (_, is_flat, gains) = cfg
+            .resolve_eq_preset(pid)
             .with_context(|| format!("unknown EQ preset '{pid}' (run `sound-mix presets`)"))?;
-        (p.id != "flat", p.gains_db)
+        (!is_flat, gains)
     } else {
         (false, [0.0; EQ_BAND_COUNT])
     };
@@ -412,7 +418,6 @@ fn cmd_tap_test(args: &[String]) -> Result<()> {
     // a forbidden nested Core Audio aggregate.
     let hw_output_uids = if is_soundmix_group_uid(&target_uid) {
         let group_id = target_uid.trim_start_matches(GROUP_UID_PREFIX);
-        let cfg = SoundMixConfig::load_from(&SoundMixConfig::default_path());
         let group = cfg
             .output_groups
             .iter()
@@ -450,15 +455,17 @@ fn cmd_tap_test(args: &[String]) -> Result<()> {
         seconds,
         unduck
     );
-    let session = ProcessTapSession::start_with_eq(
+    let session = ProcessTapSession::start_with_dsp(
         app.app_key.clone(),
         app.process_obj_ids.clone(),
         target_uid,
         hw_output_uids,
-        volume,
-        false,
-        eq_enabled,
-        &eq_bands,
+        TapInitialDsp {
+            gain: volume,
+            eq_enabled,
+            eq_bands_db: eq_bands,
+            ..Default::default()
+        },
     )?;
 
     for sec in 1..=seconds {

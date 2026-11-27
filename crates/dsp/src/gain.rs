@@ -1,4 +1,4 @@
-//! Lock-free atomic gain/mute parameters and click-free per-sample gain smoothing.
+//! Lock-free atomic gain, mute, stereo balance, and mono-downmix parameters plus click-free smoothing.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -6,36 +6,74 @@ use std::sync::atomic::{AtomicU32, Ordering};
 pub const MIN_GAIN: f32 = 0.0;
 /// Maximum linear gain (200% boost, protected downstream by the soft limiter).
 pub const MAX_BOOST_GAIN: f32 = 2.0;
+/// Minimum stereo balance (full Left).
+pub const MIN_BALANCE: f32 = -1.0;
+/// Maximum stereo balance (full Right).
+pub const MAX_BALANCE: f32 = 1.0;
 
-/// Packs `(muted: bool, target_gain: f32)` into a single `u32` so mute and gain
-/// transitions can never tear across threads.
+/// Sanitizes a stereo balance value into `[-1.0, 1.0]`, mapping non-finite inputs to `0.0` (center).
+#[inline]
+#[must_use]
+pub fn sanitize_balance(balance: f32) -> f32 {
+    if balance.is_finite() {
+        balance.clamp(MIN_BALANCE, MAX_BALANCE)
+    } else {
+        0.0
+    }
+}
+
+/// Converts a stereo balance in `[-1.0, +1.0]` into `(left_gain, right_gain)` in `[0.0, 1.0]`.
 ///
-/// Encoding:
-/// - Bit 31: mute flag (`1` = muted).
-/// - Bits 0..31: quantized non-negative gain in `1 / 1_000_000` units, clamped
-///   to `[0.0, MAX_BOOST_GAIN]`.
+/// Uses linear attenuation panning so center (`0.0`) is exact `(1.0, 1.0)` unity without
+/// adding attenuation or boost on untouched stereo playback.
+#[inline]
+#[must_use]
+pub fn balance_gains(balance: f32) -> (f32, f32) {
+    let b = sanitize_balance(balance);
+    ((1.0 - b).clamp(0.0, 1.0), (1.0 + b).clamp(0.0, 1.0))
+}
+
+/// Lock-free atomic gain, mute, stereo balance, and mono-downmix state.
+///
+/// Packs `(muted, gain)` into one `AtomicU32` and `(mono, balance)` into a second `AtomicU32`
+/// so each pair transitions atomically without tearing across threads.
 #[derive(Debug)]
 pub struct AtomicGainParams {
     packed: AtomicU32,
+    stereo_packed: AtomicU32,
 }
 
-const MUTE_BIT: u32 = 1 << 31;
-const GAIN_MASK: u32 = !MUTE_BIT;
+const FLAG_BIT: u32 = 1 << 31;
+const VALUE_MASK: u32 = !FLAG_BIT;
 const GAIN_SCALE: f32 = 1_000_000.0;
+const BALANCE_SCALE: f32 = 500_000.0;
 
 impl AtomicGainParams {
-    /// Creates atomic gain parameters with initial linear gain and mute flag.
+    /// Creates atomic gain parameters with centered stereo balance and mono disabled.
     #[must_use]
     pub fn new(gain: f32, muted: bool) -> Self {
+        Self::with_stereo(gain, muted, 0.0, false)
+    }
+
+    /// Creates atomic gain, mute, stereo balance, and mono-downmix parameters.
+    #[must_use]
+    pub fn with_stereo(gain: f32, muted: bool, balance: f32, mono: bool) -> Self {
         Self {
-            packed: AtomicU32::new(Self::pack(gain, muted)),
+            packed: AtomicU32::new(Self::pack_gain(gain, muted)),
+            stereo_packed: AtomicU32::new(Self::pack_stereo(balance, mono)),
         }
     }
 
     /// Updates both gain and mute atomically in a single store.
     pub fn set(&self, gain: f32, muted: bool) {
         self.packed
-            .store(Self::pack(gain, muted), Ordering::Release);
+            .store(Self::pack_gain(gain, muted), Ordering::Release);
+    }
+
+    /// Updates stereo balance (`[-1.0, 1.0]`) and mono-downmix atomically in a single store.
+    pub fn set_stereo(&self, balance: f32, mono: bool) {
+        self.stereo_packed
+            .store(Self::pack_stereo(balance, mono), Ordering::Release);
     }
 
     /// Updates only the linear gain, preserving mute state.
@@ -43,8 +81,8 @@ impl AtomicGainParams {
         let _ = self
             .packed
             .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                let muted = (cur & MUTE_BIT) != 0;
-                Some(Self::pack(gain, muted))
+                let muted = (cur & FLAG_BIT) != 0;
+                Some(Self::pack_gain(gain, muted))
             });
     }
 
@@ -53,9 +91,30 @@ impl AtomicGainParams {
         let _ = self
             .packed
             .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                let gain_bits = cur & GAIN_MASK;
-                let flag = if muted { MUTE_BIT } else { 0 };
+                let gain_bits = cur & VALUE_MASK;
+                let flag = if muted { FLAG_BIT } else { 0 };
                 Some(gain_bits | flag)
+            });
+    }
+
+    /// Updates only stereo balance, preserving mono-downmix state.
+    pub fn set_balance(&self, balance: f32) {
+        let _ = self
+            .stereo_packed
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let mono = (cur & FLAG_BIT) != 0;
+                Some(Self::pack_stereo(balance, mono))
+            });
+    }
+
+    /// Updates only mono-downmix, preserving stereo balance.
+    pub fn set_mono(&self, mono: bool) {
+        let _ = self
+            .stereo_packed
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let bal_bits = cur & VALUE_MASK;
+                let flag = if mono { FLAG_BIT } else { 0 };
+                Some(bal_bits | flag)
             });
     }
 
@@ -63,9 +122,19 @@ impl AtomicGainParams {
     #[must_use]
     pub fn load(&self) -> (f32, bool) {
         let bits = self.packed.load(Ordering::Acquire);
-        let muted = (bits & MUTE_BIT) != 0;
-        let gain = ((bits & GAIN_MASK) as f32) / GAIN_SCALE;
+        let muted = (bits & FLAG_BIT) != 0;
+        let gain = ((bits & VALUE_MASK) as f32) / GAIN_SCALE;
         (gain, muted)
+    }
+
+    /// Reads the `(balance, mono_downmix)` tuple.
+    #[must_use]
+    #[inline]
+    pub fn load_stereo(&self) -> (f32, bool) {
+        let bits = self.stereo_packed.load(Ordering::Acquire);
+        let mono = (bits & FLAG_BIT) != 0;
+        let raw = ((bits & VALUE_MASK) as f32) / BALANCE_SCALE - 1.0;
+        (raw.clamp(MIN_BALANCE, MAX_BALANCE), mono)
     }
 
     /// Returns the effective target gain (`0.0` if muted, otherwise sanitized gain).
@@ -76,7 +145,7 @@ impl AtomicGainParams {
         if muted { 0.0 } else { gain }
     }
 
-    fn pack(gain: f32, muted: bool) -> u32 {
+    fn pack_gain(gain: f32, muted: bool) -> u32 {
         let clean = if gain.is_finite() {
             gain.clamp(MIN_GAIN, MAX_BOOST_GAIN)
         } else {
@@ -84,7 +153,14 @@ impl AtomicGainParams {
         };
         let quantized = (clean * GAIN_SCALE).round() as u32;
         let clamped = quantized.min((MAX_BOOST_GAIN * GAIN_SCALE) as u32);
-        if muted { clamped | MUTE_BIT } else { clamped }
+        if muted { clamped | FLAG_BIT } else { clamped }
+    }
+
+    fn pack_stereo(balance: f32, mono: bool) -> u32 {
+        let clean = sanitize_balance(balance);
+        let quantized = ((clean + 1.0) * BALANCE_SCALE).round() as u32;
+        let clamped = quantized.min((2.0 * BALANCE_SCALE) as u32);
+        if mono { clamped | FLAG_BIT } else { clamped }
     }
 }
 
@@ -96,7 +172,7 @@ impl Default for AtomicGainParams {
 
 /// Click-free one-pole exponential gain smoother for the RT audio thread.
 ///
-/// Uses a ~5 ms time constant so slider drags and mute toggles never click,
+/// Uses a ~5 ms time constant so slider drags, balance moves, and mute toggles never click,
 /// and snaps cleanly to the target once within `1e-5` to avoid denormals.
 #[derive(Debug, Clone)]
 pub struct GainSmoother {
@@ -147,6 +223,15 @@ impl GainSmoother {
         self.current
     }
 
+    /// Immediately snaps the smoother state to `value` (used inside silent/muted fast paths
+    /// so pan or mono changes made while muted do not briefly leak on unmute).
+    #[inline]
+    pub fn snap(&mut self, value: f32) {
+        if value.is_finite() {
+            self.current = value.clamp(MIN_GAIN, MAX_BOOST_GAIN);
+        }
+    }
+
     /// Updates sample rate if the output hardware switched (e.g. Bluetooth A2DP ↔ HFP).
     pub fn set_sample_rate(&mut self, sample_rate_hz: f32, time_constant_ms: f32) {
         let sr = if sample_rate_hz.is_finite() && sample_rate_hz > 1000.0 {
@@ -164,12 +249,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn atomic_gain_packs_and_clamps_without_tearing() {
+    fn atomic_gain_and_stereo_pack_and_clamp_without_tearing() {
         let p = AtomicGainParams::new(1.5, false);
         let (g, m) = p.load();
         assert!((g - 1.5).abs() < 1e-5);
         assert!(!m);
         assert!((p.effective_target() - 1.5).abs() < 1e-5);
+        assert_eq!(p.load_stereo(), (0.0, false));
 
         p.set_muted(true);
         assert_eq!(p.effective_target(), 0.0);
@@ -186,6 +272,22 @@ mod tests {
 
         p.set(-3.0, false);
         assert_eq!(p.effective_target(), 0.0);
+
+        p.set_balance(-0.75);
+        assert!((p.load_stereo().0 + 0.75).abs() < 1e-5);
+        assert!(!p.load_stereo().1);
+
+        p.set_mono(true);
+        assert!((p.load_stereo().0 + 0.75).abs() < 1e-5);
+        assert!(p.load_stereo().1);
+
+        p.set_stereo(f32::NAN, false);
+        assert_eq!(p.load_stereo(), (0.0, false));
+
+        assert_eq!(balance_gains(0.0), (1.0, 1.0));
+        assert_eq!(balance_gains(-1.0), (1.0, 0.0));
+        assert_eq!(balance_gains(1.0), (0.0, 1.0));
+        assert_eq!(balance_gains(0.5), (0.5, 1.0));
     }
 
     #[test]

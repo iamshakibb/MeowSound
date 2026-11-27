@@ -15,7 +15,10 @@ pub use eq::{
     AtomicEqParams, EQ_BAND_COUNT, EQ_FREQUENCIES_HZ, EQ_LABELS, EQ_MAX_DB, EQ_MIN_DB, EQ_PRESETS,
     EqPreset, GraphicEq, eq_bands_are_active, find_eq_preset, sanitize_band_db, sanitize_eq_bands,
 };
-pub use gain::{AtomicGainParams, GainSmoother, MAX_BOOST_GAIN, MIN_GAIN};
+pub use gain::{
+    AtomicGainParams, GainSmoother, MAX_BALANCE, MAX_BOOST_GAIN, MIN_BALANCE, MIN_GAIN,
+    balance_gains, sanitize_balance,
+};
 pub use limiter::soft_limit;
 pub use meter::{AtomicVuMeter, VuReading};
 pub use processor::TapDspProcessor;

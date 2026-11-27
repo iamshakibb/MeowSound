@@ -7,17 +7,24 @@ use std::path::{Path, PathBuf};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use sound_mix_dsp::{
-    EQ_BAND_COUNT, MAX_BOOST_GAIN, MIN_GAIN, eq_bands_are_active, sanitize_eq_bands,
+    EQ_BAND_COUNT, MAX_BOOST_GAIN, MIN_GAIN, eq_bands_are_active, find_eq_preset, sanitize_balance,
+    sanitize_eq_bands,
 };
 use tracing::warn;
 
-/// Saved per-application mixing and 10-band EQ rule.
+/// Saved per-application mixing, stereo balance, mono downmix, and 10-band EQ rule.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppRule {
     #[serde(default = "default_volume")]
     pub volume: f32,
     #[serde(default)]
     pub muted: bool,
+    /// Stereo pan/balance in `[-1.0, +1.0]` (`-1.0` = full Left, `0.0` = Center, `+1.0` = full Right).
+    #[serde(default)]
+    pub balance: f32,
+    /// Collapses stereo L/R to dual-mono before balance (useful for podcasts or single-earbud listening).
+    #[serde(default)]
+    pub mono_downmix: bool,
     #[serde(default)]
     pub output_uid: Option<String>,
     #[serde(default)]
@@ -28,6 +35,59 @@ pub struct AppRule {
     pub eq_preset: Option<String>,
     #[serde(default = "default_eq_bands")]
     pub eq_bands_db: [f32; EQ_BAND_COUNT],
+}
+
+const MAX_PRESET_NAME_CHARS: usize = 32;
+
+/// User-defined custom 10-band EQ preset persisted in `config.toml`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomEqPreset {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_eq_bands")]
+    pub gains_db: [f32; EQ_BAND_COUNT],
+}
+
+impl CustomEqPreset {
+    pub fn sanitize(&mut self) {
+        self.id = sanitize_slug(&self.id, "preset");
+        let raw_trimmed = self.name.trim();
+        let chosen = if raw_trimmed.is_empty() {
+            format!("Preset {}", self.id)
+        } else {
+            raw_trimmed.to_owned()
+        };
+        let capped: String = chosen.chars().take(MAX_PRESET_NAME_CHARS).collect();
+        capped.trim().clone_into(&mut self.name);
+        sanitize_eq_bands(&mut self.gains_db);
+    }
+}
+
+/// Allocates a unique custom EQ preset ID within `MAX_GROUP_ID_LEN` that collides with neither
+/// built-in `EQ_PRESETS` nor existing `custom_eq_presets`.
+#[must_use]
+pub fn allocate_unique_preset_id(existing: &[CustomEqPreset], preferred_name: &str) -> String {
+    let base = sanitize_slug(preferred_name, "preset");
+    let is_taken =
+        |cand: &str| find_eq_preset(cand).is_some() || existing.iter().any(|p| p.id == cand);
+    if !is_taken(&base) {
+        return base;
+    }
+    let mut suffix = 2usize;
+    loop {
+        let suffix_str = format!("-{suffix}");
+        let max_prefix = MAX_GROUP_ID_LEN.saturating_sub(suffix_str.len());
+        let prefix = base[..base.len().min(max_prefix)].trim_end_matches('-');
+        let candidate = if prefix.is_empty() {
+            format!("p{suffix_str}")
+        } else {
+            format!("{prefix}{suffix_str}")
+        };
+        if !is_taken(&candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
 }
 
 /// Persisted user-defined Multi-Device Output Group.
@@ -56,9 +116,10 @@ impl OutputGroupConfig {
 
 const MAX_GROUP_ID_LEN: usize = 36;
 
-/// Sanitizes an arbitrary string into a safe Core Audio UID slug fragment (`<= 36` ASCII chars).
+/// Sanitizes an arbitrary string into a safe ASCII slug fragment (`<= 36` chars),
+/// falling back to `fallback` if empty.
 #[must_use]
-pub fn sanitize_group_id(raw: &str) -> String {
+fn sanitize_slug(raw: &str, fallback: &str) -> String {
     let slug: String = raw
         .chars()
         .map(|c| {
@@ -72,10 +133,16 @@ pub fn sanitize_group_id(raw: &str) -> String {
         .collect();
     let trimmed = slug.trim_matches('-');
     if trimmed.is_empty() {
-        "group".to_owned()
+        fallback.to_owned()
     } else {
         trimmed.to_owned()
     }
+}
+
+/// Sanitizes an arbitrary string into a safe Core Audio UID slug fragment (`<= 36` ASCII chars).
+#[must_use]
+pub fn sanitize_group_id(raw: &str) -> String {
+    sanitize_slug(raw, "group")
 }
 
 /// Allocates a unique group ID within `MAX_GROUP_ID_LEN` that never collides or truncates on reload.
@@ -122,6 +189,8 @@ impl Default for AppRule {
         Self {
             volume: 1.0,
             muted: false,
+            balance: 0.0,
+            mono_downmix: false,
             output_uid: None,
             ignored: false,
             eq_enabled: false,
@@ -137,6 +206,7 @@ impl AppRule {
             self.volume = 1.0;
         }
         self.volume = self.volume.clamp(MIN_GAIN, MAX_BOOST_GAIN);
+        self.balance = sanitize_balance(self.balance);
         sanitize_eq_bands(&mut self.eq_bands_db);
     }
 
@@ -149,6 +219,8 @@ impl AppRule {
     pub fn is_modified(&self) -> bool {
         self.muted
             || (self.volume - 1.0).abs() > 0.005
+            || self.balance.abs() > 0.01
+            || self.mono_downmix
             || self.output_uid.is_some()
             || self.has_active_eq()
     }
@@ -161,10 +233,18 @@ pub struct SoundMixConfig {
     pub keep_volume_during_calls: bool,
     #[serde(default = "default_true")]
     pub auto_bypass_calls: bool,
+    #[serde(default = "default_true")]
+    pub global_hotkeys_enabled: bool,
     #[serde(default)]
     pub apps: BTreeMap<String, AppRule>,
     #[serde(default)]
     pub output_groups: Vec<OutputGroupConfig>,
+    /// User-saved custom 10-band EQ presets shared across all apps.
+    #[serde(default)]
+    pub custom_eq_presets: Vec<CustomEqPreset>,
+    /// Device UIDs hidden from quick-switcher pickers (never hides an actively selected device).
+    #[serde(default)]
+    pub hidden_device_uids: Vec<String>,
     /// Remembers if a SoundMix Output Group was the user's chosen default macOS output
     /// so it seamlessly re-selects after quit/relaunch or Login Item startup.
     #[serde(default)]
@@ -176,8 +256,11 @@ impl Default for SoundMixConfig {
         Self {
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
+            global_hotkeys_enabled: true,
             apps: BTreeMap::new(),
             output_groups: Vec::new(),
+            custom_eq_presets: Vec::new(),
+            hidden_device_uids: Vec::new(),
             preferred_default_output_group_id: None,
         }
     }
@@ -219,6 +302,82 @@ impl SoundMixConfig {
                 }
                 cfg.output_groups
                     .retain(|g| seen_group_ids.insert(g.id.clone()));
+                let raw_presets = std::mem::take(&mut cfg.custom_eq_presets);
+                let mut entries: Vec<(String, bool, CustomEqPreset)> =
+                    Vec::with_capacity(raw_presets.len());
+                let mut reserved_ids: HashSet<String> = HashSet::new();
+                // Pass 1: sanitize and reserve already-valid, unique custom IDs so existing
+                // non-colliding IDs (e.g. `podcast-2`) are never needlessly renamed.
+                for mut preset in raw_presets {
+                    let original_id = preset.id.clone();
+                    let name_was_blank = preset.name.trim().is_empty();
+                    preset.sanitize();
+                    let valid_as_is = find_eq_preset(&preset.id).is_none()
+                        && reserved_ids.insert(preset.id.clone());
+                    if name_was_blank {
+                        preset.name.clear();
+                    }
+                    entries.push((original_id, !valid_as_is, preset));
+                }
+                // Pass 2: allocate unique replacement IDs for any colliding/duplicate entries.
+                let mut all_used: Vec<CustomEqPreset> = entries
+                    .iter()
+                    .filter(|(_, needs_realloc, _)| !*needs_realloc)
+                    .map(|(_, _, p)| p.clone())
+                    .collect();
+                let mut loaded_origins: Vec<(String, String, [f32; EQ_BAND_COUNT])> =
+                    Vec::with_capacity(entries.len());
+                for (original_id, needs_realloc, mut preset) in entries {
+                    if needs_realloc {
+                        let new_id = allocate_unique_preset_id(&all_used, &preset.id);
+                        warn!(
+                            old_id = %original_id,
+                            new_id = %new_id,
+                            "Re-allocated colliding custom EQ preset ID on load"
+                        );
+                        preset.id = new_id;
+                        all_used.push(preset.clone());
+                    }
+                    // Ensure fallback name is capped to MAX_PRESET_NAME_CHARS after final ID.
+                    preset.sanitize();
+                    loaded_origins.push((original_id, preset.id.clone(), preset.gains_db));
+                    cfg.custom_eq_presets.push(preset);
+                }
+                // Reconcile app `eq_preset` markers against both built-ins and custom presets
+                // using stored bands so built-in curves and remapped custom curves never collide.
+                for rule in cfg.apps.values_mut() {
+                    let Some(ref pid) = rule.eq_preset else {
+                        continue;
+                    };
+                    let bands_match = |bands: &[f32; EQ_BAND_COUNT]| {
+                        bands
+                            .iter()
+                            .zip(rule.eq_bands_db.iter())
+                            .all(|(a, b)| (a - b).abs() <= 0.05)
+                    };
+                    let mut candidates: Vec<String> = Vec::new();
+                    if let Some(builtin) = find_eq_preset(pid)
+                        && bands_match(&builtin.gains_db)
+                    {
+                        candidates.push(builtin.id.to_owned());
+                    }
+                    for (orig_id, final_id, gains) in &loaded_origins {
+                        if (orig_id == pid || final_id == pid)
+                            && bands_match(gains)
+                            && !candidates.contains(final_id)
+                        {
+                            candidates.push(final_id.clone());
+                        }
+                    }
+                    rule.eq_preset = if candidates.len() == 1 {
+                        Some(candidates.remove(0))
+                    } else {
+                        None
+                    };
+                }
+                let mut seen_hidden = HashSet::new();
+                cfg.hidden_device_uids
+                    .retain(|u| !u.trim().is_empty() && seen_hidden.insert(u.clone()));
                 if let Some(ref pref_id) = cfg.preferred_default_output_group_id
                     && !cfg.output_groups.iter().any(|g| &g.id == pref_id)
                 {
@@ -248,6 +407,31 @@ impl SoundMixConfig {
     #[must_use]
     pub fn rule_for(&self, app_key: &str) -> AppRule {
         self.apps.get(app_key).cloned().unwrap_or_default()
+    }
+
+    /// Resolves either a built-in EQ preset or a user-saved custom preset by ID.
+    /// Returns `(id, is_flat_disable, gains_db)`.
+    #[must_use]
+    pub fn resolve_eq_preset(
+        &self,
+        preset_id: &str,
+    ) -> Option<(String, bool, [f32; EQ_BAND_COUNT])> {
+        if let Some(builtin) = find_eq_preset(preset_id) {
+            return Some((
+                builtin.id.to_owned(),
+                builtin.id == "flat",
+                builtin.gains_db,
+            ));
+        }
+        self.custom_eq_presets
+            .iter()
+            .find(|p| p.id == preset_id)
+            .map(|p| (p.id.clone(), !eq_bands_are_active(&p.gains_db), p.gains_db))
+    }
+
+    #[must_use]
+    pub fn is_device_hidden(&self, uid: &str) -> bool {
+        self.hidden_device_uids.iter().any(|h| h == uid)
     }
 }
 
@@ -436,6 +620,45 @@ mod tests {
             auto_bypass_calls: true,
         }));
 
+        // Balance or mono downmix activates lazily when playing and respects call bypass.
+        let panned = AppRule {
+            balance: -0.5,
+            ..Default::default()
+        };
+        assert!(panned.is_modified());
+        assert!(should_tap_app(TapDecisionInput {
+            rule: &panned,
+            is_user_app: true,
+            is_playing_output: true,
+            is_active_voice_call: false,
+            any_active_call_on_mac: false,
+            keep_volume_during_calls: true,
+            auto_bypass_calls: true,
+        }));
+        assert!(!should_tap_app(TapDecisionInput {
+            rule: &panned,
+            is_user_app: true,
+            is_playing_output: false,
+            is_active_voice_call: false,
+            any_active_call_on_mac: false,
+            keep_volume_during_calls: true,
+            auto_bypass_calls: true,
+        }));
+        let mono_only = AppRule {
+            mono_downmix: true,
+            ..Default::default()
+        };
+        assert!(mono_only.is_modified());
+        assert!(should_tap_app(TapDecisionInput {
+            rule: &mono_only,
+            is_user_app: true,
+            is_playing_output: true,
+            is_active_voice_call: false,
+            any_active_call_on_mac: false,
+            keep_volume_during_calls: true,
+            auto_bypass_calls: true,
+        }));
+
         // Non-flat EQ activates lazily when playing and respects call bypass.
         let bass_eq = AppRule {
             eq_enabled: true,
@@ -525,6 +748,32 @@ mod tests {
     }
 
     #[test]
+    fn custom_preset_id_avoids_builtin_and_max_length_collisions() {
+        let mut presets = Vec::new();
+        // Colliding with built-in "bass_boost" must automatically suffix.
+        let p1 = allocate_unique_preset_id(&presets, "bass_boost");
+        assert_eq!(p1, "bass_boost-2");
+        presets.push(CustomEqPreset {
+            id: p1,
+            name: "Bass Boost".into(),
+            gains_db: [1.0; EQ_BAND_COUNT],
+        });
+        let p2 = allocate_unique_preset_id(&presets, "bass_boost");
+        assert_eq!(p2, "bass_boost-3");
+
+        let max_name = "abcdefghijklmnopqrstuvwxyz0123456789";
+        let m1 = allocate_unique_preset_id(&presets, max_name);
+        presets.push(CustomEqPreset {
+            id: m1.clone(),
+            name: max_name.into(),
+            gains_db: [2.0; EQ_BAND_COUNT],
+        });
+        let m2 = allocate_unique_preset_id(&presets, max_name);
+        assert_ne!(m1, m2);
+        assert!(m2.len() <= MAX_GROUP_ID_LEN);
+    }
+
+    #[test]
     fn config_round_trip_and_v1_backward_compatibility() {
         let v1_toml = r#"
 keep_volume_during_calls = true
@@ -545,7 +794,12 @@ ignored = false
         assert!((zen.volume - 1.25).abs() < 1e-6);
         assert!(!zen.eq_enabled);
         assert_eq!(zen.eq_bands_db, [0.0; EQ_BAND_COUNT]);
+        assert!((zen.balance - 0.0).abs() < 1e-6);
+        assert!(!zen.mono_downmix);
         assert_eq!(v1_loaded.output_groups, Vec::new());
+        assert_eq!(v1_loaded.custom_eq_presets, Vec::<CustomEqPreset>::new());
+        assert_eq!(v1_loaded.hidden_device_uids, Vec::<String>::new());
+        assert!(v1_loaded.global_hotkeys_enabled);
         assert_eq!(v1_loaded.preferred_default_output_group_id, None);
 
         let mut cfg = SoundMixConfig {
@@ -557,6 +811,8 @@ ignored = false
             AppRule {
                 volume: 1.5,
                 muted: false,
+                balance: -0.25,
+                mono_downmix: true,
                 output_uid: Some("dev.soundmix.group.desk".into()),
                 ignored: false,
                 eq_enabled: true,
@@ -564,6 +820,14 @@ ignored = false
                 eq_bands_db: [5.5, 4.5, 3.0, 1.5, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0],
             },
         );
+        cfg.custom_eq_presets.push(CustomEqPreset {
+            id: "my-warm".into(),
+            name: "My Warm".into(),
+            gains_db: [3.0, 2.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0, -1.5, -2.0],
+        });
+        cfg.hidden_device_uids
+            .push("MSLoopbackDriverDevice_UID".into());
+        cfg.global_hotkeys_enabled = false;
         cfg.output_groups.push(OutputGroupConfig {
             id: "desk".into(),
             name: "Desk + Headphones".into(),
@@ -572,6 +836,65 @@ ignored = false
         cfg.save_to(&path).unwrap();
         let loaded = SoundMixConfig::load_from(&path);
         assert_eq!(loaded, cfg);
+
+        // Built-in and custom preset resolution works and preserves existing unique IDs & built-in markers.
+        assert_eq!(loaded.resolve_eq_preset("my-warm").unwrap().0, "my-warm");
+        assert!(loaded.resolve_eq_preset("flat").unwrap().1);
+        let colliding_toml = r#"
+[[custom_eq_presets]]
+id = "podcast"
+name = "My Podcast Curve"
+gains_db = [1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+[[custom_eq_presets]]
+id = "podcast-2"
+name = ""
+gains_db = [3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+[[custom_eq_presets]]
+id = "abcdefghijklmnopqrstuvwxyz0123456789"
+name = ""
+gains_db = [0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+[apps."com.test.builtin"]
+eq_enabled = true
+eq_preset = "podcast"
+eq_bands_db = [-4.0, -2.5, -1.0, 1.5, 3.0, 3.5, 2.5, 1.5, -1.0, -2.5]
+
+[apps."com.test.custom"]
+eq_enabled = true
+eq_preset = "podcast"
+eq_bands_db = [1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+[apps."com.test.mismatch"]
+eq_enabled = true
+eq_preset = "bass_boost"
+eq_bands_db = [9.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+"#;
+        fs::write(&path, colliding_toml).unwrap();
+        let reconciled = SoundMixConfig::load_from(&path);
+        assert_eq!(reconciled.custom_eq_presets.len(), 3);
+        // Existing unique `podcast-2` kept its ID; colliding `podcast` moved to `podcast-3`.
+        assert_eq!(reconciled.custom_eq_presets[0].id, "podcast-3");
+        assert_eq!(reconciled.custom_eq_presets[1].id, "podcast-2");
+        assert!(
+            reconciled.custom_eq_presets[2].name.chars().count() <= MAX_PRESET_NAME_CHARS,
+            "blank-name fallback exceeded limit: {}",
+            reconciled.custom_eq_presets[2].name
+        );
+        // Built-in podcast app kept built-in "podcast"; custom app remapped to "podcast-3".
+        assert_eq!(
+            reconciled.rule_for("com.test.builtin").eq_preset.as_deref(),
+            Some("podcast")
+        );
+        assert_eq!(
+            reconciled.rule_for("com.test.custom").eq_preset.as_deref(),
+            Some("podcast-3")
+        );
+        // Mismatched bands clear stale preset marker while preserving the app's actual curve.
+        let test_app = reconciled.rule_for("com.test.mismatch");
+        assert_eq!(test_app.eq_preset, None);
+        assert!((test_app.eq_bands_db[0] - 9.0).abs() < 1e-5);
         let _ = fs::remove_dir_all(&dir);
     }
 }

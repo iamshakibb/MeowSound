@@ -2,37 +2,43 @@
 
 Lightweight, native macOS menu bar audio controller written in Rust using [GPUI Kit](https://gpui-kit.com/) and Apple's native Core Audio Process Taps (`cidre`).
 
-## Why SoundMix
+## Features
 
-- **Zero HAL plugins, zero persistent daemon:** No `AudioServerPlugIn` injected into `coreaudiod` and no `KeepAlive` LaunchAgent. Quitting or crashing immediately restores untouched direct hardware audio.
-- **Bluetooth-resilient:** Tracks devices strictly by stable `DeviceUID` (never transient `AudioObjectID`), handles A2DP ↔ HFP sample-rate switches cleanly, and never intercepts microphone input.
-- **Call Un-Ducking (`AudioDeviceDuck`):** Keeps media apps (browsers, music) at full volume during FaceTime / WhatsApp / Zoom calls while automatically bypassing active duplex call apps to preserve echo cancellation.
-- **Lazy Process Taps & Fail-Open Watchdog:** Untouched apps (100%, unmuted, default output) are not tapped during normal use. Stalled taps rebuild once and fail open rather than leaving an app silent.
-- **Low RAM & 0 FPS Idle:** Menu bar popover is created lazily on first click and renders zero frames when hidden.
+- **Zero HAL plugins, zero persistent daemon:** No `AudioServerPlugIn` injected into `coreaudiod` and no `KeepAlive` LaunchAgent. Never intercepts microphone input. Quitting or crashing immediately restores untouched direct hardware audio.
+- **Lazy Process Taps & Fail-Open Watchdog:** Apps stay on untouched direct macOS hardware output until you change their volume, mute, balance, mono, EQ, or output route. Automatically handles Bluetooth A2DP ↔ HFP sample-rate switches and restores direct audio if a tap stalls.
+- **Per-App Volume, 200% Boost, Balance & Mono Downmix:** Click-free 5 ms gain/pan/mono ramps, soft-knee limiter protecting output hardware on boost or positive EQ gain, L/R balance (`-100%..+100%`), and dual-mono downmix.
+- **10-Band Per-App EQ + Built-In & Custom Presets:** Lock-free, zero-allocation RBJ biquad EQ (32 Hz – 16 kHz, ±12 dB) with automatic Nyquist bypass on 16 kHz Bluetooth HFP, 6 built-in presets (`Flat`, `Bass Boost`, `Vocal Clarity`, `Late Night`, `Treble Boost`, `Podcast`), plus saveable/deletable custom user presets shared across apps and CLI.
+- **Bluetooth-Resilient Multi-Device Output Groups:** Stacked Core Audio `AggregateDevice` groups keyed by stable `DeviceUID` (never transient `AudioObjectID`), hardware clock-master ranking, drift compensation on secondary members, automatic offline member eviction, 16 kHz BT HFP warning badges, and non-nested Process Tap routing.
+- **Call Un-Ducking (`AudioDeviceDuck`):** Keeps media apps at full volume during FaceTime / WhatsApp / Zoom calls while automatically bypassing active duplex call apps to preserve echo cancellation.
+- **Menu Bar Polish & Global Hotkeys:** Native macOS app icons in popover rows, live menu bar mute/call status icon, hide noisy virtual devices from pickers, opt-in Launch at Login (`KeepAlive = false`), and zero-permission Carbon global hotkeys (`⌥⇧S` toggle popover, `⌥⇧M` toggle mute — ANSI key positions; can be toggled off anytime in Settings if your keyboard layout uses `⌥⇧S`/`⌥⇧M` for characters).
+- **Low RAM & 0 FPS Idle:** Menu bar popover is created lazily on first click and renders zero frames when hidden (~53 MB idle RSS, 0.0% idle CPU).
 
 ## Requirements
 
-- macOS 14.2+ (tested on macOS 26.6.2, Apple Silicon)
+- macOS 14.2+ (tested on macOS 26.6.2, Apple Silicon; global `⌥⇧` shortcuts require macOS 15.2+ if running Sequoia)
 - Rust 1.91+ (tested on Rust 1.99.0)
+- Xcode Command Line Tools (`swift` + `iconutil` for generating `SoundMix.icns`; bundling continues cleanly without an icon if `swift` is absent)
 
-## Quick Start
+## Quick Start & Install
 
 ```bash
 # 1. One-time local code-signing cert (keeps macOS System Audio Recording TCC stable across rebuilds)
 ./scripts/make_cert.sh
+# In Keychain Access -> login -> "SoundMix Local Dev" -> Trust -> Code Signing: Always Trust
 
-# 2. Build and sign SoundMix.app (release)
-./scripts/bundle.sh release
+# 2. Build, sign, and install to /Applications/SoundMix.app + sound-mix CLI symlink
+#    (For standard non-admin accounts: SOUNDMIX_APP_DEST="$HOME/Applications/SoundMix.app" ./scripts/install.sh)
+./scripts/install.sh
 
 # 3. Launch SoundMix in the menu bar
-open target/release/SoundMix.app
+open /Applications/SoundMix.app
 ```
 
 > **Note:** Do not run two system audio capture apps simultaneously (e.g. SoundSource + SoundMix). Run `sound-mix doctor` to check for active `ARK.driver` / `arkaudiod` conflicts.
 
 ## CLI (`sound-mix`)
 
-Compatible with [`nriley/SoundSource`](https://github.com/nriley/SoundSource) flags plus modern inspection commands:
+Compatible with [`nriley/SoundSource`](https://github.com/nriley/SoundSource) flags plus modern inspection and verification commands:
 
 ```bash
 sound-mix                 # Summary of Output, Input, and System devices + volumes
@@ -43,14 +49,17 @@ sound-mix -M / -m         # Mute / unmute output
 sound-mix -i / -I / -s / -S
 sound-mix devices --json  # All live devices with stable UIDs & sample rates
 sound-mix apps --json     # Audio apps grouped by responsible parent app
+sound-mix groups          # Configured Multi-Device Output Groups and live/offline status
+sound-mix presets         # Built-in and user-saved custom 10-band EQ presets
 sound-mix doctor          # Check HAL conflicts, sample rates, active voice calls
-sound-mix tap-test Zen --volume 0.5 --seconds 5 --unduck
+sound-mix tap-test Zen --volume 0.5 --preset bass_boost --seconds 5 --unduck
+sound-mix group-test "MacBook Pro Speakers" "AirPods" --seconds 3
 ```
 
 ## Workspace Architecture
 
-- `crates/dsp` (`#![forbid(unsafe_code)]`) — Lock-free atomic gain smoothing, 200% soft-knee limiter, peak VU meter.
-- `crates/audio-hal` — Isolated `unsafe` FFI over `cidre` (UID devices, process-tree grouping, RAII `ProcessTapSession`, `CallDuckingGuard`, HAL listeners).
-- `crates/engine` (`#![forbid(unsafe_code)]`) — Lazy tap orchestration, BT/sample-rate recovery, watchdog fail-open, TOML config (`~/Library/Application Support/dev.soundmix.app/config.toml`).
-- `crates/cli` (`#![forbid(unsafe_code)]`) — Scriptable CLI + `doctor` + `tap-test`.
-- `crates/app` — `gpui-kit` menu bar popover (`LSUIElement`, `NSStatusItem`, floating/pinned panel).
+- `crates/dsp` (`#![forbid(unsafe_code)]`) — Lock-free gain/balance/mono smoothing, 10-band RBJ biquad EQ, soft-knee limiter, peak VU meter.
+- `crates/audio-hal` — Isolated `unsafe` FFI over `cidre` (UID devices, process-tree grouping, RAII `ProcessTapSession`, `OutputGroupSession`, `CallDuckingGuard`, HAL listeners).
+- `crates/engine` (`#![forbid(unsafe_code)]`) — Lazy tap orchestration, Output Group lifecycle, BT/sample-rate recovery, watchdog fail-open, TOML config (`~/Library/Application Support/dev.soundmix.app/config.toml`).
+- `crates/cli` (`#![forbid(unsafe_code)]`) — `nriley/SoundSource`-compatible CLI + `groups` / `presets` / `doctor` / `tap-test` / `group-test`.
+- `crates/app` — `gpui-kit` menu bar popover (`LSUIElement`, `NSStatusItem`, floating/pinned panel, native app icons, Carbon global hotkeys, Launch at Login).
