@@ -975,6 +975,29 @@ impl SoundMixView {
             )
     }
 
+    fn render_radio_indicator(selected: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let ring_color = if selected {
+            theme.accent_foreground
+        } else {
+            theme.muted_foreground
+        };
+        let dot_color = theme.accent_foreground;
+
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .size(px(14.0))
+            .rounded_full()
+            .border_1()
+            .border_color(ring_color)
+            .when(selected, |el| {
+                el.child(div().size(px(6.0)).rounded_full().bg(dot_color))
+            })
+    }
+
     fn render_device_picker_list(
         picker: &OpenPicker,
         devices: &[AudioDeviceInfo],
@@ -983,6 +1006,11 @@ impl SoundMixView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
+        let border = theme.border;
+        let secondary = theme.secondary;
+        let accent = theme.accent;
+        let accent_fg = theme.accent_foreground;
+        let fg = theme.foreground;
         let picker_clone = picker.clone();
 
         v_flex()
@@ -990,29 +1018,33 @@ impl SoundMixView {
             .p_1()
             .rounded_md()
             .border_1()
-            .border_color(theme.border)
-            .bg(theme.secondary)
+            .border_color(border)
+            .bg(secondary)
             .gap_0p5()
             .when(allow_default_option, |el| {
                 let is_sel = selected_uid.is_none();
                 let pk = picker_clone.clone();
+                let radio = Self::render_radio_indicator(is_sel, cx);
                 el.child(
-                    div()
+                    h_flex()
                         .id("pick-default-route")
+                        .items_center()
+                        .gap_2()
                         .px_2()
                         .py_1()
                         .rounded_sm()
                         .cursor_pointer()
                         .text_xs()
-                        .when(is_sel, |d| {
-                            d.bg(theme.accent).text_color(theme.accent_foreground)
-                        })
-                        .when(!is_sel, |d| d.text_color(theme.foreground))
-                        .child(if is_sel {
-                            "● Follow System Output"
-                        } else {
-                            "   Follow System Output"
-                        })
+                        .when(is_sel, |d| d.bg(accent).text_color(accent_fg))
+                        .when(!is_sel, |d| d.text_color(fg))
+                        .child(radio)
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .truncate()
+                                .child("Follow System Output"),
+                        )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let OpenPicker::AppOutput(ref app_key) = pk {
                                 this.engine.send(EngineCommand::SetAppOutput {
@@ -1043,23 +1075,24 @@ impl SoundMixView {
                     ""
                 };
                 let label = format!(
-                    "{} {} ({:.0} kHz){extra_tag}",
-                    if is_sel { "●" } else { " " },
+                    "{} ({:.0} kHz){extra_tag}",
                     dev.name,
                     dev.sample_rate / 1000.0
                 );
-                div()
+                let radio = Self::render_radio_indicator(is_sel, cx);
+                h_flex()
                     .id(SharedString::from(format!("dev-opt-{picker_scope}-{uid}")))
+                    .items_center()
+                    .gap_2()
                     .px_2()
                     .py_1()
                     .rounded_sm()
                     .cursor_pointer()
                     .text_xs()
-                    .when(is_sel, |d| {
-                        d.bg(theme.accent).text_color(theme.accent_foreground)
-                    })
-                    .when(!is_sel, |d| d.text_color(theme.foreground))
-                    .child(label)
+                    .when(is_sel, |d| d.bg(accent).text_color(accent_fg))
+                    .when(!is_sel, |d| d.text_color(fg))
+                    .child(radio)
+                    .child(div().min_w_0().overflow_hidden().truncate().child(label))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         match &pk {
                             OpenPicker::SystemOutput => {
