@@ -26,12 +26,14 @@ use gpui_kit::{
 use sound_mix_dsp::{EQ_BAND_COUNT, EQ_LABELS, EQ_MAX_DB, EQ_MIN_DB, EQ_PRESETS};
 use sound_mix_engine::{
     AppMixerRow, EngineClient, EngineCommand, MixerSnapshot, OutputGroupConfig, OutputGroupStatus,
+    canonical_app_key,
 };
 use sound_mix_hal::{AudioDeviceInfo, DeviceKind};
 
 use crate::login_item::{is_launch_at_login_enabled, set_launch_at_login};
 use crate::macos_tray::{
-    SystemPane, configure_popover_window, hide_popover_window, load_app_icon_png, open_system_pane,
+    InstalledAppInfo, SystemPane, configure_popover_window, hide_popover_window, launch_app_bundle,
+    list_running_addable_apps, load_app_icon_png, merge_installed_mac_apps, open_system_pane,
 };
 
 const MAX_CACHED_ICONS: usize = 64;
@@ -119,6 +121,16 @@ pub struct SoundMixView {
     group_editor: Option<GroupEditorState>,
     group_name_input: Entity<InputState>,
 
+    // Inline "+ Add" searchable app picker (pin / start any running or installed macOS app)
+    add_app_open: bool,
+    add_app_loading: bool,
+    add_app_search: Entity<InputState>,
+    add_app_catalog: Vec<InstalledAppInfo>,
+    add_app_error: Option<String>,
+    add_app_scan_task: Option<Task<()>>,
+    /// Brief inline error banner for row-level pin/launch failures.
+    app_action_error: Option<String>,
+
     _subs: Vec<Subscription>,
     meter_task: Option<Task<()>>,
 }
@@ -161,6 +173,8 @@ impl SoundMixView {
             cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Desk + Headphones"));
         let preset_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Preset name (e.g. Warm)"));
+        let add_app_search = cx
+            .new(|cx| InputState::new(window, cx).placeholder("Search running or installed apps…"));
 
         let mut subs = Vec::new();
 
@@ -227,8 +241,7 @@ impl SoundMixView {
         // Auto-dismiss popover when clicking outside (unless pinned).
         subs.push(cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
-                if this.dragging_slider.take().is_some() {
-                    this.engine.send(EngineCommand::FlushConfig);
+                if this.cancel_active_drag() {
                     this.sync_from_engine(window, cx);
                 }
                 if this.visible && !this.pinned {
@@ -267,6 +280,13 @@ impl SoundMixView {
             app_icons: HashMap::new(),
             group_editor: None,
             group_name_input,
+            add_app_open: false,
+            add_app_loading: false,
+            add_app_search,
+            add_app_catalog: Vec::new(),
+            add_app_error: None,
+            add_app_scan_task: None,
+            app_action_error: None,
             _subs: subs,
             meter_task: None,
         };
@@ -286,6 +306,78 @@ impl SoundMixView {
         self.pinned
     }
 
+    /// Ends any in-progress slider drag cleanly using the gesture's recorded owner key so
+    /// switching screens, replacing an EQ drawer, or hiding never leaves a stale engine hold.
+    fn cancel_active_drag(&mut self) -> bool {
+        let Some(drag_key) = self.dragging_slider.take() else {
+            return false;
+        };
+        if let Some(owner_key) = drag_key.strip_prefix("__bal__") {
+            self.engine.send(EngineCommand::EndAppBalanceDrag {
+                app_key: owner_key.to_owned(),
+            });
+        } else {
+            self.engine.send(EngineCommand::FlushConfig);
+        }
+        true
+    }
+
+    fn close_add_app_picker(&mut self) {
+        self.add_app_open = false;
+        self.add_app_loading = false;
+        self.add_app_error = None;
+        self.add_app_scan_task = None;
+        self.add_app_catalog.clear();
+    }
+
+    fn refresh_add_picker_running_flags(&mut self) {
+        if !self.add_app_open || self.add_app_catalog.is_empty() {
+            return;
+        }
+        let fresh_running: HashSet<String> = list_running_addable_apps()
+            .into_iter()
+            .map(|a| canonical_app_key(&a.app_key))
+            .collect();
+        for item in &mut self.add_app_catalog {
+            item.is_running = fresh_running.contains(&canonical_app_key(&item.app_key));
+        }
+        self.add_app_catalog.sort_by(|a, b| {
+            b.is_running.cmp(&a.is_running).then_with(|| {
+                a.display_name
+                    .to_lowercase()
+                    .cmp(&b.display_name.to_lowercase())
+            })
+        });
+    }
+
+    fn open_add_app_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_app_open = true;
+        self.add_app_error = None;
+        let running = list_running_addable_apps();
+        self.add_app_catalog.clone_from(&running);
+        self.add_app_loading = true;
+        let fh = self.add_app_search.update(cx, |inp, cx| {
+            inp.set_value(String::new(), window, cx);
+            inp.focus_handle(cx)
+        });
+        window.focus(&fh, cx);
+
+        self.add_app_scan_task = Some(cx.spawn(async move |this, cx| {
+            let full_catalog = cx
+                .background_executor()
+                .spawn(async move { merge_installed_mac_apps(running) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.add_app_open {
+                    view.add_app_catalog = full_catalog;
+                    view.add_app_loading = false;
+                    view.refresh_add_picker_running_flags();
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     pub fn set_visible(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.visible = visible;
         if visible {
@@ -296,19 +388,9 @@ impl SoundMixView {
         } else {
             self.open_picker = None;
             self.saving_preset = false;
-            if let Some(drag_key) = self.dragging_slider.take() {
-                if drag_key == "__bal__"
-                    && let Some(ref drawer) = self.eq_drawer
-                {
-                    self.engine.send(EngineCommand::SetAppBalance {
-                        app_key: drawer.app_key.clone(),
-                        balance: drawer.last_synced_balance_pct / 100.0,
-                        dragging: false,
-                    });
-                } else {
-                    self.engine.send(EngineCommand::FlushConfig);
-                }
-            }
+            self.app_action_error = None;
+            self.close_add_app_picker();
+            self.cancel_active_drag();
             self.meter_task = None;
             hide_popover_window(window);
         }
@@ -349,23 +431,36 @@ impl SoundMixView {
         }
 
         self.snapshot = next;
+        // Clear any stale per-app route picker if its app disappeared, was ignored, or entered bypass.
+        if let Some(OpenPicker::AppOutput(ref key)) = self.open_picker {
+            let picker_valid = self
+                .snapshot
+                .apps
+                .iter()
+                .any(|a| a.info.app_key == *key && !a.rule.ignored && !a.bypassed_for_call);
+            if !picker_valid {
+                self.open_picker = None;
+            }
+        }
         self.sync_app_sliders(window, cx);
         self.sync_eq_sliders(window, cx);
         self.cache_visible_app_icons();
+        if self.add_app_open && !self.add_app_loading {
+            self.refresh_add_picker_running_flags();
+        }
         cx.notify();
     }
 
     fn cache_visible_app_icons(&mut self) {
+        let visible = self.visible_apps();
         if self.app_icons.len() > MAX_CACHED_ICONS {
-            let live_paths: HashSet<&PathBuf> = self
-                .snapshot
-                .apps
+            let live_paths: HashSet<&PathBuf> = visible
                 .iter()
                 .filter_map(|a| a.info.bundle_path.as_ref())
                 .collect();
             self.app_icons.retain(|p, _| live_paths.contains(p));
         }
-        for row in &self.snapshot.apps {
+        for row in &visible {
             if let Some(ref path) = row.info.bundle_path
                 && !self.app_icons.contains_key(path)
             {
@@ -386,19 +481,25 @@ impl SoundMixView {
         self.app_sliders
             .retain(|k, _| live_keys.contains(k.as_str()));
 
-        // Clear drag guard if the dragged app slider was unmounted (e.g. call bypass or ignored).
+        // Clear drag guard if the dragged app slider was unmounted (e.g. call bypass, ignored, or removed).
         if let Some(ref drag_key) = self.dragging_slider
             && !drag_key.starts_with("__sys_")
             && !drag_key.starts_with("__eq_")
-            && drag_key != "__bal__"
+            && !drag_key.starts_with("__bal__")
         {
-            let still_mountable =
-                self.snapshot.apps.iter().any(|a| {
-                    a.info.app_key == *drag_key && !a.rule.ignored && !a.bypassed_for_call
-                });
+            let still_mountable = self.snapshot.apps.iter().any(|a| {
+                a.info.app_key == *drag_key
+                    && !a.rule.ignored
+                    && !a.bypassed_for_call
+                    && should_show_app_row(
+                        a,
+                        self.snapshot.config.show_inactive_apps,
+                        self.show_daemons,
+                        true,
+                    )
+            });
             if !still_mountable {
-                self.dragging_slider = None;
-                self.engine.send(EngineCommand::FlushConfig);
+                self.cancel_active_drag();
             }
         }
 
@@ -455,27 +556,20 @@ impl SoundMixView {
 
     fn toggle_eq_drawer(&mut self, app_key: &str, cx: &mut Context<Self>) {
         self.saving_preset = false;
+        // Cancel any active EQ or balance drag before closing OR replacing the current drawer.
+        if self
+            .dragging_slider
+            .as_deref()
+            .is_some_and(|k| k.starts_with("__eq_") || k.starts_with("__bal__"))
+        {
+            self.cancel_active_drag();
+        }
         if self
             .eq_drawer
             .as_ref()
             .is_some_and(|d| d.app_key == app_key)
         {
-            let closed = self.eq_drawer.take();
-            if let Some(drag_key) = self.dragging_slider.as_deref()
-                && (drag_key.starts_with("__eq_") || drag_key == "__bal__")
-            {
-                let was_bal = drag_key == "__bal__";
-                self.dragging_slider = None;
-                if was_bal && let Some(drawer) = closed {
-                    self.engine.send(EngineCommand::SetAppBalance {
-                        app_key: drawer.app_key,
-                        balance: drawer.last_synced_balance_pct / 100.0,
-                        dragging: false,
-                    });
-                } else {
-                    self.engine.send(EngineCommand::FlushConfig);
-                }
-            }
+            self.eq_drawer = None;
             cx.notify();
             return;
         }
@@ -541,11 +635,12 @@ impl SoundMixView {
                 .step(5.0)
         });
         let app_k_bal = key_owned.clone();
+        let bal_drag_tag = format!("__bal__{key_owned}");
         let balance_sub = cx.subscribe(
             &balance_slider,
             move |this, _, ev: &SliderEvent, _| match ev {
                 SliderEvent::Change(val) => {
-                    this.dragging_slider = Some("__bal__".into());
+                    this.dragging_slider = Some(bal_drag_tag.clone());
                     let pct = val.start().clamp(-100.0, 100.0);
                     if let Some(ref mut drawer) = this.eq_drawer
                         && drawer.app_key == app_k_bal
@@ -559,7 +654,7 @@ impl SoundMixView {
                     });
                 }
                 SliderEvent::Release(val) => {
-                    if this.dragging_slider.as_deref() == Some("__bal__") {
+                    if this.dragging_slider.as_deref() == Some(bal_drag_tag.as_str()) {
                         this.dragging_slider = None;
                     }
                     let pct = val.start().clamp(-100.0, 100.0);
@@ -591,21 +686,21 @@ impl SoundMixView {
                 a.info.app_key == drawer.app_key && !a.rule.ignored && !a.bypassed_for_call
             })
         else {
-            self.eq_drawer = None;
-            self.saving_preset = false;
             if self
                 .dragging_slider
                 .as_deref()
-                .is_some_and(|k| k.starts_with("__eq_") || k == "__bal__")
+                .is_some_and(|k| k.starts_with("__eq_") || k.starts_with("__bal__"))
             {
-                self.dragging_slider = None;
-                self.engine.send(EngineCommand::FlushConfig);
+                self.cancel_active_drag();
             }
+            self.eq_drawer = None;
+            self.saving_preset = false;
             return;
         };
 
         let next_bal_pct = (row.rule.balance * 100.0).round().clamp(-100.0, 100.0);
-        if self.dragging_slider.as_deref() != Some("__bal__")
+        let expected_bal_tag = format!("__bal__{}", drawer.app_key);
+        if self.dragging_slider.as_deref() != Some(expected_bal_tag.as_str())
             && (next_bal_pct - drawer.last_synced_balance_pct).abs() >= 1.0
         {
             drawer.last_synced_balance_pct = next_bal_pct;
@@ -696,11 +791,19 @@ impl SoundMixView {
     }
 
     fn visible_apps(&self) -> Vec<AppMixerRow> {
+        let show_inactive = self.snapshot.config.show_inactive_apps;
         self.snapshot
             .apps
             .iter()
             .filter(|a| {
-                self.show_daemons || a.info.is_user_app || a.rule.is_modified() || a.is_tapped
+                let is_editing = self
+                    .eq_drawer
+                    .as_ref()
+                    .is_some_and(|d| d.app_key == a.info.app_key)
+                    || self.open_picker.as_ref()
+                        == Some(&OpenPicker::AppOutput(a.info.app_key.clone()))
+                    || self.dragging_slider.as_deref() == Some(a.info.app_key.as_str());
+                should_show_app_row(a, show_inactive, self.show_daemons, is_editing)
             })
             .cloned()
             .collect()
@@ -780,9 +883,11 @@ impl SoundMixView {
                                 "Settings"
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_active_drag();
                                 this.show_settings = !this.show_settings;
                                 this.open_picker = None;
                                 this.group_editor = None;
+                                this.close_add_app_picker();
                                 cx.notify();
                             })),
                     )
@@ -886,10 +991,16 @@ impl SoundMixView {
                         })),
                 )
             })
-            .children(devices.iter().enumerate().map(|(idx, dev)| {
+            .children(devices.iter().map(|dev| {
                 let is_sel = selected_uid == Some(dev.uid.as_str());
                 let uid = dev.uid.clone();
                 let pk = picker_clone.clone();
+                let picker_scope = match &pk {
+                    OpenPicker::SystemOutput => "sys-out".to_owned(),
+                    OpenPicker::SystemInput => "sys-in".to_owned(),
+                    OpenPicker::SystemAlert => "sys-alert".to_owned(),
+                    OpenPicker::AppOutput(k) => format!("app-{k}"),
+                };
                 let extra_tag = if dev.is_soundmix_group() {
                     " [Group]"
                 } else if dev.is_bluetooth() && dev.sample_rate <= 16_000.0 {
@@ -904,7 +1015,7 @@ impl SoundMixView {
                     dev.sample_rate / 1000.0
                 );
                 div()
-                    .id(("dev-opt", idx))
+                    .id(SharedString::from(format!("dev-opt-{picker_scope}-{uid}")))
                     .px_2()
                     .py_1()
                     .rounded_sm()
@@ -1423,13 +1534,12 @@ impl SoundMixView {
                         EQ_PRESETS
                             .iter()
                             .filter(|p| p.id != "flat")
-                            .enumerate()
-                            .map(|(p_idx, preset)| {
+                            .map(|preset| {
                                 let is_selected = active_preset == Some(preset.id);
                                 let k_p = app_key.clone();
                                 let pid = preset.id.to_owned();
                                 div()
-                                    .id(("eq-preset", row_idx * 16 + p_idx))
+                                    .id(SharedString::from(format!("eq-preset-{app_key}-{pid}")))
                                     .px_1p5()
                                     .py_0p5()
                                     .rounded_sm()
@@ -1453,7 +1563,7 @@ impl SoundMixView {
             .when(!custom_presets.is_empty(), |el| {
                 el.child(
                     h_flex().flex_wrap().gap_1().children(
-                        custom_presets.iter().enumerate().map(|(c_idx, preset)| {
+                        custom_presets.iter().map(|preset| {
                             let is_selected = active_preset == Some(preset.id.as_str());
                             let k_p = app_key.clone();
                             let pid_apply = preset.id.clone();
@@ -1470,7 +1580,10 @@ impl SoundMixView {
                                 .when(!is_selected, |d| d.text_color(fg))
                                 .child(
                                     div()
-                                        .id(("eq-custom-apply", row_idx * 1024 + c_idx))
+                                        .id(SharedString::from(format!(
+                                            "eq-custom-apply-{app_key}-{}",
+                                            preset.id
+                                        )))
                                         .cursor_pointer()
                                         .max_w(px(120.0))
                                         .overflow_hidden()
@@ -1486,7 +1599,10 @@ impl SoundMixView {
                                 )
                                 .child(
                                     div()
-                                        .id(("eq-custom-del", row_idx * 1024 + c_idx))
+                                        .id(SharedString::from(format!(
+                                            "eq-custom-del-{app_key}-{}",
+                                            preset.id
+                                        )))
                                         .cursor_pointer()
                                         .pl_0p5()
                                         .text_xs()
@@ -1635,6 +1751,12 @@ impl SoundMixView {
             success
         };
 
+        let launchable_bid = (!row.is_running)
+            .then(|| row.info.bundle_id.clone())
+            .flatten()
+            .filter(|b| !b.is_empty() && !b.starts_with("exec:"));
+        let can_launch = launchable_bid.is_some();
+
         let status_badge: Option<(&'static str, bool)> = if row.failed_open {
             Some(("FAIL-OPEN", true))
         } else if row.bypassed_for_call {
@@ -1643,10 +1765,16 @@ impl SoundMixView {
             Some(("IGNORED", false))
         } else if row.is_tapped {
             Some(("MIXING", false))
+        } else if row.info.is_active_voice_call() {
+            Some(("CALL", false))
         } else if row.info.is_playing_output {
             Some(("DIRECT", false))
         } else if row.info.is_capturing_input {
             Some(("MIC", false))
+        } else if row.is_pinned && !row.is_running && can_launch {
+            Some(("OFFLINE", false))
+        } else if row.is_pinned {
+            Some(("PINNED", false))
         } else {
             None
         };
@@ -1656,9 +1784,14 @@ impl SoundMixView {
             .get(&app_key)
             .map(|e| Slider::new(&e.slider));
         let icon_el = self.render_app_icon(row, cx);
+        let is_pinned = row.is_pinned;
+        let launch_target = launchable_bid.map(|bid| (bid, row.info.bundle_path.clone()));
+        let pin_key = app_key.clone();
+        let pin_name = row.info.display_name.clone();
+        let pin_bundle = row.info.bundle_path.clone();
 
         v_flex()
-            .id(("app-row", idx))
+            .id(SharedString::from(format!("app-row-{app_key}")))
             .px_2p5()
             .py_1p5()
             .rounded_md()
@@ -1670,14 +1803,20 @@ impl SoundMixView {
                 h_flex()
                     .items_center()
                     .justify_between()
-                    .gap_1p5()
+                    .gap_1()
                     .child(
                         h_flex()
+                            .flex_1()
                             .items_center()
                             .gap_1p5()
+                            .min_w_0()
+                            .overflow_hidden()
                             .child(icon_el)
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .truncate()
                                     .text_xs()
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .text_color(fg)
@@ -1688,6 +1827,7 @@ impl SoundMixView {
                                     div()
                                         .px_1()
                                         .rounded_sm()
+                                        .flex_shrink_0()
                                         .bg(if is_warn { warning } else { bg })
                                         .text_xs()
                                         .text_color(if is_warn { bg } else { muted_fg })
@@ -1699,10 +1839,96 @@ impl SoundMixView {
                         h_flex()
                             .items_center()
                             .gap_0p5()
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("star-app-{app_key}")))
+                                    .px_1()
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(if is_pinned { warning } else { muted_fg })
+                                    .child(if is_pinned { "★" } else { "☆" })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.app_action_error = None;
+                                        if is_pinned {
+                                            if !this.engine.try_send(EngineCommand::UnpinApp {
+                                                app_key: pin_key.clone(),
+                                            }) {
+                                                this.app_action_error =
+                                                    Some("Engine busy; please retry.".to_owned());
+                                            }
+                                            cx.notify();
+                                        } else {
+                                            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                                            if !this.engine.try_send(EngineCommand::PinApp {
+                                                app_key: pin_key.clone(),
+                                                display_name: pin_name.clone(),
+                                                bundle_path: pin_bundle.clone(),
+                                                reply: Some(tx),
+                                            }) {
+                                                this.app_action_error =
+                                                    Some("Engine busy; please retry.".to_owned());
+                                                cx.notify();
+                                                return;
+                                            }
+                                            cx.notify();
+                                            cx.spawn(async move |this, cx| {
+                                                let outcome = cx
+                                                    .background_executor()
+                                                    .spawn(async move {
+                                                        rx.recv_timeout(Duration::from_secs(3))
+                                                            .unwrap_or_else(|_| {
+                                                                Err("Timed out saving favorite."
+                                                                    .to_owned())
+                                                            })
+                                                    })
+                                                    .await;
+                                                let _ = this.update(cx, |view, cx| {
+                                                    if let Err(msg) = outcome {
+                                                        view.app_action_error = Some(msg);
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            })
+                                            .detach();
+                                        }
+                                    })),
+                            )
+                            .when_some(launch_target, |el, (bid, bpath)| {
+                                el.child(
+                                    Button::new(SharedString::from(format!("start-app-{app_key}")))
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Start")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.app_action_error = None;
+                                            let bid_bg = bid.clone();
+                                            let path_bg = bpath.clone();
+                                            cx.spawn(async move |this, cx| {
+                                                let res = cx
+                                                    .background_executor()
+                                                    .spawn(async move {
+                                                        launch_app_bundle(
+                                                            &bid_bg,
+                                                            path_bg.as_deref(),
+                                                        )
+                                                    })
+                                                    .await;
+                                                let _ = this.update(cx, |view, cx| {
+                                                    if let Err(msg) = res {
+                                                        view.app_action_error = Some(msg);
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            })
+                                            .detach();
+                                        })),
+                                )
+                            })
                             .when(!ignored && !row.bypassed_for_call, |el| {
                                 let k_eq = app_key.clone();
                                 el.child(
-                                    Button::new(("eq-app", idx))
+                                    Button::new(SharedString::from(format!("eq-app-{app_key}")))
                                         .xsmall()
                                         .ghost()
                                         .label(if has_fx {
@@ -1720,7 +1946,7 @@ impl SoundMixView {
                             .when(row.rule.is_modified() || ignored, |el| {
                                 let k = app_key.clone();
                                 el.child(
-                                    Button::new(("reset-app", idx))
+                                    Button::new(SharedString::from(format!("reset-app-{app_key}")))
                                         .xsmall()
                                         .ghost()
                                         .label("Reset")
@@ -1733,7 +1959,7 @@ impl SoundMixView {
                             })
                             .child({
                                 let k = app_key.clone();
-                                Button::new(("ignore-app", idx))
+                                Button::new(SharedString::from(format!("ignore-app-{app_key}")))
                                     .xsmall()
                                     .ghost()
                                     .label(if ignored { "Unignore" } else { "Ignore" })
@@ -1755,7 +1981,7 @@ impl SoundMixView {
                         .items_center()
                         .gap_2()
                         .child(
-                            Button::new(("mute-app", idx))
+                            Button::new(SharedString::from(format!("mute-app-{app_key}")))
                                 .xsmall()
                                 .ghost()
                                 .label(if muted { "Muted" } else { "Mute" })
@@ -1798,7 +2024,7 @@ impl SoundMixView {
                         .justify_between()
                         .child(div().text_xs().text_color(muted_fg).child("Route"))
                         .child(
-                            Button::new(("route-app", idx))
+                            Button::new(SharedString::from(format!("route-app-{app_key}")))
                                 .xsmall()
                                 .ghost()
                                 .label(format!("{route_label} ▾"))
@@ -2164,6 +2390,16 @@ impl SoundMixView {
                     })),
             )
             .child(
+                Switch::new("sw-inactive-apps")
+                    .small()
+                    .checked(self.snapshot.config.show_inactive_apps)
+                    .label("Show inactive (silent) audio apps")
+                    .on_change(cx.listener(|this, checked, _, _| {
+                        this.engine
+                            .send(EngineCommand::SetShowInactiveApps(*checked));
+                    })),
+            )
+            .child(
                 Switch::new("sw-daemons")
                     .small()
                     .checked(show_daemons)
@@ -2382,6 +2618,268 @@ impl SoundMixView {
                     ))),
             )
     }
+    fn render_add_app_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let border = theme.border;
+        let bg = theme.background;
+        let secondary = theme.secondary;
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let warning = theme.warning;
+        let danger = theme.danger;
+
+        let query = self.add_app_search.read(cx).value().trim().to_lowercase();
+        let matches: Vec<InstalledAppInfo> = self
+            .add_app_catalog
+            .iter()
+            .filter(|app| {
+                query.is_empty()
+                    || app.display_name.to_lowercase().contains(&query)
+                    || app
+                        .alt_name
+                        .as_deref()
+                        .is_some_and(|n| n.to_lowercase().contains(&query))
+                    || app.app_key.to_lowercase().contains(&query)
+            })
+            .take(60)
+            .cloned()
+            .collect();
+        let has_matches = !matches.is_empty();
+        let is_loading = self.add_app_loading;
+        let err_msg = self.add_app_error.clone();
+
+        v_flex()
+            .p_2()
+            .rounded_md()
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .gap_1p5()
+            .child(Input::new(&self.add_app_search).xsmall())
+            .when_some(err_msg, |el, msg| {
+                el.child(div().text_xs().text_color(danger).child(msg))
+            })
+            .child(
+                v_flex()
+                    .id("add-app-list")
+                    .max_h(px(164.0))
+                    .overflow_y_scroll()
+                    .gap_0p5()
+                    .when(matches.is_empty(), |el| {
+                        el.child(div().py_2().px_1().text_xs().text_color(muted).child(
+                            if is_loading {
+                                "Scanning installed applications…"
+                            } else {
+                                "No matching macOS applications found."
+                            },
+                        ))
+                    })
+                    .children(matches.into_iter().map(|app| {
+                        let app_key = app.app_key.clone();
+                        let already_pinned = self.snapshot.config.is_app_pinned(&app_key);
+                        let pin_key = app_key.clone();
+                        let pin_name = app.display_name.clone();
+                        let pin_path = app.bundle_path.clone();
+                        let start_key = app_key.clone();
+                        let start_name = app.display_name.clone();
+                        let start_path = app.bundle_path.clone();
+                        let is_running = app.is_running;
+
+                        h_flex()
+                            .id(SharedString::from(format!("add-row-{app_key}")))
+                            .items_center()
+                            .justify_between()
+                            .px_1p5()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(secondary)
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .items_center()
+                                    .gap_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(fg)
+                                            .child(app.display_name),
+                                    )
+                                    .when(is_running, |el| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child("(Running)"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .flex_shrink_0()
+                                    .when(!is_running, |el| {
+                                        let btn_id =
+                                            SharedString::from(format!("add-start-{app_key}"));
+                                        el.child(
+                                            Button::new(btn_id)
+                                                .xsmall()
+                                                .ghost()
+                                                .label("Start")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let (tx, rx) =
+                                                        std::sync::mpsc::sync_channel(1);
+                                                    if !this.engine.try_send(
+                                                        EngineCommand::PinApp {
+                                                            app_key: start_key.clone(),
+                                                            display_name: start_name.clone(),
+                                                            bundle_path: Some(start_path.clone()),
+                                                            reply: Some(tx),
+                                                        },
+                                                    ) {
+                                                        this.add_app_error = Some(
+                                                            "Engine busy; please retry.".to_owned(),
+                                                        );
+                                                        cx.notify();
+                                                        return;
+                                                    }
+                                                    this.add_app_error = None;
+                                                    let bid_bg = start_key.clone();
+                                                    let path_bg = start_path.clone();
+                                                    cx.spawn(async move |this, cx| {
+                                                        let res = cx
+                                                            .background_executor()
+                                                            .spawn(async move {
+                                                                let pin_res = rx
+                                                                    .recv_timeout(
+                                                                        Duration::from_secs(3),
+                                                                    )
+                                                                    .unwrap_or_else(|_| {
+                                                                        Err(
+                                                                            "Timed out saving favorite."
+                                                                                .to_owned(),
+                                                                        )
+                                                                    });
+                                                                pin_res?;
+                                                                launch_app_bundle(
+                                                                    &bid_bg,
+                                                                    Some(path_bg.as_path()),
+                                                                )
+                                                            })
+                                                            .await;
+                                                        let _ = this.update(cx, |view, cx| {
+                                                            match res {
+                                                                Ok(()) => {
+                                                                    view.close_add_app_picker();
+                                                                }
+                                                                Err(msg) => {
+                                                                    view.add_app_error = Some(msg);
+                                                                }
+                                                            }
+                                                            cx.notify();
+                                                        });
+                                                    })
+                                                    .detach();
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("add-pin-{app_key}")))
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(if already_pinned { warning } else { fg })
+                                            .child(if already_pinned {
+                                                "★ Pinned"
+                                            } else {
+                                                "☆ Pin"
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.add_app_error = None;
+                                                if already_pinned {
+                                                    if !this.engine.try_send(
+                                                        EngineCommand::UnpinApp {
+                                                            app_key: pin_key.clone(),
+                                                        },
+                                                    ) {
+                                                        this.add_app_error = Some(
+                                                            "Engine busy; please retry.".to_owned(),
+                                                        );
+                                                    }
+                                                    cx.notify();
+                                                } else {
+                                                    let (tx, rx) =
+                                                        std::sync::mpsc::sync_channel(1);
+                                                    if !this.engine.try_send(
+                                                        EngineCommand::PinApp {
+                                                            app_key: pin_key.clone(),
+                                                            display_name: pin_name.clone(),
+                                                            bundle_path: Some(pin_path.clone()),
+                                                            reply: Some(tx),
+                                                        },
+                                                    ) {
+                                                        this.add_app_error = Some(
+                                                            "Engine busy; please retry.".to_owned(),
+                                                        );
+                                                        cx.notify();
+                                                        return;
+                                                    }
+                                                    cx.notify();
+                                                    cx.spawn(async move |this, cx| {
+                                                        let outcome = cx
+                                                            .background_executor()
+                                                            .spawn(async move {
+                                                                rx.recv_timeout(
+                                                                    Duration::from_secs(3),
+                                                                )
+                                                                .unwrap_or_else(|_| {
+                                                                    Err(
+                                                                        "Timed out saving favorite."
+                                                                            .to_owned(),
+                                                                    )
+                                                                })
+                                                            })
+                                                            .await;
+                                                        let _ = this.update(cx, |view, cx| {
+                                                            match outcome {
+                                                                Ok(()) => {
+                                                                    view.close_add_app_picker();
+                                                                }
+                                                                Err(msg) => {
+                                                                    view.add_app_error = Some(msg);
+                                                                }
+                                                            }
+                                                            cx.notify();
+                                                        });
+                                                    })
+                                                    .detach();
+                                                }
+                                            })),
+                                    ),
+                            )
+                    }))
+                    .when(is_loading && has_matches, |el| {
+                        el.child(
+                            div()
+                                .py_1()
+                                .px_1()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("Scanning installed applications…"),
+                        )
+                    }),
+            )
+    }
 }
 
 impl Render for SoundMixView {
@@ -2411,6 +2909,20 @@ impl Render for SoundMixView {
                 .collect();
             let is_empty = app_rows.is_empty();
 
+            let add_picker_el = self
+                .add_app_open
+                .then(|| self.render_add_app_picker(cx).into_any_element());
+            let app_err_el = self.app_action_error.clone().map(|msg| {
+                div()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .text_xs()
+                    .text_color(cx.theme().danger)
+                    .child(msg)
+                    .into_any_element()
+            });
+
             v_flex()
                 .flex_1()
                 .overflow_hidden()
@@ -2435,16 +2947,42 @@ impl Render for SoundMixView {
                                         .child("APPLICATIONS"),
                                 )
                                 .child(
-                                    Button::new("refresh-apps")
-                                        .xsmall()
-                                        .ghost()
-                                        .label("Refresh")
-                                        .on_click(cx.listener(|this, _, _, _| {
-                                            this.engine.send(EngineCommand::RetryFailedTaps);
-                                        })),
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            Button::new("add-app-btn")
+                                                .xsmall()
+                                                .ghost()
+                                                .label(if self.add_app_open {
+                                                    "Done"
+                                                } else {
+                                                    "+ Add"
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    if this.add_app_open {
+                                                        this.close_add_app_picker();
+                                                    } else {
+                                                        this.open_add_app_picker(window, cx);
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("refresh-apps")
+                                                .xsmall()
+                                                .ghost()
+                                                .label("Refresh")
+                                                .on_click(cx.listener(|this, _, _, _| {
+                                                    this.engine
+                                                        .send(EngineCommand::RetryFailedTaps);
+                                                })),
+                                        ),
                                 ),
                         )
-                        .when(is_empty, |list| {
+                        .children(add_picker_el)
+                        .children(app_err_el)
+                        .when(is_empty && !self.add_app_open, |list| {
                             list.child(
                                 div()
                                     .p_4()
@@ -2452,7 +2990,7 @@ impl Render for SoundMixView {
                                     .bg(secondary)
                                     .text_xs()
                                     .text_color(muted_fg)
-                                    .child("No active audio apps yet. Start playing music, video, or browser audio to control its volume, EQ, or route."),
+                                    .child("No active audio or pinned apps. Play audio, join a call, or click + Add to pin an app here."),
                             )
                         })
                         .children(app_rows),
@@ -2470,8 +3008,19 @@ impl Render for SoundMixView {
             .rounded_lg()
             .overflow_hidden()
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                if ev.keystroke.key == "escape" && !this.pinned {
-                    this.set_visible(false, window, cx);
+                if ev.keystroke.key == "escape" {
+                    if this.add_app_open {
+                        this.close_add_app_picker();
+                        cx.notify();
+                    } else if this.saving_preset {
+                        this.saving_preset = false;
+                        cx.notify();
+                    } else if this.open_picker.is_some() {
+                        this.open_picker = None;
+                        cx.notify();
+                    } else if !this.pinned {
+                        this.set_visible(false, window, cx);
+                    }
                 }
             }))
             .child(header)
@@ -2510,6 +3059,28 @@ fn format_eq_db(db: f32) -> String {
     }
 }
 
+/// Determines whether an `AppMixerRow` should appear in the `APPLICATIONS` list.
+///
+/// By default (`show_inactive == false`), only actively outputting/capturing audio apps,
+/// user-pinned favorites, actively tapped apps, and any app currently being edited are shown
+/// (matching SoundSource's focused Applications list).
+fn should_show_app_row(
+    row: &AppMixerRow,
+    show_inactive: bool,
+    show_daemons: bool,
+    is_editing: bool,
+) -> bool {
+    if row.is_pinned || row.is_tapped || is_editing {
+        return true;
+    }
+    let allowed_kind = show_daemons || row.info.is_user_app;
+    if !allowed_kind {
+        return false;
+    }
+    let is_active_audio = row.info.is_playing_output || row.info.is_capturing_input;
+    is_active_audio || show_inactive
+}
+
 /// Formats a stereo balance slider percentage (`-100..=+100`) as a compact label.
 fn format_balance_label(pct: f32) -> String {
     if !pct.is_finite() || pct.abs() < 1.0 {
@@ -2543,5 +3114,51 @@ mod tests {
         assert_eq!(format_balance_label(-50.0), "L 50%");
         assert_eq!(format_balance_label(100.0), "R 100%");
         assert_eq!(format_balance_label(f32::NAN), "Center");
+    }
+
+    #[test]
+    fn active_only_filtering_hides_silent_apps_unless_pinned_or_enabled() {
+        use sound_mix_dsp::VuReading;
+        use sound_mix_engine::AppRule;
+        use sound_mix_hal::AudioAppInfo;
+
+        let make_row =
+            |playing: bool, capturing: bool, pinned: bool, tapped: bool, user: bool| AppMixerRow {
+                info: AudioAppInfo {
+                    app_key: "com.example.app".into(),
+                    display_name: "Example".into(),
+                    bundle_id: Some("com.example.app".into()),
+                    bundle_path: None,
+                    root_pid: 1,
+                    pids: vec![1],
+                    process_obj_ids: vec![10],
+                    is_playing_output: playing,
+                    is_capturing_input: capturing,
+                    is_user_app: user,
+                    is_system_call_daemon: false,
+                },
+                rule: AppRule::default(),
+                is_tapped: tapped,
+                bypassed_for_call: false,
+                failed_open: false,
+                is_pinned: pinned,
+                is_live: true,
+                is_running: true,
+                vu: VuReading::default(),
+            };
+
+        let silent = make_row(false, false, false, false, true);
+        let playing = make_row(true, false, false, false, true);
+        let mic_active = make_row(false, true, false, false, true);
+        let pinned_silent = make_row(false, false, true, false, true);
+        let tapped_daemon = make_row(false, false, false, true, false);
+
+        assert!(!should_show_app_row(&silent, false, false, false));
+        assert!(should_show_app_row(&silent, true, false, false));
+        assert!(should_show_app_row(&silent, false, false, true));
+        assert!(should_show_app_row(&playing, false, false, false));
+        assert!(should_show_app_row(&mic_active, false, false, false));
+        assert!(should_show_app_row(&pinned_silent, false, false, false));
+        assert!(should_show_app_row(&tapped_daemon, false, false, false));
     }
 }

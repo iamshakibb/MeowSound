@@ -23,5 +23,5 @@ pub use group::{
     select_group_members,
 };
 pub use listener::{HalEvent, HalListenerGuard};
-pub use process::{AudioAppInfo, list_audio_apps};
+pub use process::{AudioAppInfo, list_audio_apps, list_running_gui_bundle_ids};
 pub use tap::{ProcessTapSession, TapInitialDsp, TapTelemetry};

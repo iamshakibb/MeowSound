@@ -13,14 +13,15 @@ use sound_mix_hal::{
     HalEvent, HalListenerGuard, OutputGroupSession, ProcessTapSession, TapInitialDsp,
     TransportKind, default_device_uid, destroy_orphan_output_groups, get_alert_volume,
     get_device_mute, get_device_volume, group_uid_for_id, is_soundmix_group_uid, list_audio_apps,
-    list_devices, select_group_members, set_alert_volume, set_default_device_by_uid,
-    set_device_mute, set_device_volume,
+    list_devices, list_running_gui_bundle_ids, select_group_members, set_alert_volume,
+    set_default_device_by_uid, set_device_mute, set_device_volume,
 };
 use tracing::{debug, info, warn};
 
 use crate::config::{
-    AppRule, CustomEqPreset, OutputGroupConfig, SoundMixConfig, TapDecisionInput,
-    allocate_unique_group_id, allocate_unique_preset_id, should_tap_app,
+    AppRule, CustomEqPreset, MAX_PINNED_APPS, OutputGroupConfig, PinnedAppConfig, SoundMixConfig,
+    TapDecisionInput, allocate_unique_group_id, allocate_unique_preset_id, app_keys_match,
+    canonical_app_key, is_unpinnable_app_key, is_valid_app_bundle_path, should_tap_app,
 };
 
 /// Number of consecutive all-zero buffers (~2s at 48 kHz / 512 frames) across active
@@ -35,6 +36,13 @@ pub struct AppMixerRow {
     pub is_tapped: bool,
     pub bypassed_for_call: bool,
     pub failed_open: bool,
+    /// True when the user starred/pinned this app so it stays in the Applications list.
+    pub is_pinned: bool,
+    /// True when the app is currently live in Core Audio (`false` for synthesized pinned rows).
+    pub is_live: bool,
+    /// True when the app is currently running on macOS (either live in Core Audio or present
+    /// in `NSWorkspace.runningApplications`), preventing running-but-silent apps from showing `OFFLINE`.
+    pub is_running: bool,
     pub vu: VuReading,
 }
 
@@ -121,6 +129,10 @@ pub enum EngineCommand {
         /// does not tear down the live tap until release (`dragging = false`).
         dragging: bool,
     },
+    /// Ends an active balance drag without overwriting the engine's stored balance value.
+    EndAppBalanceDrag {
+        app_key: String,
+    },
     SetAppMono {
         app_key: String,
         mono: bool,
@@ -150,6 +162,17 @@ pub enum EngineCommand {
         uid: String,
         hidden: bool,
     },
+    PinApp {
+        app_key: String,
+        display_name: String,
+        bundle_path: Option<PathBuf>,
+        /// Optional one-shot channel reporting whether the pin succeeded and persisted.
+        reply: Option<std::sync::mpsc::SyncSender<Result<(), String>>>,
+    },
+    UnpinApp {
+        app_key: String,
+    },
+    SetShowInactiveApps(bool),
     SetGlobalHotkeysEnabled(bool),
     ResetApp {
         app_key: String,
@@ -285,6 +308,12 @@ impl EngineClient {
         let _ = self.cmd_tx.try_send(cmd);
     }
 
+    /// Sends a command and reports whether the engine accepted it into the queue.
+    #[must_use]
+    pub fn try_send(&self, cmd: EngineCommand) -> bool {
+        self.cmd_tx.try_send(cmd).is_ok()
+    }
+
     #[must_use]
     pub fn snapshot(&self) -> MixerSnapshot {
         self.snapshot.read().map(|g| g.clone()).unwrap_or_default()
@@ -336,8 +365,8 @@ struct EngineRunner {
     pending_default_output_uid: Option<String>,
     pending_default_system_uid: Option<String>,
     taps: HashMap<String, ActiveTapEntry>,
-    /// Apps with an in-progress balance slider drag (kept tapped across 0% until release).
-    active_balance_drags: HashSet<String>,
+    /// Apps with an in-progress balance slider drag + bounded expiry deadline (kept tapped across 0% until release).
+    active_balance_drags: HashMap<String, Instant>,
     /// Short keep-alive deadline for taps ramping back to stereo after disabling Mono so the
     /// 5 ms crossfade finishes click-free across all reconciliation paths.
     tap_keepalive_until: HashMap<String, Instant>,
@@ -349,6 +378,8 @@ struct EngineRunner {
     /// Fingerprints strictly for non-SoundMix hardware/virtual devices (prevents self-loops).
     device_fingerprints: HashMap<String, DeviceFingerprint>,
     apps: Vec<AudioAppInfo>,
+    /// Currently running macOS GUI bundle IDs (tracks liveness for pinned apps not yet in Core Audio).
+    running_bundle_ids: HashSet<String>,
     revision: u64,
     permission_suspected_denied: bool,
     /// Once ANY tap has delivered a non-zero audio sample in this process lifetime,
@@ -423,7 +454,7 @@ impl EngineRunner {
             pending_default_output_uid,
             pending_default_system_uid,
             taps: HashMap::new(),
-            active_balance_drags: HashSet::new(),
+            active_balance_drags: HashMap::new(),
             tap_keepalive_until: HashMap::new(),
             stall_rebuilds: HashMap::new(),
             failed_open: HashSet::new(),
@@ -431,6 +462,7 @@ impl EngineRunner {
             devices: Vec::new(),
             device_fingerprints: HashMap::new(),
             apps: Vec::new(),
+            running_bundle_ids: HashSet::new(),
             revision: 0,
             permission_suspected_denied: false,
             ever_heard_nonzero_audio: false,
@@ -657,12 +689,20 @@ impl EngineRunner {
                     entry.session.set_balance_and_mono(bal, mono);
                 }
                 if dragging {
-                    self.active_balance_drags.insert(app_key);
+                    // Bounded 15s inactivity expiry guarantees an abandoned drag can never hold a tap forever.
+                    self.active_balance_drags
+                        .insert(app_key, Instant::now() + Duration::from_secs(15));
                     self.mark_config_dirty();
                 } else {
                     self.active_balance_drags.remove(&app_key);
                     self.save_config_now();
                 }
+                self.reconcile_taps(&HashSet::new());
+                self.publish_snapshot();
+            }
+            EngineCommand::EndAppBalanceDrag { app_key } => {
+                self.active_balance_drags.remove(&app_key);
+                self.flush_config();
                 self.reconcile_taps(&HashSet::new());
                 self.publish_snapshot();
             }
@@ -805,6 +845,82 @@ impl EngineRunner {
                 } else {
                     self.config.hidden_device_uids.retain(|u| u != &uid);
                 }
+                self.save_config_now();
+                self.publish_snapshot();
+            }
+            EngineCommand::PinApp {
+                app_key,
+                display_name,
+                bundle_path,
+                reply,
+            } => {
+                let mut entry = PinnedAppConfig {
+                    app_key,
+                    display_name,
+                    bundle_path,
+                };
+                entry.sanitize();
+                if is_unpinnable_app_key(&entry.app_key) {
+                    if let Some(tx) = reply {
+                        let _ = tx.try_send(Err("This application cannot be pinned.".to_owned()));
+                    }
+                    return;
+                }
+                let previous_pins = self.config.pinned_apps.clone();
+                if let Some(existing) = self
+                    .config
+                    .pinned_apps
+                    .iter_mut()
+                    .find(|p| app_keys_match(&p.app_key, &entry.app_key))
+                {
+                    if entry.display_name != entry.app_key
+                        && (existing.display_name.is_empty()
+                            || app_keys_match(&existing.display_name, &existing.app_key))
+                    {
+                        existing.display_name = entry.display_name;
+                    }
+                    if entry.bundle_path.is_some() {
+                        existing.bundle_path = entry.bundle_path;
+                    }
+                } else if self.config.pinned_apps.len() < MAX_PINNED_APPS {
+                    self.config.pinned_apps.push(entry);
+                } else {
+                    if let Some(tx) = reply {
+                        let _ = tx.try_send(Err(format!(
+                            "Maximum {MAX_PINNED_APPS} pinned apps reached."
+                        )));
+                    }
+                    return;
+                }
+                self.config_dirty_since = None;
+                if let Err(err) = self.config.save_to(&self.config_path) {
+                    warn!(path = %self.config_path.display(), error = %err, "Failed to persist pinned app");
+                    self.config.pinned_apps = previous_pins;
+                    if let Some(tx) = reply {
+                        let _ = tx.try_send(Err(format!("Failed to save favorite: {err}")));
+                    }
+                    return;
+                }
+                self.running_bundle_ids = list_running_gui_bundle_ids();
+                self.publish_snapshot();
+                if let Some(tx) = reply {
+                    let _ = tx.try_send(Ok(()));
+                }
+            }
+            EngineCommand::UnpinApp { app_key } => {
+                let trimmed = app_key.trim();
+                let before = self.config.pinned_apps.len();
+                self.config
+                    .pinned_apps
+                    .retain(|p| !app_keys_match(&p.app_key, trimmed));
+                if self.config.pinned_apps.len() == before {
+                    return;
+                }
+                self.save_config_now();
+                self.publish_snapshot();
+            }
+            EngineCommand::SetShowInactiveApps(show) => {
+                self.config.show_inactive_apps = show;
                 self.save_config_now();
                 self.publish_snapshot();
             }
@@ -1217,6 +1333,7 @@ impl EngineRunner {
             apps_changed = apps != self.apps;
             self.apps = apps;
         }
+        let running_changed = self.refresh_running_and_backfill_pins();
 
         let output_ids = self.live_output_device_ids();
         self.duck_guard.sync_output_devices(&output_ids);
@@ -1229,11 +1346,61 @@ impl EngineRunner {
             || devices_changed
             || groups_changed
             || apps_changed
+            || running_changed
             || taps_changed
             || hw_changed
         {
             self.publish_snapshot();
         }
+    }
+
+    /// Refreshes macOS running GUI bundle IDs (detecting launches/quits of pinned apps) and
+    /// backfills missing or updated `.app` bundle paths on live pinned apps.
+    fn refresh_running_and_backfill_pins(&mut self) -> bool {
+        let mut changed = false;
+        if !self.config.pinned_apps.is_empty() {
+            let next_running = list_running_gui_bundle_ids();
+            for pinned in &self.config.pinned_apps {
+                let canon = canonical_app_key(&pinned.app_key);
+                let was = self.running_bundle_ids.contains(&canon);
+                let now = next_running.contains(&canon);
+                if was != now {
+                    changed = true;
+                }
+            }
+            self.running_bundle_ids = next_running;
+
+            let mut dirty = false;
+            for pinned in &mut self.config.pinned_apps {
+                if let Some(live) = self
+                    .apps
+                    .iter()
+                    .find(|a| app_keys_match(&a.app_key, &pinned.app_key))
+                {
+                    if let Some(ref bpath) = live.bundle_path
+                        && is_valid_app_bundle_path(bpath)
+                        && pinned.bundle_path.as_ref() != Some(bpath)
+                    {
+                        pinned.bundle_path = Some(bpath.clone());
+                        dirty = true;
+                        changed = true;
+                    }
+                    if app_keys_match(&pinned.display_name, &pinned.app_key)
+                        && !live.display_name.is_empty()
+                        && !app_keys_match(&live.display_name, &pinned.app_key)
+                    {
+                        pinned.display_name = live.display_name.clone();
+                        pinned.sanitize();
+                        dirty = true;
+                        changed = true;
+                    }
+                }
+            }
+            if dirty {
+                self.mark_config_dirty();
+            }
+        }
+        changed
     }
 
     /// Resolves a logical output target UID (hardware device OR SoundMix Output Group)
@@ -1281,7 +1448,7 @@ impl EngineRunner {
         self.last_vu
             .retain(|k, _| live_app_keys.contains(k.as_str()));
         self.active_balance_drags
-            .retain(|k| live_app_keys.contains(k.as_str()));
+            .retain(|k, deadline| live_app_keys.contains(k.as_str()) && *deadline > now);
         self.tap_keepalive_until
             .retain(|k, deadline| live_app_keys.contains(k.as_str()) && *deadline > now);
 
@@ -1293,7 +1460,7 @@ impl EngineRunner {
                 && !rule.ignored
                 && !call_bypassed
                 && !self.failed_open.contains(&app.app_key)
-                && (self.active_balance_drags.contains(&app.app_key)
+                && (self.active_balance_drags.contains_key(&app.app_key)
                     || self.tap_keepalive_until.contains_key(&app.app_key));
             let want_tap = hold_existing_tap
                 || (!self.failed_open.contains(&app.app_key)
@@ -1421,6 +1588,7 @@ impl EngineRunner {
             apps_changed = apps != self.apps;
             self.apps = apps;
         }
+        let running_changed = self.refresh_running_and_backfill_pins();
 
         let output_ids = self.live_output_device_ids();
         self.duck_guard.sync_output_devices(&output_ids);
@@ -1480,7 +1648,8 @@ impl EngineRunner {
             }
         }
 
-        let mut state_changed = devices_changed || groups_changed || apps_changed;
+        let mut state_changed =
+            devices_changed || groups_changed || apps_changed || running_changed;
         if !self.ever_heard_nonzero_audio
             && active_audible_taps > 0
             && sustained_zero_taps.len() == active_audible_taps
@@ -1632,26 +1801,15 @@ impl EngineRunner {
         let call_unduck_active = self.compute_call_unduck_active(default_output_uid.as_deref());
         self.last_call_unduck_active = call_unduck_active;
 
-        let rows: Vec<AppMixerRow> = self
-            .apps
-            .iter()
-            .map(|info| {
-                let rule = self.config.rule_for(&info.app_key);
-                let is_tapped = self.taps.contains_key(&info.app_key);
-                let bypassed_for_call =
-                    self.config.auto_bypass_calls && info.is_active_voice_call();
-                let failed_open = self.failed_open.contains(&info.app_key);
-                let vu = self.last_vu.get(&info.app_key).copied().unwrap_or_default();
-                AppMixerRow {
-                    info: info.clone(),
-                    rule,
-                    is_tapped,
-                    bypassed_for_call,
-                    failed_open,
-                    vu,
-                }
-            })
-            .collect();
+        let tapped_keys: HashSet<&str> = self.taps.keys().map(String::as_str).collect();
+        let rows = merge_and_sort_app_rows(
+            &self.apps,
+            &self.config,
+            &self.running_bundle_ids,
+            &tapped_keys,
+            &self.failed_open,
+            &self.last_vu,
+        );
 
         self.revision = self.revision.wrapping_add(1);
         let next = MixerSnapshot {
@@ -1679,5 +1837,235 @@ impl EngineRunner {
         if let Some(ref cb) = self.on_change {
             cb();
         }
+    }
+}
+
+/// Pure function that merges live Core Audio apps with synthesized rows for user-pinned favorites
+/// (preserving running state via `running_bundle_ids`) and sorts pinned -> active -> alphabetical.
+fn merge_and_sort_app_rows(
+    live_apps: &[AudioAppInfo],
+    config: &SoundMixConfig,
+    running_bundle_ids: &HashSet<String>,
+    tapped_keys: &HashSet<&str>,
+    failed_open: &HashSet<String>,
+    last_vu: &HashMap<String, VuReading>,
+) -> Vec<AppMixerRow> {
+    let mut live_canonical: HashSet<String> = HashSet::with_capacity(live_apps.len());
+    let mut rows: Vec<AppMixerRow> = live_apps
+        .iter()
+        .map(|info| {
+            live_canonical.insert(canonical_app_key(&info.app_key));
+            let rule = config.rule_for(&info.app_key);
+            let is_tapped = tapped_keys.contains(info.app_key.as_str());
+            let bypassed_for_call = config.auto_bypass_calls && info.is_active_voice_call();
+            let is_failed_open = failed_open.contains(&info.app_key);
+            let pinned_meta = config
+                .pinned_apps
+                .iter()
+                .find(|p| app_keys_match(&p.app_key, &info.app_key));
+            let is_pinned = pinned_meta.is_some();
+            let mut merged_info = info.clone();
+            // Preserve saved bundle path if HAL transiently omits it so pinned icons never flicker.
+            if merged_info.bundle_path.is_none()
+                && let Some(p) = pinned_meta
+                && p.bundle_path.is_some()
+            {
+                merged_info.bundle_path.clone_from(&p.bundle_path);
+            }
+            let vu = last_vu.get(&info.app_key).copied().unwrap_or_default();
+            AppMixerRow {
+                info: merged_info,
+                rule,
+                is_tapped,
+                bypassed_for_call,
+                failed_open: is_failed_open,
+                is_pinned,
+                is_live: true,
+                is_running: true,
+                vu,
+            }
+        })
+        .collect();
+
+    for pinned in &config.pinned_apps {
+        let canon = canonical_app_key(&pinned.app_key);
+        if live_canonical.contains(&canon) {
+            continue;
+        }
+        let rule = config.rule_for(&pinned.app_key);
+        let bundle_id = (!pinned.app_key.starts_with("exec:")).then(|| pinned.app_key.clone());
+        let is_running = running_bundle_ids.contains(&canon);
+        rows.push(AppMixerRow {
+            info: AudioAppInfo {
+                app_key: pinned.app_key.clone(),
+                display_name: pinned.display_name.clone(),
+                bundle_id,
+                bundle_path: pinned.bundle_path.clone(),
+                root_pid: 0,
+                pids: Vec::new(),
+                process_obj_ids: Vec::new(),
+                is_playing_output: false,
+                is_capturing_input: false,
+                is_user_app: true,
+                is_system_call_daemon: false,
+            },
+            rule,
+            is_tapped: false,
+            bypassed_for_call: false,
+            failed_open: false,
+            is_pinned: true,
+            is_live: false,
+            is_running,
+            vu: VuReading::default(),
+        });
+    }
+
+    rows.sort_by(|a, b| {
+        let pin_a = config.pinned_index(&a.info.app_key);
+        let pin_b = config.pinned_index(&b.info.app_key);
+        match (pin_a, pin_b) {
+            (Some(ia), Some(ib)) => ia.cmp(&ib),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => {
+                let active_a = a.info.is_playing_output || a.info.is_capturing_input;
+                let active_b = b.info.is_playing_output || b.info.is_capturing_input;
+                active_b
+                    .cmp(&active_a)
+                    .then_with(|| b.info.is_playing_output.cmp(&a.info.is_playing_output))
+                    .then_with(|| b.info.is_user_app.cmp(&a.info.is_user_app))
+                    .then_with(|| {
+                        a.info
+                            .display_name
+                            .to_lowercase()
+                            .cmp(&b.info.display_name.to_lowercase())
+                    })
+            }
+        }
+    });
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::config::AppRule;
+
+    fn fake_app(key: &str, name: &str, playing: bool, capturing: bool) -> AudioAppInfo {
+        AudioAppInfo {
+            app_key: key.to_owned(),
+            display_name: name.to_owned(),
+            bundle_id: Some(key.to_owned()),
+            bundle_path: Some(PathBuf::from(format!("/Applications/{name}.app"))),
+            root_pid: 100,
+            pids: vec![100],
+            process_obj_ids: vec![10],
+            is_playing_output: playing,
+            is_capturing_input: capturing,
+            is_user_app: true,
+            is_system_call_daemon: false,
+        }
+    }
+
+    #[test]
+    fn merge_and_sort_synthesizes_offline_and_running_pins_in_order() {
+        let mut cfg = SoundMixConfig::default();
+        cfg.pinned_apps.push(PinnedAppConfig {
+            app_key: "com.spotify.client".into(),
+            display_name: "Spotify".into(),
+            bundle_path: Some(PathBuf::from("/Applications/Spotify.app")),
+        });
+        cfg.pinned_apps.push(PinnedAppConfig {
+            app_key: "com.apple.Safari".into(),
+            display_name: "Safari".into(),
+            bundle_path: Some(PathBuf::from("/Applications/Safari.app")),
+        });
+        cfg.pinned_apps.push(PinnedAppConfig {
+            app_key: "app.zen-browser.zen".into(),
+            display_name: "Zen".into(),
+            bundle_path: Some(PathBuf::from("/Applications/Zen.app")),
+        });
+
+        let live = vec![
+            fake_app("com.idle.app", "IdleApp", false, false),
+            fake_app("app.zen-browser.zen", "Zen", true, false),
+            fake_app("net.whatsapp.WhatsApp", "WhatsApp", true, true),
+        ];
+        // Safari is running as a GUI app without a Core Audio client yet (lowercased ID); Spotify is closed.
+        let running: HashSet<String> = ["com.apple.safari".to_owned()].into_iter().collect();
+        let rows = merge_and_sort_app_rows(
+            &live,
+            &cfg,
+            &running,
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashMap::new(),
+        );
+
+        let keys: Vec<&str> = rows.iter().map(|r| r.info.app_key.as_str()).collect();
+        // Order: pinned (Spotify, Safari, Zen in exact pin order), then active WhatsApp, then IdleApp.
+        assert_eq!(
+            keys,
+            vec![
+                "com.spotify.client",
+                "com.apple.Safari",
+                "app.zen-browser.zen",
+                "net.whatsapp.WhatsApp",
+                "com.idle.app",
+            ]
+        );
+        // Spotify: closed -> not live, not running
+        assert!(rows[0].is_pinned && !rows[0].is_live && !rows[0].is_running);
+        // Safari: running without Core Audio client -> not live, IS running (no false OFFLINE)
+        assert!(rows[1].is_pinned && !rows[1].is_live && rows[1].is_running);
+        // Zen: live pinned -> not duplicated
+        assert!(rows[2].is_pinned && rows[2].is_live && rows[2].is_running);
+        // WhatsApp: default auto_bypass_calls is false -> NOT bypassed so user can control output!
+        assert!(!rows[3].bypassed_for_call);
+    }
+
+    #[test]
+    fn merge_deduplicates_case_insensitive_bundle_ids_and_preserves_pin_bundle_path() {
+        let mut cfg = SoundMixConfig::default();
+        cfg.pinned_apps.push(PinnedAppConfig {
+            app_key: "com.apple.Safari".into(),
+            display_name: "Safari".into(),
+            bundle_path: Some(PathBuf::from("/Applications/Safari.app")),
+        });
+        // Saved rule using alternate bundle ID casing should still resolve.
+        let rule = AppRule {
+            volume: 0.65,
+            ..AppRule::default()
+        };
+        cfg.apps.insert("COM.APPLE.SAFARI".into(), rule);
+
+        let mut live_safari = fake_app("com.apple.safari", "Safari", true, false);
+        live_safari.bundle_path = None; // Simulate HAL omitting bundle path transiently
+
+        let rows = merge_and_sort_app_rows(
+            &[live_safari],
+            &cfg,
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashMap::new(),
+        );
+        assert_eq!(
+            rows.len(),
+            1,
+            "case-variant bundle ID must not produce duplicate rows"
+        );
+        assert!(rows[0].is_pinned && rows[0].is_live);
+        assert_eq!(
+            rows[0].info.bundle_path.as_deref(),
+            Some(Path::new("/Applications/Safari.app")),
+            "missing live bundle_path should fall back to saved pin bundle_path"
+        );
+        assert!(
+            (rows[0].rule.volume - 0.65).abs() < 1e-5,
+            "rule saved under alternate bundle ID casing must still apply"
+        );
     }
 }

@@ -3,7 +3,8 @@
 //!
 //! All raw AppKit/Obj-C interactions in `crates/app` are isolated to this file.
 
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crossbeam_channel::Sender;
@@ -19,6 +20,9 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize, NSString};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use sound_mix_engine::{
+    canonical_app_key, clean_display_label, is_unpinnable_app_key, is_valid_app_bundle_path,
+};
 
 /// Width of the compact SoundMix menu bar popover in logical points.
 pub const POPOVER_WIDTH: f64 = 376.0;
@@ -42,7 +46,7 @@ pub enum SystemPane {
     AudioCapturePrivacy,
 }
 
-/// Opens a macOS System Settings pane or Audio MIDI Setup utility.
+/// Opens a macOS System Settings pane or Audio MIDI Setup utility without leaving zombie children.
 pub fn open_system_pane(pane: SystemPane) {
     let args: &[&str] = match pane {
         SystemPane::SoundSettings => {
@@ -53,7 +57,20 @@ pub fn open_system_pane(pane: SystemPane) {
             &["x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture"]
         }
     };
-    let _ = Command::new("open").args(args).spawn();
+    let mut cmd = Command::new("/usr/bin/open");
+    cmd.args(args);
+    spawn_reaped(cmd);
+}
+
+fn spawn_reaped(mut cmd: Command) -> bool {
+    std::thread::Builder::new()
+        .name("soundmix-open".into())
+        .spawn(move || {
+            if let Ok(mut child) = cmd.spawn() {
+                let _ = child.wait();
+            }
+        })
+        .is_ok()
 }
 
 /// Switches `NSApp` to `Accessory` activation policy so SoundMix lives cleanly
@@ -431,6 +448,9 @@ pub fn show_popover_window(
 /// immediately and never accumulate memory.
 #[must_use]
 pub fn load_app_icon_png(bundle_path: &Path) -> Option<Vec<u8>> {
+    if !is_valid_app_bundle_path(bundle_path) || !bundle_path.is_dir() {
+        return None;
+    }
     let path_str = bundle_path.to_str()?;
     objc2::rc::autoreleasepool(|_| {
         let workspace = NSWorkspace::sharedWorkspace();
@@ -488,4 +508,307 @@ pub fn hide_popover_window(window: &Window) {
         };
         ns_win.orderOut(None);
     });
+}
+
+/// Running or installed macOS GUI application available in the `+ Add` pin/start picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledAppInfo {
+    pub app_key: String,
+    pub display_name: String,
+    /// Optional bundle filename stem when different from `display_name` (improves search).
+    pub alt_name: Option<String>,
+    pub bundle_path: PathBuf,
+    pub is_running: bool,
+}
+
+/// Reads `(raw_bundle_id, plist_display_name, is_background_only)` from a `.app` bundle's
+/// `Info.plist` using an autoreleased `NSDictionary` (never `NSBundle::bundleWithPath`, which
+/// leaks forever into Foundation's global `_NSBundleCache`).
+fn read_bundle_plist_meta(bundle_path: &Path) -> Option<(String, Option<String>, bool)> {
+    let plist_path = {
+        let std_plist = bundle_path.join("Contents/Info.plist");
+        if std_plist.is_file() {
+            std_plist
+        } else {
+            let wrapped = bundle_path.join("WrappedBundle/Info.plist");
+            if wrapped.is_file() {
+                wrapped
+            } else {
+                return None;
+            }
+        }
+    };
+    let path_str = plist_path.to_str()?;
+    objc2::rc::autoreleasepool(|_| {
+        let ns_path = NSString::from_str(path_str);
+        // SAFETY: `NSDictionary::dictionaryWithContentsOfFile:` is a +0 autoreleased convenience
+        // constructor; `objc2`'s selector-family conversion retains the returned dictionary into
+        // `Option<Retained<_>>` cleanly inside this autoreleasepool.
+        let dict: Option<Retained<NSDictionary<NSString, AnyObject>>> = unsafe {
+            msg_send![
+                objc2::class!(NSDictionary),
+                dictionaryWithContentsOfFile: &*ns_path
+            ]
+        };
+        let dict = dict?;
+        let get_raw_str = |key: &str| -> Option<String> {
+            let val = dict.objectForKey(&NSString::from_str(key))?;
+            // SAFETY: Verify Obj-C runtime class before reading `NSString` contents.
+            let is_ns_string: bool =
+                unsafe { msg_send![&*val, isKindOfClass: objc2::class!(NSString)] };
+            if !is_ns_string {
+                return None;
+            }
+            // SAFETY: Verified `NSString` instance above.
+            let s: &NSString = unsafe { &*std::ptr::from_ref::<AnyObject>(&*val).cast() };
+            let raw = s.to_string();
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        let raw_bid = get_raw_str("CFBundleIdentifier")?;
+        let name = get_raw_str("CFBundleDisplayName")
+            .or_else(|| get_raw_str("CFBundleName"))
+            .map(|n| clean_display_label(&n))
+            .filter(|n| !n.is_empty());
+        let is_bg_only = dict
+            .objectForKey(&NSString::from_str("LSBackgroundOnly"))
+            .is_some_and(|val| {
+                // SAFETY: Check `respondsToSelector:` for `boolValue` (handles NSNumber & NSString).
+                let responds: bool =
+                    unsafe { msg_send![&*val, respondsToSelector: sel!(boolValue)] };
+                if responds {
+                    // SAFETY: Verified `boolValue` selector above.
+                    unsafe { msg_send![&*val, boolValue] }
+                } else {
+                    false
+                }
+            });
+        Some((raw_bid, name, is_bg_only))
+    })
+}
+
+/// Returns macOS's localized Finder display name for a `.app` bundle (respecting `InfoPlist.strings`
+/// and user language preferences) without populating `NSBundle`'s global cache.
+fn localized_bundle_display_name(bundle_path: &Path) -> Option<String> {
+    let path_str = bundle_path.to_str()?;
+    objc2::rc::autoreleasepool(|_| {
+        let ns_path = NSString::from_str(path_str);
+        // SAFETY: `NSFileManager.defaultManager` and `displayNameAtPath:` are thread-safe
+        // Foundation read APIs; `objc2` retains the +0 return value into `Retained<NSString>`.
+        let name: Option<Retained<NSString>> = unsafe {
+            let fm: *mut AnyObject = msg_send![objc2::class!(NSFileManager), defaultManager];
+            if fm.is_null() {
+                None
+            } else {
+                msg_send![fm, displayNameAtPath: &*ns_path]
+            }
+        };
+        let raw = name?.to_string();
+        let stripped = raw
+            .strip_suffix(".app")
+            .or_else(|| raw.strip_suffix(".APP"))
+            .unwrap_or(&raw);
+        let cleaned = clean_display_label(stripped);
+        (!cleaned.is_empty()).then_some(cleaned)
+    })
+}
+
+/// Collects currently running Regular and Accessory GUI apps (fast main-thread snapshot).
+#[must_use]
+pub fn list_running_addable_apps() -> Vec<InstalledAppInfo> {
+    objc2::rc::autoreleasepool(|_| {
+        let self_pid = std::process::id() as i32;
+        let mut by_canon: HashMap<String, InstalledAppInfo> = HashMap::new();
+        let workspace = NSWorkspace::sharedWorkspace();
+        for app in workspace.runningApplications() {
+            if app.processIdentifier() == self_pid {
+                continue;
+            }
+            if !matches!(
+                app.activationPolicy(),
+                NSApplicationActivationPolicy::Regular | NSApplicationActivationPolicy::Accessory
+            ) {
+                continue;
+            }
+            let Some(bid) = app.bundleIdentifier().map(|s| s.to_string()) else {
+                continue;
+            };
+            if is_unpinnable_app_key(&bid) {
+                continue;
+            }
+            let Some(bundle_path) = app
+                .bundleURL()
+                .and_then(|u| u.path())
+                .map(|p| PathBuf::from(p.to_string()))
+                .filter(|p| is_valid_app_bundle_path(p) && p.is_dir())
+            else {
+                continue;
+            };
+            let stem = bundle_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(clean_display_label)
+                .filter(|s| !s.is_empty());
+            let display_name = app
+                .localizedName()
+                .map(|s| clean_display_label(&s.to_string()))
+                .filter(|s| !s.is_empty())
+                .or_else(|| stem.clone())
+                .unwrap_or_else(|| bid.clone());
+            let alt_name = stem.filter(|s| !s.eq_ignore_ascii_case(&display_name));
+            by_canon
+                .entry(canonical_app_key(&bid))
+                .or_insert(InstalledAppInfo {
+                    app_key: bid,
+                    display_name,
+                    alt_name,
+                    bundle_path,
+                    is_running: true,
+                });
+        }
+        let mut apps: Vec<InstalledAppInfo> = by_canon.into_values().collect();
+        apps.sort_by(|a, b| {
+            a.display_name
+                .to_lowercase()
+                .cmp(&b.display_name.to_lowercase())
+        });
+        apps
+    })
+}
+
+fn scan_dir_for_bundles(
+    dir: &Path,
+    depth: usize,
+    already_seen_canon: &mut HashSet<String>,
+    out: &mut Vec<InstalledAppInfo>,
+) {
+    const MAX_DEPTH: usize = 3;
+    if depth > MAX_DEPTH {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with('.'))
+        {
+            continue;
+        }
+        let is_app = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("app"));
+        if is_app {
+            if !path.is_dir() || !is_valid_app_bundle_path(&path) {
+                continue;
+            }
+            let Some((bid, plist_name, is_bg_only)) = read_bundle_plist_meta(&path) else {
+                continue;
+            };
+            if is_bg_only
+                || is_unpinnable_app_key(&bid)
+                || !already_seen_canon.insert(canonical_app_key(&bid))
+            {
+                continue;
+            }
+            let localized = localized_bundle_display_name(&path);
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(clean_display_label)
+                .filter(|s| !s.is_empty());
+            let display_name = localized
+                .or_else(|| plist_name.clone())
+                .or_else(|| stem.clone())
+                .unwrap_or_else(|| bid.clone());
+            let alt_name = plist_name
+                .filter(|n| !n.eq_ignore_ascii_case(&display_name))
+                .or_else(|| stem.filter(|s| !s.eq_ignore_ascii_case(&display_name)));
+            out.push(InstalledAppInfo {
+                app_key: bid,
+                display_name,
+                alt_name,
+                bundle_path: path,
+                is_running: false,
+            });
+        } else if ft.is_dir() && !ft.is_symlink() {
+            scan_dir_for_bundles(&path, depth + 1, already_seen_canon, out);
+        }
+    }
+}
+
+/// Scans installed macOS `.app` bundles (including nested folders like `/System/Applications/Utilities`
+/// and `/Applications/Setapp`) off the UI thread and merges them with `running_apps`.
+#[must_use]
+pub fn merge_installed_mac_apps(running_apps: Vec<InstalledAppInfo>) -> Vec<InstalledAppInfo> {
+    let mut seen: HashSet<String> = running_apps
+        .iter()
+        .map(|a| canonical_app_key(&a.app_key))
+        .collect();
+    let mut installed: Vec<InstalledAppInfo> = Vec::new();
+
+    let mut search_dirs = vec![
+        PathBuf::from("/Applications"),
+        PathBuf::from("/System/Applications"),
+    ];
+    if let Some(home) = std::env::var_os("HOME") {
+        search_dirs.push(PathBuf::from(home).join("Applications"));
+    }
+
+    for dir in search_dirs {
+        scan_dir_for_bundles(&dir, 0, &mut seen, &mut installed);
+    }
+
+    installed.sort_by(|a, b| {
+        a.display_name
+            .to_lowercase()
+            .cmp(&b.display_name.to_lowercase())
+    });
+    let mut merged = running_apps;
+    merged.extend(installed);
+    merged
+}
+
+/// Launches a macOS application synchronously (intended for `background_executor()`), requiring a
+/// verifiable `bundle_id`, canonicalizing and verifying any stored `.app` path before invoking
+/// `/usr/bin/open`, falling back to `open -b <bundle_id>` if moved or if the path open fails,
+/// and reporting the real exit status with zero zombie child processes.
+pub fn launch_app_bundle(bundle_id: &str, bundle_path: Option<&Path>) -> Result<(), String> {
+    let bid = bundle_id.trim();
+    if bid.is_empty()
+        || bid.starts_with('-')
+        || bid.starts_with("exec:")
+        || is_unpinnable_app_key(bid)
+    {
+        return Err("App does not have a verifiable macOS bundle identifier.".to_owned());
+    }
+
+    if let Some(path) = bundle_path
+        && is_valid_app_bundle_path(path)
+        && let Ok(canonical) = std::fs::canonicalize(path)
+        && is_valid_app_bundle_path(&canonical)
+        && canonical.is_dir()
+        && let Some((actual_bid, _, _)) = read_bundle_plist_meta(&canonical)
+        && actual_bid.eq_ignore_ascii_case(bid)
+        && let Ok(status) = Command::new("/usr/bin/open").arg(&canonical).status()
+        && status.success()
+    {
+        return Ok(());
+    }
+
+    match Command::new("/usr/bin/open").args(["-b", bid]).status() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!(
+            "Could not launch {bid} (exit status {}).",
+            status.code().unwrap_or(-1)
+        )),
+        Err(err) => Err(format!("Could not launch {bid}: {err}")),
+    }
 }

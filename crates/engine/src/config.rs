@@ -38,6 +38,107 @@ pub struct AppRule {
 }
 
 const MAX_PRESET_NAME_CHARS: usize = 32;
+const MAX_PINNED_NAME_CHARS: usize = 64;
+const MAX_PINNED_KEY_CHARS: usize = 255;
+/// Maximum number of user-pinned favorite applications persisted in `config.toml`.
+pub const MAX_PINNED_APPS: usize = 64;
+
+/// Compares two application keys using macOS bundle-ID case-insensitivity while keeping
+/// executable-name (`exec:...`) keys exact.
+#[must_use]
+pub fn app_keys_match(a: &str, b: &str) -> bool {
+    if a.starts_with("exec:") || b.starts_with("exec:") {
+        a == b
+    } else {
+        a.eq_ignore_ascii_case(b)
+    }
+}
+
+/// Canonical lookup key for deduplicating bundle IDs case-insensitively while keeping `exec:` exact.
+#[must_use]
+pub fn canonical_app_key(key: &str) -> String {
+    if key.starts_with("exec:") {
+        key.to_owned()
+    } else {
+        key.to_ascii_lowercase()
+    }
+}
+
+/// Strips whitespace, Unicode bidi/BOM marks, and ASCII control characters from display labels.
+#[must_use]
+pub fn clean_display_label(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{feff}'
+                )
+        })
+        .collect();
+    cleaned.trim().to_owned()
+}
+
+/// Returns true if `app_key` is SoundMix itself or an internal audio daemon that must never be pinned.
+#[must_use]
+pub fn is_unpinnable_app_key(app_key: &str) -> bool {
+    let k = app_key.trim();
+    k.is_empty()
+        || k.eq_ignore_ascii_case("dev.soundmix.app")
+        || k.eq_ignore_ascii_case("exec:sound-mix-app")
+        || k.eq_ignore_ascii_case("exec:SoundMix")
+        || k.eq_ignore_ascii_case("com.apple.audio.coreaudiod")
+        || k.eq_ignore_ascii_case("com.apple.systemsoundserverd")
+        || k.eq_ignore_ascii_case("com.rogueamoeba.arkaudiod")
+}
+
+/// Validates that a stored `.app` bundle path is absolute, has no `..` traversal, and ends in `.app`.
+#[must_use]
+pub fn is_valid_app_bundle_path(path: &Path) -> bool {
+    use std::path::Component;
+    path.is_absolute()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+        && !path.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+/// User-pinned ("starred") application kept visible in the Applications list even when silent
+/// or closed, preserving user order and native icon path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedAppConfig {
+    pub app_key: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub bundle_path: Option<PathBuf>,
+}
+
+impl PinnedAppConfig {
+    pub fn sanitize(&mut self) {
+        let key_clean: String = clean_display_label(&self.app_key)
+            .chars()
+            .take(MAX_PINNED_KEY_CHARS)
+            .collect();
+        self.app_key = key_clean;
+        let raw_name = clean_display_label(&self.display_name);
+        let chosen = if raw_name.is_empty() {
+            self.app_key.clone()
+        } else {
+            raw_name
+        };
+        let capped: String = chosen.chars().take(MAX_PINNED_NAME_CHARS).collect();
+        capped.trim().clone_into(&mut self.display_name);
+        if self
+            .bundle_path
+            .as_ref()
+            .is_some_and(|p| !is_valid_app_bundle_path(p))
+        {
+            self.bundle_path = None;
+        }
+    }
+}
 
 /// User-defined custom 10-band EQ preset persisted in `config.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -231,7 +332,10 @@ impl AppRule {
 pub struct SoundMixConfig {
     #[serde(default = "default_true")]
     pub keep_volume_during_calls: bool,
-    #[serde(default = "default_true")]
+    /// When false (default), users can directly adjust output volume/EQ/route on voice/video
+    /// call apps (WhatsApp, Teams, Zoom, FaceTime) while untouched call apps at 100% still stay
+    /// on direct hardware audio via lazy tapping.
+    #[serde(default)]
     pub auto_bypass_calls: bool,
     #[serde(default = "default_true")]
     pub global_hotkeys_enabled: bool,
@@ -245,6 +349,14 @@ pub struct SoundMixConfig {
     /// Device UIDs hidden from quick-switcher pickers (never hides an actively selected device).
     #[serde(default)]
     pub hidden_device_uids: Vec<String>,
+    /// User-pinned ("starred") apps that stay visible in the Applications list even when silent
+    /// or closed, in user-pinned order.
+    #[serde(default)]
+    pub pinned_apps: Vec<PinnedAppConfig>,
+    /// When false (default), the Applications list only shows actively outputting/voice apps
+    /// and pinned apps. When true, also lists idle Core Audio clients.
+    #[serde(default)]
+    pub show_inactive_apps: bool,
     /// Remembers if a SoundMix Output Group was the user's chosen default macOS output
     /// so it seamlessly re-selects after quit/relaunch or Login Item startup.
     #[serde(default)]
@@ -255,12 +367,14 @@ impl Default for SoundMixConfig {
     fn default() -> Self {
         Self {
             keep_volume_during_calls: true,
-            auto_bypass_calls: true,
+            auto_bypass_calls: false,
             global_hotkeys_enabled: true,
             apps: BTreeMap::new(),
             output_groups: Vec::new(),
             custom_eq_presets: Vec::new(),
             hidden_device_uids: Vec::new(),
+            pinned_apps: Vec::new(),
+            show_inactive_apps: false,
             preferred_default_output_group_id: None,
         }
     }
@@ -378,6 +492,15 @@ impl SoundMixConfig {
                 let mut seen_hidden = HashSet::new();
                 cfg.hidden_device_uids
                     .retain(|u| !u.trim().is_empty() && seen_hidden.insert(u.clone()));
+                let mut seen_pinned = HashSet::new();
+                for pinned in &mut cfg.pinned_apps {
+                    pinned.sanitize();
+                }
+                cfg.pinned_apps.retain(|p| {
+                    !is_unpinnable_app_key(&p.app_key)
+                        && seen_pinned.insert(canonical_app_key(&p.app_key))
+                });
+                cfg.pinned_apps.truncate(MAX_PINNED_APPS);
                 if let Some(ref pref_id) = cfg.preferred_default_output_group_id
                     && !cfg.output_groups.iter().any(|g| &g.id == pref_id)
                 {
@@ -406,7 +529,16 @@ impl SoundMixConfig {
 
     #[must_use]
     pub fn rule_for(&self, app_key: &str) -> AppRule {
-        self.apps.get(app_key).cloned().unwrap_or_default()
+        self.apps
+            .get(app_key)
+            .or_else(|| {
+                self.apps
+                    .iter()
+                    .find(|(k, _)| app_keys_match(k, app_key))
+                    .map(|(_, v)| v)
+            })
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Resolves either a built-in EQ preset or a user-saved custom preset by ID.
@@ -432,6 +564,20 @@ impl SoundMixConfig {
     #[must_use]
     pub fn is_device_hidden(&self, uid: &str) -> bool {
         self.hidden_device_uids.iter().any(|h| h == uid)
+    }
+
+    #[must_use]
+    pub fn is_app_pinned(&self, app_key: &str) -> bool {
+        self.pinned_apps
+            .iter()
+            .any(|p| app_keys_match(&p.app_key, app_key))
+    }
+
+    #[must_use]
+    pub fn pinned_index(&self, app_key: &str) -> Option<usize> {
+        self.pinned_apps
+            .iter()
+            .position(|p| app_keys_match(&p.app_key, app_key))
     }
 }
 
@@ -799,6 +945,8 @@ ignored = false
         assert_eq!(v1_loaded.output_groups, Vec::new());
         assert_eq!(v1_loaded.custom_eq_presets, Vec::<CustomEqPreset>::new());
         assert_eq!(v1_loaded.hidden_device_uids, Vec::<String>::new());
+        assert_eq!(v1_loaded.pinned_apps, Vec::<PinnedAppConfig>::new());
+        assert!(!v1_loaded.show_inactive_apps);
         assert!(v1_loaded.global_hotkeys_enabled);
         assert_eq!(v1_loaded.preferred_default_output_group_id, None);
 
@@ -827,6 +975,12 @@ ignored = false
         });
         cfg.hidden_device_uids
             .push("MSLoopbackDriverDevice_UID".into());
+        cfg.pinned_apps.push(PinnedAppConfig {
+            app_key: "com.spotify.client".into(),
+            display_name: "Spotify".into(),
+            bundle_path: Some(PathBuf::from("/Applications/Spotify.app")),
+        });
+        cfg.show_inactive_apps = true;
         cfg.global_hotkeys_enabled = false;
         cfg.output_groups.push(OutputGroupConfig {
             id: "desk".into(),
@@ -895,6 +1049,45 @@ eq_bands_db = [9.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
         let test_app = reconciled.rule_for("com.test.mismatch");
         assert_eq!(test_app.eq_preset, None);
         assert!((test_app.eq_bands_db[0] - 9.0).abs() < 1e-5);
+
+        // PinnedAppConfig sanitization strips bidi marks, rejects relative/traversal paths,
+        // deduplicates, and rejects SoundMix/daemons case-insensitively.
+        let pinned_toml = r#"
+[[pinned_apps]]
+app_key = "  com.spotify.client "
+display_name = "\u200eSpotify\u200f"
+bundle_path = "../evil.app"
+
+[[pinned_apps]]
+app_key = "com.spotify.client"
+display_name = "Duplicate"
+
+[[pinned_apps]]
+app_key = "DEV.SOUNDMIX.APP"
+display_name = "Self"
+
+[[pinned_apps]]
+app_key = "com.apple.audio.coreaudiod"
+display_name = "Daemon"
+
+[[pinned_apps]]
+app_key = "com.apple.Music"
+display_name = ""
+bundle_path = "/System/Applications/Music.app"
+"#;
+        fs::write(&path, pinned_toml).unwrap();
+        let pin_loaded = SoundMixConfig::load_from(&path);
+        assert!(!pin_loaded.auto_bypass_calls);
+        assert_eq!(pin_loaded.pinned_apps.len(), 2);
+        assert_eq!(pin_loaded.pinned_apps[0].app_key, "com.spotify.client");
+        assert_eq!(pin_loaded.pinned_apps[0].display_name, "Spotify");
+        assert_eq!(pin_loaded.pinned_apps[0].bundle_path, None);
+        assert_eq!(pin_loaded.pinned_apps[1].app_key, "com.apple.Music");
+        assert_eq!(pin_loaded.pinned_apps[1].display_name, "com.apple.Music");
+        assert_eq!(
+            pin_loaded.pinned_apps[1].bundle_path,
+            Some(PathBuf::from("/System/Applications/Music.app"))
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

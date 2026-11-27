@@ -5,13 +5,13 @@
 //! responsible parent app via macOS `responsibility_get_pid_responsible_for_pid`
 //! and `NSRunningApplication`, grouping all helper `AudioObjectID`s under one app.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::CStr;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use cidre::core_audio as ca;
-use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication};
+use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{HalError, Result};
@@ -156,6 +156,30 @@ fn running_app_meta(pid: i32) -> RunningAppMeta {
         bundle_path,
         is_regular_or_accessory,
     }
+}
+
+/// Lists lowercased bundle identifiers of all currently running macOS applications
+/// (excluding SoundMix itself). Used to distinguish running-but-silent pinned apps from truly
+/// closed apps regardless of activation policy (`Regular`, `Accessory`, or `Prohibited`).
+#[must_use]
+pub fn list_running_gui_bundle_ids() -> HashSet<String> {
+    objc2::rc::autoreleasepool(|_| {
+        let self_pid = std::process::id() as i32;
+        let workspace = NSWorkspace::sharedWorkspace();
+        let mut ids = HashSet::new();
+        for app in workspace.runningApplications() {
+            if app.processIdentifier() == self_pid {
+                continue;
+            }
+            if let Some(bid) = app.bundleIdentifier().map(|s| s.to_string())
+                && !bid.is_empty()
+                && !bid.eq_ignore_ascii_case("dev.soundmix.app")
+            {
+                ids.insert(bid.to_ascii_lowercase());
+            }
+        }
+        ids
+    })
 }
 
 /// Lists all audio-capable applications grouped by responsible parent app.

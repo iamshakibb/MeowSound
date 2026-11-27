@@ -10,12 +10,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use sound_mix_dsp::{EQ_BAND_COUNT, EQ_PRESETS};
-use sound_mix_engine::SoundMixConfig;
+use sound_mix_engine::{SoundMixConfig, app_keys_match, canonical_app_key};
 use sound_mix_hal::{
     AudioDeviceInfo, CallDuckingGuard, DeviceKind, GROUP_UID_PREFIX, OutputGroupSession,
     ProcessTapSession, TapInitialDsp, default_device_uid, get_alert_volume, get_device_mute,
-    get_device_volume, is_soundmix_group_uid, list_audio_apps, list_devices, select_group_members,
-    set_alert_volume, set_default_device_by_uid, set_device_mute, set_device_volume,
+    get_device_volume, is_soundmix_group_uid, list_audio_apps, list_devices,
+    list_running_gui_bundle_ids, select_group_members, set_alert_volume, set_default_device_by_uid,
+    set_device_mute, set_device_volume,
 };
 
 fn print_usage() {
@@ -37,7 +38,8 @@ nriley/SoundSource compatible flags:
 
 Modern subcommands:
   devices [--json]   list all live Core Audio devices (UID, sample rate, transport)
-  apps [--json]      list audio apps grouped by responsible parent app
+  apps [--active] [--json]
+                     list audio apps grouped by responsible parent app
   groups             list configured Multi-Device Output Groups and live member status
   presets            list built-in and custom 10-band EQ presets
   doctor             check HAL plugins (ARK.driver), running arkaudiod, sample rates
@@ -157,19 +159,96 @@ fn cmd_devices(json: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_apps(json: bool) -> Result<()> {
-    let apps = list_audio_apps()?;
+struct CliAppEntry {
+    info: sound_mix_hal::AudioAppInfo,
+    is_pinned: bool,
+    is_running: bool,
+    is_live: bool,
+}
+
+fn cmd_apps(active_only: bool, json: bool) -> Result<()> {
+    let cfg = SoundMixConfig::load_from(&SoundMixConfig::default_path());
+    let running = list_running_gui_bundle_ids();
+    let mut apps = list_audio_apps()?;
+    if active_only {
+        apps.retain(|a| {
+            let rule = cfg.rule_for(&a.app_key);
+            let bypassed = cfg.auto_bypass_calls && a.is_active_voice_call();
+            let pre_armed = !rule.ignored && !bypassed && (rule.muted || rule.output_uid.is_some());
+            a.is_playing_output
+                || a.is_capturing_input
+                || cfg.is_app_pinned(&a.app_key)
+                || pre_armed
+        });
+    }
+
+    let mut entries: Vec<CliAppEntry> = apps
+        .into_iter()
+        .map(|info| {
+            let is_pinned = cfg.is_app_pinned(&info.app_key);
+            CliAppEntry {
+                info,
+                is_pinned,
+                is_running: true,
+                is_live: true,
+            }
+        })
+        .collect();
+
+    for pinned in &cfg.pinned_apps {
+        if entries
+            .iter()
+            .any(|e| app_keys_match(&e.info.app_key, &pinned.app_key))
+        {
+            continue;
+        }
+        let is_running = running.contains(&canonical_app_key(&pinned.app_key));
+        entries.push(CliAppEntry {
+            info: sound_mix_hal::AudioAppInfo {
+                app_key: pinned.app_key.clone(),
+                display_name: pinned.display_name.clone(),
+                bundle_id: (!pinned.app_key.starts_with("exec:")).then(|| pinned.app_key.clone()),
+                bundle_path: pinned.bundle_path.clone(),
+                root_pid: 0,
+                pids: Vec::new(),
+                process_obj_ids: Vec::new(),
+                is_playing_output: false,
+                is_capturing_input: false,
+                is_user_app: true,
+                is_system_call_daemon: false,
+            },
+            is_pinned: true,
+            is_running,
+            is_live: false,
+        });
+    }
+
     if json {
-        println!("{}", serde_json::to_string_pretty(&apps)?);
+        let json_entries: Vec<serde_json::Value> = entries
+            .iter()
+            .filter_map(|e| {
+                let mut val = serde_json::to_value(&e.info).ok()?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("is_pinned".into(), serde_json::Value::Bool(e.is_pinned));
+                    obj.insert("is_running".into(), serde_json::Value::Bool(e.is_running));
+                    obj.insert("is_live".into(), serde_json::Value::Bool(e.is_live));
+                }
+                Some(val)
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&json_entries)?);
         return Ok(());
     }
-    if apps.is_empty() {
-        println!("No audio processes currently active.");
+    if entries.is_empty() {
+        println!("No matching audio or pinned apps currently active.");
         return Ok(());
     }
-    for a in &apps {
+    for e in &entries {
+        let a = &e.info;
         let flags = format!(
-            "{}{}{}",
+            "{}{}{}{}{}",
+            if e.is_pinned { "[PINNED] " } else { "" },
+            if e.is_running { "" } else { "[OFFLINE] " },
             if a.is_playing_output { "OUT " } else { "" },
             if a.is_capturing_input { "IN " } else { "" },
             if a.is_active_voice_call() {
@@ -497,7 +576,12 @@ fn run() -> Result<()> {
             return Ok(());
         }
         "devices" => return cmd_devices(args.iter().any(|a| a == "--json")),
-        "apps" => return cmd_apps(args.iter().any(|a| a == "--json")),
+        "apps" => {
+            return cmd_apps(
+                args.iter().any(|a| a == "--active"),
+                args.iter().any(|a| a == "--json"),
+            );
+        }
         "groups" => return cmd_groups(),
         "presets" => {
             cmd_presets();
