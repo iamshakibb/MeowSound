@@ -55,6 +55,21 @@ pub struct AudioDeviceInfo {
     pub supports_input_volume: bool,
 }
 
+/// UID prefix for SoundMix's user-facing stacked Multi-Device Output Groups.
+pub const GROUP_UID_PREFIX: &str = "dev.soundmix.group.";
+
+/// Builds the stable Core Audio UID for a SoundMix Multi-Device Output Group.
+#[must_use]
+pub fn group_uid_for_id(group_id: &str) -> String {
+    format!("{GROUP_UID_PREFIX}{group_id}")
+}
+
+/// Returns `true` when `uid` identifies a SoundMix Multi-Device Output Group.
+#[must_use]
+pub fn is_soundmix_group_uid(uid: &str) -> bool {
+    uid.starts_with(GROUP_UID_PREFIX)
+}
+
 impl AudioDeviceInfo {
     #[must_use]
     pub fn is_bluetooth(&self) -> bool {
@@ -67,6 +82,23 @@ impl AudioDeviceInfo {
     #[must_use]
     pub fn is_soundmix_private(&self) -> bool {
         self.uid.starts_with("dev.soundmix.agg.")
+    }
+
+    #[must_use]
+    pub fn is_soundmix_group(&self) -> bool {
+        is_soundmix_group_uid(&self.uid)
+    }
+
+    /// True when this device can safely be included as a sub-device inside a
+    /// SoundMix Multi-Device Output Group (excludes private/public aggregates to
+    /// prevent Core Audio nested-aggregate faults).
+    #[must_use]
+    pub fn is_eligible_group_member(&self) -> bool {
+        self.output_channels > 0
+            && self.is_alive
+            && !self.is_soundmix_private()
+            && !self.is_soundmix_group()
+            && self.transport != TransportKind::Aggregate
     }
 }
 

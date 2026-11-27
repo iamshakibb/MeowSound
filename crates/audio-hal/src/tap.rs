@@ -3,26 +3,28 @@
 //! Architecture per tapped application:
 //! 1. `CATapDescription` targeting the app's `AudioObjectID`s with `MuttedWhenTapped`
 //!    so the app's direct hardware output is muted ONLY while our IOProc is actively running.
-//!    If SoundMix quits or crashes, macOS instantly unmutes the app (fail-open).
-//! 2. Private `AggregateDevice` combining the target hardware output sub-device (resolved
-//!    live by UID) and our tap (with drift compensation enabled). `tap_auto_start` is
-//!    explicitly `false` so `AudioDeviceStart` never blocks the mixer control thread.
+//! 2. Private `AggregateDevice` combining the target hardware output sub-device(s) (resolved
+//!    live by UID — supports both single devices and stacked Multi-Device Output Group members
+//!    without illegal nested aggregates!) and our tap (with drift compensation enabled).
 //! 3. `kAudioDevicePropertyIOProcStreamUsage` (`INPUT` scope) disables ALL hardware input
-//!    streams on duplex destinations (AirPods, Bluetooth headsets, USB interfaces) BEFORE
-//!    `AudioDeviceStart`, so microphones are NEVER activated and the IOProc reads strictly
-//!    from the identified tap input stream range (`tap_input_start..tap_input_end`).
-//! 4. Lock-free, allocation-free `IOProc` handling all 4 buffer topologies at buffer
-//!    granularity (interleaved↔interleaved, planar↔planar, interleaved→planar, planar→interleaved).
+//!    streams summed across destination sub-devices BEFORE `AudioDeviceStart`, so microphones
+//!    are NEVER activated and the IOProc reads strictly from the tap input stream range.
+//! 4. Lock-free, allocation-free `IOProc` running 10-band EQ + smoothed gain + soft limiter +
+//!    VU metering across all 4 Core Audio buffer topologies, mirroring across stacked group
+//!    member streams (including stereo->mono BT HFP downmix) while zeroing unused streams on
+//!    single multi-stream devices.
 
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use cidre::{arc, cat, cf, core_audio as ca, ns, os};
-use sound_mix_dsp::{AtomicGainParams, AtomicVuMeter, TapDspProcessor, VuReading};
+use sound_mix_dsp::{
+    AtomicEqParams, AtomicGainParams, AtomicVuMeter, EQ_BAND_COUNT, TapDspProcessor, VuReading,
+};
 use tracing::debug;
 
-use crate::device::resolve_device_by_uid;
+use crate::device::{is_soundmix_group_uid, resolve_device_by_uid};
 use crate::error::{HalError, Result};
 
 /// Raw Core Audio `AudioBuffer` C layout matching `<CoreAudioTypes/CoreAudioBaseTypes.h>`.
@@ -52,10 +54,23 @@ pub struct TapTelemetry {
 /// Shared atomic state bridging the control/UI thread and the real-time audio `IOProc`.
 struct RtShared {
     params: AtomicGainParams,
+    eq_params: AtomicEqParams,
     meter: AtomicVuMeter,
     heartbeat: AtomicU64,
     consecutive_zeros: AtomicU32,
     unsupported_layout: AtomicBool,
+}
+
+const MAX_STACKED_OUT_BUFS: usize = 16;
+
+/// Channel mapping role for each output buffer exposed by a stacked Multi-Device aggregate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StackedOutRole {
+    MonoMix,
+    StereoInterleaved,
+    PlanarLeft,
+    PlanarRight,
+    Zero,
 }
 
 /// Owned RT context pinned on the heap for the lifetime of the `IOProc`.
@@ -66,6 +81,11 @@ struct IoProcContext {
     tap_input_start: usize,
     /// Number of input buffers belonging to our process tap.
     tap_input_count: usize,
+    /// True when this aggregate mirrors audio across multiple stacked output sub-devices.
+    is_stacked: bool,
+    /// Per-output-buffer roles derived from sub-device stream layouts when `is_stacked` is true.
+    stacked_buf_roles: [StackedOutRole; MAX_STACKED_OUT_BUFS],
+    stacked_buf_role_count: usize,
 }
 
 type RawIoProc = unsafe extern "C" fn(
@@ -156,11 +176,16 @@ unsafe extern "C" fn tap_io_proc(
 
     let stats = if in_count == 1 && out_count == 1 {
         process_single_to_single(ctx, &in_bufs[0], &mut out_bufs[0])
+    } else if ctx.is_stacked && out_count >= 2 {
+        // Stacked Multi-Device Output Group exposing per-member streams (including all-mono
+        // BT HFP headsets, mixed stereo + mono, or planar stereo + mono): process stereo once
+        // per frame and map each output buffer by its resolved member stream role.
+        process_stacked_multi_stream(ctx, in_bufs, out_bufs)
     } else if in_count >= 2 && out_count >= 2 {
         if out_bufs.iter().all(|b| b.number_channels <= 1) {
             process_planar_to_planar(ctx, in_bufs, out_bufs)
         } else if out_bufs[0].number_channels >= 2 {
-            // Multi-stream interleaved output device: write stereo into stream 0, zero rest.
+            // Single non-stacked multi-stream output device: write stereo into stream 0, zero rest.
             let (first, rest) = out_bufs.split_at_mut(1);
             zero_all_outputs(rest);
             process_planar_to_interleaved(ctx, in_bufs, &mut first[0])
@@ -173,8 +198,8 @@ unsafe extern "C" fn tap_io_proc(
         if out_bufs.iter().all(|b| b.number_channels <= 1) {
             process_interleaved_to_planar(ctx, &in_bufs[0], out_bufs)
         } else if out_bufs[0].number_channels >= 2 {
-            // Destination exposes multiple interleaved streams (e.g. 2x stereo streams):
-            // write interleaved stereo frames cleanly to stream 0 and zero secondary streams.
+            // Single non-stacked multi-stream device (e.g. USB interface outs 1-2 + 3-4):
+            // write strictly to stream 0 and zero secondary streams.
             let (first, rest) = out_bufs.split_at_mut(1);
             zero_all_outputs(rest);
             process_single_to_single(ctx, &in_bufs[0], &mut first[0])
@@ -195,6 +220,119 @@ unsafe extern "C" fn tap_io_proc(
         .consecutive_zeros
         .store(stats.consecutive_zero_buffers, Ordering::Relaxed);
     os::Status::NO_ERR
+}
+
+/// Processes tap input (interleaved or planar) once through DSP and fans out each frame to
+/// every output buffer in a stacked Multi-Device Output Group, automatically downmixing to
+/// mono for 1-ch Bluetooth HFP members and writing L/R into `>= 2`-ch members.
+fn process_stacked_multi_stream(
+    ctx: &mut IoProcContext,
+    in_bufs: &[RawAudioBuffer],
+    out_bufs: &mut [RawAudioBuffer],
+) -> sound_mix_dsp::processor::BufferStats {
+    ctx.dsp.sync_eq(&ctx.shared.eq_params);
+    zero_all_outputs(out_bufs);
+
+    let (in_interleaved, in_ch, in_l, in_r, in_frames) = if in_bufs.len() == 1 {
+        let b = &in_bufs[0];
+        if b.data.is_null() {
+            return ctx.dsp.finish_buffer(0.0, 0.0, 0.0, &ctx.shared.meter);
+        }
+        let ch = b.number_channels.max(1) as usize;
+        let len = (b.data_byte_size as usize) / std::mem::size_of::<f32>();
+        // SAFETY: Valid float32 PCM slice for callback lifetime.
+        let slice = unsafe { std::slice::from_raw_parts(b.data.cast::<f32>(), len) };
+        (Some(slice), ch, &[][..], &[][..], len / ch)
+    } else {
+        let l = if in_bufs[0].data.is_null() {
+            &[]
+        } else {
+            let len = (in_bufs[0].data_byte_size as usize) / std::mem::size_of::<f32>();
+            // SAFETY: Valid float32 PCM slice for channel 0.
+            unsafe { std::slice::from_raw_parts(in_bufs[0].data.cast::<f32>(), len) }
+        };
+        let r = if in_bufs[1].data.is_null() {
+            &[]
+        } else {
+            let len = (in_bufs[1].data_byte_size as usize) / std::mem::size_of::<f32>();
+            // SAFETY: Valid float32 PCM slice for channel 1.
+            unsafe { std::slice::from_raw_parts(in_bufs[1].data.cast::<f32>(), len) }
+        };
+        (None, 2, l, r, l.len().max(r.len()))
+    };
+
+    let target = ctx.shared.params.effective_target();
+    let mut in_peak = 0.0_f32;
+    let mut left_peak = 0.0_f32;
+    let mut right_peak = 0.0_f32;
+
+    for frame in 0..in_frames {
+        let gain = ctx.dsp.next_gain(target);
+        let (raw_l, raw_r) = if let Some(inter) = in_interleaved {
+            let base = frame * in_ch;
+            let l = inter[base];
+            let r = if in_ch >= 2 { inter[base + 1] } else { l };
+            (l, r)
+        } else {
+            (
+                in_l.get(frame).copied().unwrap_or(0.0),
+                in_r.get(frame).copied().unwrap_or(0.0),
+            )
+        };
+
+        let (abs_l, out_l) = ctx.dsp.process_sample(0, raw_l, gain);
+        let (abs_r, out_r) = ctx.dsp.process_sample(1, raw_r, gain);
+        in_peak = in_peak.max(abs_l).max(abs_r);
+        left_peak = left_peak.max(out_l.abs());
+        right_peak = right_peak.max(out_r.abs());
+
+        let mono = f32::midpoint(out_l, out_r);
+        for (buf_idx, ob) in out_bufs.iter_mut().enumerate() {
+            if ob.data.is_null() {
+                continue;
+            }
+            let out_ch = ob.number_channels.max(1) as usize;
+            let total_samples = (ob.data_byte_size as usize) / std::mem::size_of::<f32>();
+            let base = frame * out_ch;
+            if base + out_ch > total_samples {
+                continue;
+            }
+            let role = if buf_idx < ctx.stacked_buf_role_count {
+                ctx.stacked_buf_roles[buf_idx]
+            } else if out_ch == 1 {
+                StackedOutRole::MonoMix
+            } else {
+                StackedOutRole::StereoInterleaved
+            };
+            // SAFETY: `base + out_ch <= total_samples` bounds-checked against `data_byte_size`.
+            unsafe {
+                let ptr = ob.data.cast::<f32>().add(base);
+                match role {
+                    StackedOutRole::MonoMix => {
+                        *ptr = mono;
+                    }
+                    StackedOutRole::PlanarLeft => {
+                        *ptr = out_l;
+                    }
+                    StackedOutRole::PlanarRight => {
+                        *ptr = out_r;
+                    }
+                    StackedOutRole::StereoInterleaved => {
+                        if out_ch == 1 {
+                            *ptr = mono;
+                        } else {
+                            *ptr = out_l;
+                            *ptr.add(1) = out_r;
+                        }
+                    }
+                    StackedOutRole::Zero => {}
+                }
+            }
+        }
+    }
+
+    ctx.dsp
+        .finish_buffer(in_peak, left_peak, right_peak, &ctx.shared.meter)
 }
 
 fn process_single_to_single(
@@ -221,10 +359,11 @@ fn process_single_to_single(
             out_slice,
             in_ch,
             &ctx.shared.params,
+            &ctx.shared.eq_params,
             &ctx.shared.meter,
         )
     } else {
-        // Buffer-granularity channel remap (e.g., stereo tap -> mono Bluetooth HFP or multi-ch DAC).
+        ctx.dsp.sync_eq(&ctx.shared.eq_params);
         let frames = (in_slice.len() / in_ch).min(out_slice.len() / out_ch);
         let target = ctx.shared.params.effective_target();
         out_slice.fill(0.0);
@@ -243,8 +382,8 @@ fn process_single_to_single(
             } else {
                 raw_l
             };
-            let (in_l, out_l) = TapDspProcessor::shape_sample(raw_l, gain);
-            let (in_r, out_r) = TapDspProcessor::shape_sample(raw_r, gain);
+            let (in_l, out_l) = ctx.dsp.process_sample(0, raw_l, gain);
+            let (in_r, out_r) = ctx.dsp.process_sample(1, raw_r, gain);
             in_peak = in_peak.max(in_l).max(in_r);
 
             if out_ch == 1 {
@@ -290,7 +429,6 @@ fn process_planar_to_planar(
             out_slices[i] = unsafe { std::slice::from_raw_parts_mut(b.data.cast::<f32>(), len) };
         }
     }
-    // Zero any extra hardware output buffers beyond MAX_CH.
     for b in out_bufs.iter_mut().skip(n_out) {
         zero_single_output(b);
     }
@@ -299,6 +437,7 @@ fn process_planar_to_planar(
         &in_slices[..n_in],
         &mut out_slices[..n_out],
         &ctx.shared.params,
+        &ctx.shared.eq_params,
         &ctx.shared.meter,
     )
 }
@@ -312,13 +451,13 @@ fn process_interleaved_to_planar(
         zero_all_outputs(out_bufs);
         return ctx.dsp.finish_buffer(0.0, 0.0, 0.0, &ctx.shared.meter);
     }
+    ctx.dsp.sync_eq(&ctx.shared.eq_params);
     let in_ch = in_b.number_channels.max(1) as usize;
     let in_len = (in_b.data_byte_size as usize) / std::mem::size_of::<f32>();
     // SAFETY: Valid float32 PCM input slice for callback lifetime.
     let in_slice = unsafe { std::slice::from_raw_parts(in_b.data.cast::<f32>(), in_len) };
     let frames = in_len / in_ch;
 
-    // Zero all output buffers beyond stereo L/R.
     let out_active = out_bufs.len().min(2);
     for b in out_bufs.iter_mut().skip(out_active) {
         zero_single_output(b);
@@ -338,8 +477,8 @@ fn process_interleaved_to_planar(
         } else {
             raw_l
         };
-        let (in_l, out_l) = TapDspProcessor::shape_sample(raw_l, gain);
-        let (in_r, out_r) = TapDspProcessor::shape_sample(raw_r, gain);
+        let (in_l, out_l) = ctx.dsp.process_sample(0, raw_l, gain);
+        let (in_r, out_r) = ctx.dsp.process_sample(1, raw_r, gain);
         in_peak = in_peak.max(in_l).max(in_r);
 
         let samples = [out_l, out_r];
@@ -375,6 +514,7 @@ fn process_planar_to_interleaved(
     if out_b.data.is_null() {
         return ctx.dsp.finish_buffer(0.0, 0.0, 0.0, &ctx.shared.meter);
     }
+    ctx.dsp.sync_eq(&ctx.shared.eq_params);
     let out_ch = out_b.number_channels.max(1) as usize;
     let out_len = (out_b.data_byte_size as usize) / std::mem::size_of::<f32>();
     // SAFETY: Valid mutable float32 PCM output buffer.
@@ -413,8 +553,8 @@ fn process_planar_to_interleaved(
         } else {
             in_r.get(frame).copied().unwrap_or(0.0)
         };
-        let (abs_l, out_l) = TapDspProcessor::shape_sample(raw_l, gain);
-        let (abs_r, out_r) = TapDspProcessor::shape_sample(raw_r, gain);
+        let (abs_l, out_l) = ctx.dsp.process_sample(0, raw_l, gain);
+        let (abs_r, out_r) = ctx.dsp.process_sample(1, raw_r, gain);
         in_peak = in_peak.max(abs_l).max(abs_r);
 
         let base = frame * out_ch;
@@ -463,10 +603,6 @@ fn configure_tap_only_input_stream_usage(
     if total_input_streams == 0 {
         return Ok(());
     }
-    // Layout of C struct `AudioHardwareIOProcStreamUsage`:
-    //   mIOProc: *mut c_void (8 bytes on 64-bit)
-    //   mNumberStreams: u32  (4 bytes)
-    //   mStreamIsOn: [u32; total_input_streams] (4 bytes * N)
     let ptr_size = std::mem::size_of::<*mut c_void>();
     let u32_size = std::mem::size_of::<u32>();
     let header_size = ptr_size + u32_size;
@@ -488,8 +624,6 @@ fn configure_tap_only_input_stream_usage(
             u32_size,
         );
         for idx in 0..total_input_streams {
-            // Hardware input streams (0..hw_input_streams) -> OFF (0).
-            // Tap input streams (hw_input_streams..total_input_streams) -> ON (1).
             let enabled: u32 = u32::from(idx >= hw_input_streams);
             std::ptr::copy_nonoverlapping(
                 enabled.to_ne_bytes().as_ptr(),
@@ -525,16 +659,12 @@ fn configure_tap_only_input_stream_usage(
 }
 
 /// Active Core Audio Process Tap session for one grouped application.
-///
-/// Dropping this struct guarantees clean tear-down in strict reverse order:
-/// 1. `AudioDeviceStop`
-/// 2. `AudioDeviceDestroyIOProcID`
-/// 3. Free `IoProcContext`
-/// 4. Destroy private `AggregateDevice`
-/// 5. Destroy `TapGuard` (macOS immediately restores untouched direct audio!)
 pub struct ProcessTapSession {
     app_key: String,
+    /// Logical target UID (hardware device UID or SoundMix output group UID).
     output_uid: String,
+    /// Concrete live hardware sub-device UIDs backing this private aggregate.
+    hw_output_uids: Vec<String>,
     process_obj_ids: Vec<u32>,
     shared: Arc<RtShared>,
     ctx_ptr: *mut IoProcContext,
@@ -555,6 +685,7 @@ impl std::fmt::Debug for ProcessTapSession {
         f.debug_struct("ProcessTapSession")
             .field("app_key", &self.app_key)
             .field("output_uid", &self.output_uid)
+            .field("hw_output_uids", &self.hw_output_uids)
             .field("process_obj_ids", &self.process_obj_ids)
             .field("agg_device_id", &self.agg_device_id)
             .finish_non_exhaustive()
@@ -562,7 +693,8 @@ impl std::fmt::Debug for ProcessTapSession {
 }
 
 impl ProcessTapSession {
-    /// Creates and starts a live process tap for `process_obj_ids` routed to `output_uid`.
+    /// Creates and starts a live process tap for `process_obj_ids` routed to a single `output_uid`
+    /// with flat/disabled EQ.
     pub fn start(
         app_key: String,
         process_obj_ids: Vec<u32>,
@@ -570,17 +702,84 @@ impl ProcessTapSession {
         initial_gain: f32,
         initial_muted: bool,
     ) -> Result<Self> {
+        let hw_uids = vec![output_uid.clone()];
+        Self::start_with_eq(
+            app_key,
+            process_obj_ids,
+            output_uid,
+            hw_uids,
+            initial_gain,
+            initial_muted,
+            false,
+            &[0.0; EQ_BAND_COUNT],
+        )
+    }
+
+    /// Creates and starts a live process tap with initial 10-band EQ parameters and support
+    /// for one or more concrete hardware output sub-devices (supporting Multi-Device Output
+    /// Groups directly without forbidden nested Core Audio aggregates).
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_eq(
+        app_key: String,
+        process_obj_ids: Vec<u32>,
+        output_uid: String,
+        hw_output_uids: Vec<String>,
+        initial_gain: f32,
+        initial_muted: bool,
+        eq_enabled: bool,
+        eq_bands_db: &[f32; EQ_BAND_COUNT],
+    ) -> Result<Self> {
         if process_obj_ids.is_empty() {
             return Err(HalError::EmptyProcessList);
         }
+        if hw_output_uids.is_empty() {
+            return Err(HalError::DeviceNotFound(output_uid));
+        }
 
-        let output_device = resolve_device_by_uid(&output_uid)?;
-        let sample_rate = output_device.nominal_sample_rate().unwrap_or(48_000.0) as f32;
-        // Count any input streams on the destination sub-device so we can disable them
-        // via IOProcStreamUsage and locate the tap input stream cleanly after them.
-        let hw_input_streams = output_device
-            .input_stream_cfg()
-            .map_or(0, |cfg| cfg.number_buffers());
+        // Resolve all hardware sub-devices, reject nested aggregates/groups, sum actual hardware
+        // input stream counts, and derive stacked output buffer roles from each member's layout.
+        let mut primary_sample_rate = 48_000.0_f32;
+        let mut summed_hw_input_streams = 0usize;
+        let mut stacked_buf_roles = [StackedOutRole::Zero; MAX_STACKED_OUT_BUFS];
+        let mut stacked_buf_role_count = 0usize;
+        for (idx, uid) in hw_output_uids.iter().enumerate() {
+            if is_soundmix_group_uid(uid) || uid.starts_with("dev.soundmix.agg.") {
+                return Err(HalError::DeviceNotFound(format!(
+                    "nested aggregate sub-device not allowed: {uid}"
+                )));
+            }
+            let dev = resolve_device_by_uid(uid)?;
+            if dev.transport_type().ok() == Some(ca::DeviceTransportType::AGGREGATE) {
+                return Err(HalError::DeviceNotFound(format!(
+                    "aggregate device '{uid}' must be expanded to hardware members before tapping"
+                )));
+            }
+            if idx == 0 {
+                primary_sample_rate = dev.nominal_sample_rate().unwrap_or(48_000.0) as f32;
+            }
+            let in_streams = dev.input_stream_cfg().map_or(0, |cfg| cfg.number_buffers());
+            summed_hw_input_streams = summed_hw_input_streams.saturating_add(in_streams);
+
+            if let Ok(out_cfg) = dev.output_stream_cfg() {
+                let n_bufs = out_cfg.number_buffers();
+                let mut ch_counts = Vec::with_capacity(n_bufs);
+                for b in 0..n_bufs {
+                    ch_counts.push(
+                        out_cfg
+                            .buffers()
+                            .get(b)
+                            .map_or(0, |buf| buf.number_channels),
+                    );
+                }
+                append_member_output_roles(
+                    &ch_counts,
+                    &mut stacked_buf_roles,
+                    &mut stacked_buf_role_count,
+                );
+            }
+        }
+
+        let is_stacked = hw_output_uids.len() > 1;
 
         let ns_procs = build_ns_process_array(&process_obj_ids);
         let mut tap_desc = ca::TapDesc::with_stereo_mixdown_of_processes(&ns_procs);
@@ -594,14 +793,39 @@ impl ProcessTapSession {
             .uid()
             .map_err(|e| HalError::from_status(e.0.get(), "tap.uid"))?;
 
-        let out_uid_cf = cf::String::from_str(&output_uid);
-        let sub_device = cf::DictionaryOf::with_keys_values(
-            &[ca::sub_device_keys::uid()],
-            &[out_uid_cf.as_type_ref()],
-        );
-        let drift_key = cf::String::from_str("drift");
+        let clock_uid_cf = cf::String::from_str(&hw_output_uids[0]);
+        let sub_dicts: Vec<_> = hw_output_uids
+            .iter()
+            .enumerate()
+            .map(|(idx, uid)| {
+                let uid_cf = cf::String::from_str(uid);
+                if idx == 0 {
+                    cf::DictionaryOf::with_keys_values(
+                        &[ca::sub_device_keys::uid()],
+                        &[uid_cf.as_type_ref()],
+                    )
+                } else {
+                    cf::DictionaryOf::with_keys_values(
+                        &[
+                            ca::sub_device_keys::uid(),
+                            ca::sub_device_keys::drift_compensation(),
+                        ],
+                        &[
+                            uid_cf.as_type_ref(),
+                            cf::Boolean::value_true().as_type_ref(),
+                        ],
+                    )
+                }
+            })
+            .collect();
+        let sub_refs: Vec<_> = sub_dicts.iter().map(AsRef::as_ref).collect();
+        let sub_array = cf::ArrayOf::from_slice(&sub_refs);
+
         let sub_tap = cf::DictionaryOf::with_keys_values(
-            &[ca::sub_device_keys::uid(), drift_key.as_ref()],
+            &[
+                ca::sub_device_keys::uid(),
+                ca::sub_device_keys::drift_compensation(),
+            ],
             &[
                 tap_uid.as_type_ref(),
                 cf::Boolean::value_true().as_type_ref(),
@@ -616,8 +840,6 @@ impl ProcessTapSession {
         let agg_uid_cf = cf::String::from_str(&agg_uid_str);
         let agg_name_cf = cf::String::from_str(&format!("SoundMix Tap ({app_key})"));
 
-        // Note: `tap_auto_start = false` so `AudioDeviceStart` NEVER blocks waiting
-        // for an idle/paused app to begin emitting audio.
         let agg_dict = cf::DictionaryOf::with_keys_values(
             &[
                 ca::aggregate_device_keys::is_private(),
@@ -631,12 +853,16 @@ impl ProcessTapSession {
             ],
             &[
                 cf::Boolean::value_true().as_type_ref(),
-                cf::Boolean::value_false().as_type_ref(),
+                if is_stacked {
+                    cf::Boolean::value_true().as_type_ref()
+                } else {
+                    cf::Boolean::value_false().as_type_ref()
+                },
                 cf::Boolean::value_false().as_type_ref(),
                 agg_name_cf.as_type_ref(),
-                out_uid_cf.as_type_ref(),
+                clock_uid_cf.as_type_ref(),
                 agg_uid_cf.as_type_ref(),
-                cf::ArrayOf::from_slice(&[sub_device.as_ref()]).as_type_ref(),
+                sub_array.as_type_ref(),
                 cf::ArrayOf::from_slice(&[sub_tap.as_ref()]).as_type_ref(),
             ],
         );
@@ -647,12 +873,14 @@ impl ProcessTapSession {
 
         let total_input_streams = agg_device
             .input_stream_cfg()
-            .map_or(hw_input_streams + 1, |cfg| cfg.number_buffers());
-        let tap_input_start = hw_input_streams.min(total_input_streams);
+            .map_or(summed_hw_input_streams + 1, |cfg| cfg.number_buffers());
+        let hw_input_streams = summed_hw_input_streams.min(total_input_streams);
+        let tap_input_start = hw_input_streams;
         let tap_input_count = total_input_streams.saturating_sub(tap_input_start).max(1);
 
         let shared = Arc::new(RtShared {
             params: AtomicGainParams::new(initial_gain, initial_muted),
+            eq_params: AtomicEqParams::new(eq_enabled, eq_bands_db),
             meter: AtomicVuMeter::new(),
             heartbeat: AtomicU64::new(0),
             consecutive_zeros: AtomicU32::new(0),
@@ -661,9 +889,12 @@ impl ProcessTapSession {
         let effective_init = if initial_muted { 0.0 } else { initial_gain };
         let ctx_box = Box::new(IoProcContext {
             shared: Arc::clone(&shared),
-            dsp: TapDspProcessor::new(effective_init, sample_rate),
+            dsp: TapDspProcessor::new(effective_init, primary_sample_rate),
             tap_input_start,
             tap_input_count,
+            is_stacked,
+            stacked_buf_roles,
+            stacked_buf_role_count,
         });
         let ctx_ptr = Box::into_raw(ctx_box);
 
@@ -687,7 +918,6 @@ impl ProcessTapSession {
             ));
         }
 
-        // Disable hardware mic streams on duplex outputs BEFORE starting IO.
         if hw_input_streams > 0
             && let Err(err) = configure_tap_only_input_stream_usage(
                 agg_device_id,
@@ -718,16 +948,20 @@ impl ProcessTapSession {
         debug!(
             app = %app_key,
             output = %output_uid,
+            hw_outputs = ?hw_output_uids,
             procs = ?process_obj_ids,
-            sample_rate,
+            sample_rate = primary_sample_rate,
             hw_input_streams,
             total_input_streams,
+            is_stacked,
+            eq_enabled,
             "Started ProcessTapSession"
         );
 
         Ok(Self {
             app_key,
             output_uid,
+            hw_output_uids,
             process_obj_ids,
             shared,
             ctx_ptr,
@@ -745,6 +979,11 @@ impl ProcessTapSession {
     }
 
     #[must_use]
+    pub fn hw_output_uids(&self) -> &[String] {
+        &self.hw_output_uids
+    }
+
+    #[must_use]
     pub fn process_obj_ids(&self) -> &[u32] {
         &self.process_obj_ids
     }
@@ -752,6 +991,21 @@ impl ProcessTapSession {
     /// Updates gain & mute lock-free (takes effect smoothly on the very next audio sample).
     pub fn set_gain_and_mute(&self, gain: f32, muted: bool) {
         self.shared.params.set(gain, muted);
+    }
+
+    /// Updates 10-band EQ enable state and all band gains lock-free (no-op if unchanged).
+    pub fn set_eq(&self, enabled: bool, bands_db: &[f32; EQ_BAND_COUNT]) {
+        self.shared.eq_params.set_all(enabled, bands_db);
+    }
+
+    /// Updates a single EQ band gain (dB) lock-free.
+    pub fn set_eq_band(&self, band: usize, gain_db: f32) {
+        self.shared.eq_params.set_band_db(band, gain_db);
+    }
+
+    /// Enables or disables 10-band EQ lock-free.
+    pub fn set_eq_enabled(&self, enabled: bool) {
+        self.shared.eq_params.set_enabled(enabled);
     }
 
     /// Updates the tap's process list in-place when helper PIDs spawn or exit (e.g. Zen/Chrome).
@@ -824,4 +1078,133 @@ fn sanitize_uid_fragment(s: &str) -> String {
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .take(32)
         .collect()
+}
+
+/// Appends buffer-level channel roles for one sub-device's output stream configuration.
+fn append_member_output_roles(
+    member_buf_channels: &[u32],
+    roles: &mut [StackedOutRole; MAX_STACKED_OUT_BUFS],
+    count: &mut usize,
+) {
+    if member_buf_channels.is_empty() {
+        return;
+    }
+    let push_role = |r: StackedOutRole,
+                     roles: &mut [StackedOutRole; MAX_STACKED_OUT_BUFS],
+                     count: &mut usize| {
+        if *count < MAX_STACKED_OUT_BUFS {
+            roles[*count] = r;
+            *count += 1;
+        }
+    };
+
+    if member_buf_channels.len() == 1 {
+        let role = if member_buf_channels[0] <= 1 {
+            StackedOutRole::MonoMix
+        } else {
+            StackedOutRole::StereoInterleaved
+        };
+        push_role(role, roles, count);
+    } else if member_buf_channels.iter().all(|&c| c <= 1) {
+        // Planar multi-buffer output member (e.g. non-interleaved stereo): map L/R then zero rest.
+        for idx in 0..member_buf_channels.len() {
+            let role = match idx {
+                0 => StackedOutRole::PlanarLeft,
+                1 => StackedOutRole::PlanarRight,
+                _ => StackedOutRole::Zero,
+            };
+            push_role(role, roles, count);
+        }
+    } else {
+        // Multi-stream interleaved member: write primary stereo stream and zero aux streams.
+        for (idx, &ch) in member_buf_channels.iter().enumerate() {
+            let role = if idx == 0 {
+                if ch <= 1 {
+                    StackedOutRole::MonoMix
+                } else {
+                    StackedOutRole::StereoInterleaved
+                }
+            } else {
+                StackedOutRole::Zero
+            };
+            push_role(role, roles, count);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stacked_two_mono_hfp_headsets_both_receive_stereo_downmix() {
+        let mut roles = [StackedOutRole::Zero; MAX_STACKED_OUT_BUFS];
+        let mut count = 0;
+        append_member_output_roles(&[1], &mut roles, &mut count);
+        append_member_output_roles(&[1], &mut roles, &mut count);
+        assert_eq!(count, 2);
+        assert_eq!(roles[0], StackedOutRole::MonoMix);
+        assert_eq!(roles[1], StackedOutRole::MonoMix);
+
+        let shared = Arc::new(RtShared {
+            params: AtomicGainParams::new(1.0, false),
+            eq_params: AtomicEqParams::default(),
+            meter: AtomicVuMeter::new(),
+            heartbeat: AtomicU64::new(0),
+            consecutive_zeros: AtomicU32::new(0),
+            unsupported_layout: AtomicBool::new(false),
+        });
+        let mut ctx = IoProcContext {
+            shared,
+            dsp: TapDspProcessor::new(1.0, 48_000.0),
+            tap_input_start: 0,
+            tap_input_count: 1,
+            is_stacked: true,
+            stacked_buf_roles: roles,
+            stacked_buf_role_count: count,
+        };
+
+        // Stereo left-only signal: L = 0.8, R = 0.0 -> both mono headsets must get 0.4!
+        let mut stereo_in = [0.8_f32, 0.0, 0.8, 0.0];
+        let mut hfp_a = [0.0_f32; 2];
+        let mut hfp_b = [0.0_f32; 2];
+
+        let in_bufs = [RawAudioBuffer {
+            number_channels: 2,
+            data_byte_size: (stereo_in.len() * std::mem::size_of::<f32>()) as u32,
+            data: stereo_in.as_mut_ptr().cast(),
+        }];
+        let mut out_bufs = [
+            RawAudioBuffer {
+                number_channels: 1,
+                data_byte_size: (hfp_a.len() * std::mem::size_of::<f32>()) as u32,
+                data: hfp_a.as_mut_ptr().cast(),
+            },
+            RawAudioBuffer {
+                number_channels: 1,
+                data_byte_size: (hfp_b.len() * std::mem::size_of::<f32>()) as u32,
+                data: hfp_b.as_mut_ptr().cast(),
+            },
+        ];
+
+        let _ = process_stacked_multi_stream(&mut ctx, &in_bufs, &mut out_bufs);
+        assert!((hfp_a[0] - 0.4).abs() < 1e-5, "hfp_a={hfp_a:?}");
+        assert!((hfp_b[0] - 0.4).abs() < 1e-5, "hfp_b={hfp_b:?}");
+    }
+
+    #[test]
+    fn stacked_planar_stereo_plus_mono_hfp_maps_channels_accurately() {
+        let mut roles = [StackedOutRole::Zero; MAX_STACKED_OUT_BUFS];
+        let mut count = 0;
+        append_member_output_roles(&[1, 1], &mut roles, &mut count);
+        append_member_output_roles(&[1], &mut roles, &mut count);
+        assert_eq!(
+            &roles[..count],
+            &[
+                StackedOutRole::PlanarLeft,
+                StackedOutRole::PlanarRight,
+                StackedOutRole::MonoMix
+            ]
+        );
+    }
 }

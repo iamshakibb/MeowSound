@@ -1,28 +1,108 @@
-//! Persistent configuration and pure tap-eligibility rules.
+//! Persistent configuration, Multi-Device Output Group definitions, and pure tap-eligibility rules.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
-use sound_mix_dsp::{MAX_BOOST_GAIN, MIN_GAIN};
+use sound_mix_dsp::{
+    EQ_BAND_COUNT, MAX_BOOST_GAIN, MIN_GAIN, eq_bands_are_active, sanitize_eq_bands,
+};
 use tracing::warn;
 
-/// Saved per-application mixing rule.
+/// Saved per-application mixing and 10-band EQ rule.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppRule {
-    /// Linear gain in `[0.0, 2.0]` (1.0 = 100%, 2.0 = 200% soft-limited boost).
     #[serde(default = "default_volume")]
     pub volume: f32,
     #[serde(default)]
     pub muted: bool,
-    /// Optional explicit output `DeviceUID`. `None` means follow system default output.
     #[serde(default)]
     pub output_uid: Option<String>,
-    /// When true, SoundMix never taps this app (direct macOS hardware path).
     #[serde(default)]
     pub ignored: bool,
+    #[serde(default)]
+    pub eq_enabled: bool,
+    #[serde(default)]
+    pub eq_preset: Option<String>,
+    #[serde(default = "default_eq_bands")]
+    pub eq_bands_db: [f32; EQ_BAND_COUNT],
+}
+
+/// Persisted user-defined Multi-Device Output Group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputGroupConfig {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub member_uids: Vec<String>,
+}
+
+impl OutputGroupConfig {
+    pub fn sanitize(&mut self) {
+        self.id = sanitize_group_id(&self.id);
+        let trimmed = self.name.trim();
+        self.name = if trimmed.is_empty() {
+            format!("Group {}", self.id)
+        } else {
+            trimmed.to_owned()
+        };
+        let mut seen = HashSet::new();
+        self.member_uids
+            .retain(|u| !u.trim().is_empty() && seen.insert(u.clone()));
+    }
+}
+
+const MAX_GROUP_ID_LEN: usize = 36;
+
+/// Sanitizes an arbitrary string into a safe Core Audio UID slug fragment (`<= 36` ASCII chars).
+#[must_use]
+pub fn sanitize_group_id(raw: &str) -> String {
+    let slug: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .take(MAX_GROUP_ID_LEN)
+        .collect();
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        "group".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Allocates a unique group ID within `MAX_GROUP_ID_LEN` that never collides or truncates on reload.
+#[must_use]
+pub fn allocate_unique_group_id(
+    existing: &[OutputGroupConfig],
+    preferred_name_or_id: &str,
+) -> String {
+    let base = sanitize_group_id(preferred_name_or_id);
+    if !existing.iter().any(|g| g.id == base) {
+        return base;
+    }
+    let mut suffix = 2usize;
+    loop {
+        let suffix_str = format!("-{suffix}");
+        let max_prefix = MAX_GROUP_ID_LEN.saturating_sub(suffix_str.len());
+        let prefix = base[..base.len().min(max_prefix)].trim_end_matches('-');
+        let candidate = if prefix.is_empty() {
+            format!("g{suffix_str}")
+        } else {
+            format!("{prefix}{suffix_str}")
+        };
+        if !existing.iter().any(|g| g.id == candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
 }
 
 fn default_volume() -> f32 {
@@ -33,6 +113,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_eq_bands() -> [f32; EQ_BAND_COUNT] {
+    [0.0; EQ_BAND_COUNT]
+}
+
 impl Default for AppRule {
     fn default() -> Self {
         Self {
@@ -40,39 +124,51 @@ impl Default for AppRule {
             muted: false,
             output_uid: None,
             ignored: false,
+            eq_enabled: false,
+            eq_preset: None,
+            eq_bands_db: [0.0; EQ_BAND_COUNT],
         }
     }
 }
 
 impl AppRule {
-    /// Clamps non-finite or out-of-range volume values.
     pub fn sanitize(&mut self) {
         if !self.volume.is_finite() {
             self.volume = 1.0;
         }
         self.volume = self.volume.clamp(MIN_GAIN, MAX_BOOST_GAIN);
+        sanitize_eq_bands(&mut self.eq_bands_db);
     }
 
-    /// True when the rule differs from untouched native macOS playback.
+    #[must_use]
+    pub fn has_active_eq(&self) -> bool {
+        self.eq_enabled && eq_bands_are_active(&self.eq_bands_db)
+    }
+
     #[must_use]
     pub fn is_modified(&self) -> bool {
-        self.muted || (self.volume - 1.0).abs() > 0.005 || self.output_uid.is_some()
+        self.muted
+            || (self.volume - 1.0).abs() > 0.005
+            || self.output_uid.is_some()
+            || self.has_active_eq()
     }
 }
 
 /// Top-level persisted SoundMix configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SoundMixConfig {
-    /// Keep non-call apps loud during FaceTime/WhatsApp/Zoom calls via `AudioDeviceDuck(0.999)`.
     #[serde(default = "default_true")]
     pub keep_volume_during_calls: bool,
-    /// Automatically avoid tapping apps actively capturing microphone + playing output
-    /// (preserves echo cancellation and prevents faint call audio).
     #[serde(default = "default_true")]
     pub auto_bypass_calls: bool,
-    /// Per-app rules keyed by stable `app_key` (bundle ID or `exec:<name>`).
     #[serde(default)]
     pub apps: BTreeMap<String, AppRule>,
+    #[serde(default)]
+    pub output_groups: Vec<OutputGroupConfig>,
+    /// Remembers if a SoundMix Output Group was the user's chosen default macOS output
+    /// so it seamlessly re-selects after quit/relaunch or Login Item startup.
+    #[serde(default)]
+    pub preferred_default_output_group_id: Option<String>,
 }
 
 impl Default for SoundMixConfig {
@@ -81,12 +177,13 @@ impl Default for SoundMixConfig {
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
             apps: BTreeMap::new(),
+            output_groups: Vec::new(),
+            preferred_default_output_group_id: None,
         }
     }
 }
 
 impl SoundMixConfig {
-    /// Returns the default config file path under `~/Library/Application Support/dev.soundmix.app/config.toml`.
     #[must_use]
     pub fn default_path() -> PathBuf {
         if let Some(dirs) = ProjectDirs::from("dev", "soundmix", "app") {
@@ -96,8 +193,6 @@ impl SoundMixConfig {
         }
     }
 
-    /// Loads config from `path`, importing a legacy `dev.soundmix.SoundMix/config.toml`
-    /// if `path` is the default path and does not exist yet.
     #[must_use]
     pub fn load_from(path: &Path) -> Self {
         let effective_path = if path.exists() {
@@ -118,6 +213,17 @@ impl SoundMixConfig {
                 for rule in cfg.apps.values_mut() {
                     rule.sanitize();
                 }
+                let mut seen_group_ids = HashSet::new();
+                for group in &mut cfg.output_groups {
+                    group.sanitize();
+                }
+                cfg.output_groups
+                    .retain(|g| seen_group_ids.insert(g.id.clone()));
+                if let Some(ref pref_id) = cfg.preferred_default_output_group_id
+                    && !cfg.output_groups.iter().any(|g| &g.id == pref_id)
+                {
+                    cfg.preferred_default_output_group_id = None;
+                }
                 cfg
             }
             Err(err) => {
@@ -127,7 +233,6 @@ impl SoundMixConfig {
         }
     }
 
-    /// Atomically writes config to `path` (temp file + rename).
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -159,14 +264,6 @@ pub struct TapDecisionInput<'a> {
 }
 
 /// Pure decision function for per-app Process Tap activation.
-///
-/// Design invariants:
-/// 1. Ignored apps are NEVER tapped.
-/// 2. Active duplex call apps (mic + speaker) are bypassed when `auto_bypass_calls` is on.
-/// 3. Explicit mute or explicit output-route rules pre-arm their non-blocking tap even while
-///    the app's HAL stream is idle so brief sounds (e.g. 80 ms alerts) never leak on frame 0.
-/// 4. Gain-only rules and call un-ducking activate lazily only while `is_playing_output` is true.
-/// 5. Call un-ducking taps ONLY user apps that are not themselves the active call app.
 #[must_use]
 pub fn should_tap_app(input: TapDecisionInput<'_>) -> bool {
     if input.rule.ignored {
@@ -195,10 +292,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lazy_tap_rules_protect_calls_and_skip_idle_apps() {
+    fn lazy_tap_rules_protect_calls_and_activate_for_non_flat_eq() {
         let default_rule = AppRule::default();
 
-        // Normal playback at 100%, no call: do NOT tap.
+        // Normal playback at 100%, no call, no EQ: do NOT tap.
         assert!(!should_tap_app(TapDecisionInput {
             rule: &default_rule,
             is_user_app: true,
@@ -209,7 +306,7 @@ mod tests {
             auto_bypass_calls: true,
         }));
 
-        // Normal playback at 100%, active WhatsApp call elsewhere: DO tap Zen so it stays un-ducked!
+        // Normal playback at 100%, active call elsewhere: DO tap user app so it stays un-ducked.
         assert!(should_tap_app(TapDecisionInput {
             rule: &default_rule,
             is_user_app: true,
@@ -231,7 +328,7 @@ mod tests {
             auto_bypass_calls: true,
         }));
 
-        // Call app itself with untouched rule and auto_bypass_calls OFF: still do NOT tap via un-duck rule!
+        // Call app itself with untouched rule and auto_bypass_calls OFF: still do NOT tap via un-duck rule.
         assert!(!should_tap_app(TapDecisionInput {
             rule: &default_rule,
             is_user_app: true,
@@ -242,7 +339,7 @@ mod tests {
             auto_bypass_calls: false,
         }));
 
-        // Active WhatsApp call with modified rule and auto_bypass_calls ON: NEVER tap.
+        // Modified gain-only rule: bypassed on active call, lazy when idle, active when playing.
         let modified = AppRule {
             volume: 0.5,
             ..Default::default()
@@ -256,8 +353,6 @@ mod tests {
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
         }));
-
-        // Modified gain-only app that is NOT currently playing output: stays lazy until playback starts.
         assert!(!should_tap_app(TapDecisionInput {
             rule: &modified,
             is_user_app: true,
@@ -267,8 +362,17 @@ mod tests {
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
         }));
+        assert!(should_tap_app(TapDecisionInput {
+            rule: &modified,
+            is_user_app: true,
+            is_playing_output: true,
+            is_active_voice_call: false,
+            any_active_call_on_mac: false,
+            keep_volume_during_calls: true,
+            auto_bypass_calls: true,
+        }));
 
-        // Explicit mute or explicit output route pre-arms even while idle so short alerts never leak.
+        // Explicit mute or explicit output route pre-arms even while idle.
         let muted_rule = AppRule {
             muted: true,
             ..Default::default()
@@ -296,11 +400,13 @@ mod tests {
             auto_bypass_calls: true,
         }));
 
-        // Ignored app: NEVER tap even with custom output or call active.
+        // Ignored app: NEVER tap even with custom output, EQ, or active call.
         let ignored = AppRule {
             volume: 0.2,
             output_uid: Some("BuiltInSpeakerDevice".into()),
             ignored: true,
+            eq_enabled: true,
+            eq_bands_db: [5.0; EQ_BAND_COUNT],
             ..Default::default()
         };
         assert!(!should_tap_app(TapDecisionInput {
@@ -313,9 +419,15 @@ mod tests {
             auto_bypass_calls: true,
         }));
 
-        // Modified playing app without call: DO tap.
-        assert!(should_tap_app(TapDecisionInput {
-            rule: &modified,
+        // EQ enabled but flat (0 dB): untouched, do NOT tap.
+        let flat_eq = AppRule {
+            eq_enabled: true,
+            eq_bands_db: [0.0; EQ_BAND_COUNT],
+            ..Default::default()
+        };
+        assert!(!flat_eq.is_modified());
+        assert!(!should_tap_app(TapDecisionInput {
+            rule: &flat_eq,
             is_user_app: true,
             is_playing_output: true,
             is_active_voice_call: false,
@@ -323,22 +435,140 @@ mod tests {
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
         }));
+
+        // Non-flat EQ activates lazily when playing and respects call bypass.
+        let bass_eq = AppRule {
+            eq_enabled: true,
+            eq_preset: Some("bass_boost".into()),
+            eq_bands_db: [5.5, 4.5, 3.0, 1.5, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0],
+            ..Default::default()
+        };
+        assert!(bass_eq.is_modified());
+        assert!(should_tap_app(TapDecisionInput {
+            rule: &bass_eq,
+            is_user_app: true,
+            is_playing_output: true,
+            is_active_voice_call: false,
+            any_active_call_on_mac: false,
+            keep_volume_during_calls: true,
+            auto_bypass_calls: true,
+        }));
+        assert!(!should_tap_app(TapDecisionInput {
+            rule: &bass_eq,
+            is_user_app: true,
+            is_playing_output: false,
+            is_active_voice_call: false,
+            any_active_call_on_mac: false,
+            keep_volume_during_calls: true,
+            auto_bypass_calls: true,
+        }));
+        assert!(!should_tap_app(TapDecisionInput {
+            rule: &bass_eq,
+            is_user_app: true,
+            is_playing_output: true,
+            is_active_voice_call: true,
+            any_active_call_on_mac: true,
+            keep_volume_during_calls: true,
+            auto_bypass_calls: true,
+        }));
     }
 
     #[test]
-    fn config_round_trip_and_sanitization() {
-        let dir = std::env::temp_dir().join(format!("soundmix-cfg-test-{}", std::process::id()));
-        let path = dir.join("config.toml");
+    fn unique_group_id_allocation_prevents_slug_collisions() {
+        let existing = vec![
+            OutputGroupConfig {
+                id: "desk".into(),
+                name: "Desk".into(),
+                member_uids: vec!["a".into()],
+            },
+            OutputGroupConfig {
+                id: "desk-2".into(),
+                name: "Desk!".into(),
+                member_uids: vec!["b".into()],
+            },
+            OutputGroupConfig {
+                id: "group".into(),
+                name: "Наушники".into(),
+                member_uids: vec!["c".into()],
+            },
+        ];
+        assert_eq!(allocate_unique_group_id(&existing, "Desk"), "desk-3");
+        assert_eq!(allocate_unique_group_id(&existing, "desk!"), "desk-3");
+        assert_eq!(allocate_unique_group_id(&existing, "Колонки"), "group-2");
+
+        // Maximum-length (36-char) colliding names must fit inside 36 chars and survive reload intact.
+        let max_name = "abcdefghijklmnopqrstuvwxyz0123456789";
         let mut cfg = SoundMixConfig::default();
+        let id1 = allocate_unique_group_id(&cfg.output_groups, max_name);
+        cfg.output_groups.push(OutputGroupConfig {
+            id: id1.clone(),
+            name: max_name.into(),
+            member_uids: vec!["dev-a".into()],
+        });
+        let id2 = allocate_unique_group_id(&cfg.output_groups, max_name);
+        assert_ne!(id1, id2);
+        assert!(id2.len() <= MAX_GROUP_ID_LEN);
+        cfg.output_groups.push(OutputGroupConfig {
+            id: id2.clone(),
+            name: max_name.into(),
+            member_uids: vec!["dev-b".into()],
+        });
+
+        let dir = std::env::temp_dir().join(format!("soundmix-maxlen-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        cfg.save_to(&path).unwrap();
+        let reloaded = SoundMixConfig::load_from(&path);
+        assert_eq!(reloaded.output_groups.len(), 2);
+        assert_eq!(reloaded.output_groups[0].id, id1);
+        assert_eq!(reloaded.output_groups[1].id, id2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_round_trip_and_v1_backward_compatibility() {
+        let v1_toml = r#"
+keep_volume_during_calls = true
+auto_bypass_calls = true
+
+[apps."app.zen-browser.zen"]
+volume = 1.25
+muted = false
+ignored = false
+"#;
+        let dir = std::env::temp_dir().join(format!("soundmix-cfg-v2-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, v1_toml).unwrap();
+
+        let v1_loaded = SoundMixConfig::load_from(&path);
+        let zen = v1_loaded.rule_for("app.zen-browser.zen");
+        assert!((zen.volume - 1.25).abs() < 1e-6);
+        assert!(!zen.eq_enabled);
+        assert_eq!(zen.eq_bands_db, [0.0; EQ_BAND_COUNT]);
+        assert_eq!(v1_loaded.output_groups, Vec::new());
+        assert_eq!(v1_loaded.preferred_default_output_group_id, None);
+
+        let mut cfg = SoundMixConfig {
+            preferred_default_output_group_id: Some("desk".into()),
+            ..Default::default()
+        };
         cfg.apps.insert(
             "app.zen-browser.zen".into(),
             AppRule {
                 volume: 1.5,
                 muted: false,
-                output_uid: Some("BuiltInSpeakerDevice".into()),
+                output_uid: Some("dev.soundmix.group.desk".into()),
                 ignored: false,
+                eq_enabled: true,
+                eq_preset: Some("bass_boost".into()),
+                eq_bands_db: [5.5, 4.5, 3.0, 1.5, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0],
             },
         );
+        cfg.output_groups.push(OutputGroupConfig {
+            id: "desk".into(),
+            name: "Desk + Headphones".into(),
+            member_uids: vec!["BuiltInSpeakerDevice".into(), "bt-bud".into()],
+        });
         cfg.save_to(&path).unwrap();
         let loaded = SoundMixConfig::load_from(&path);
         assert_eq!(loaded, cfg);

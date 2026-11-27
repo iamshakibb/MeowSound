@@ -1,5 +1,6 @@
 //! SoundMix — lightweight macOS menu bar audio controller built with Rust, GPUI Kit, and Core Audio Process Taps.
 
+mod login_item;
 mod macos_tray;
 mod mixer_view;
 
@@ -37,6 +38,7 @@ fn main() {
         .init();
 
     let args: Vec<String> = env::args().collect();
+    login_item::sync_launch_at_login_path();
     let open_on_launch = args.iter().any(|a| a == "--open");
     let forced_theme =
         args.windows(2)

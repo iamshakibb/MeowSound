@@ -6,8 +6,14 @@ set -euo pipefail
 
 CERT_NAME="${SOUNDMIX_CERT_NAME:-SoundMix Local Dev}"
 
+if security find-identity -v -p codesigning | grep -Fq "\"${CERT_NAME}\""; then
+  echo "Trusted certificate '${CERT_NAME}' already exists in keychain."
+  exit 0
+fi
+
 if security find-identity -p codesigning | grep -Fq "\"${CERT_NAME}\""; then
-  echo "Certificate '${CERT_NAME}' already exists in keychain."
+  echo "Certificate '${CERT_NAME}' is already in login keychain, but NOT YET TRUSTED for Code Signing."
+  echo "Action required: open Keychain Access -> login -> '${CERT_NAME}' -> Trust -> Code Signing: Always Trust."
   exit 0
 fi
 
@@ -31,17 +37,33 @@ extendedKeyUsage = critical, codeSigning
 basicConstraints = critical, CA:false
 EOF
 
-openssl req -x509 -newkey rsa:2048 -nodes \
-  -keyout "${TMP_DIR}/key.pem" \
-  -out "${TMP_DIR}/cert.pem" \
-  -days 3650 \
-  -config "${TMP_DIR}/cert.cfg" 2>/dev/null
+# macOS `security import` rejects OpenSSL 3/4 default PBES2/AES-256-CBC PKCS#12 files.
+# Prefer macOS's built-in LibreSSL (`/usr/bin/openssl`), falling back to `openssl` with `-legacy`.
+if [[ -x "/usr/bin/openssl" ]]; then
+  /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes \
+    -keyout "${TMP_DIR}/key.pem" \
+    -out "${TMP_DIR}/cert.pem" \
+    -days 3650 \
+    -config "${TMP_DIR}/cert.cfg" 2>/dev/null
 
-openssl pkcs12 -export \
-  -out "${TMP_DIR}/cert.p12" \
-  -inkey "${TMP_DIR}/key.pem" \
-  -in "${TMP_DIR}/cert.pem" \
-  -passout pass:soundmix-local
+  /usr/bin/openssl pkcs12 -export \
+    -out "${TMP_DIR}/cert.p12" \
+    -inkey "${TMP_DIR}/key.pem" \
+    -in "${TMP_DIR}/cert.pem" \
+    -passout pass:soundmix-local
+else
+  openssl req -x509 -newkey rsa:2048 -nodes \
+    -keyout "${TMP_DIR}/key.pem" \
+    -out "${TMP_DIR}/cert.pem" \
+    -days 3650 \
+    -config "${TMP_DIR}/cert.cfg" 2>/dev/null
+
+  openssl pkcs12 -legacy -export \
+    -out "${TMP_DIR}/cert.p12" \
+    -inkey "${TMP_DIR}/key.pem" \
+    -in "${TMP_DIR}/cert.pem" \
+    -passout pass:soundmix-local
+fi
 
 security import "${TMP_DIR}/cert.p12" \
   -k "${HOME}/Library/Keychains/login.keychain-db" \
@@ -49,4 +71,4 @@ security import "${TMP_DIR}/cert.p12" \
   -T /usr/bin/codesign
 
 echo "Created '${CERT_NAME}' in login keychain."
-echo "Note: if codesign warns it is untrusted, open Keychain Access -> login -> '${CERT_NAME}' -> Trust -> Code Signing: Always Trust."
+echo "Next step: open Keychain Access -> login -> '${CERT_NAME}' -> Trust -> Code Signing: Always Trust."

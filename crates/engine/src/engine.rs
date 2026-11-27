@@ -1,4 +1,4 @@
-//! Background mixer engine thread owning HAL listeners, active taps, and watchdog.
+//! Background mixer engine thread owning HAL listeners, Output Groups, active taps, and watchdog.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -7,16 +7,21 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, select, tick};
-use sound_mix_dsp::VuReading;
+use sound_mix_dsp::{EQ_BAND_COUNT, VuReading, find_eq_preset, sanitize_band_db};
 use sound_mix_hal::{
-    AudioAppInfo, AudioDeviceInfo, CallDuckingGuard, DeviceKind, HalEvent, HalListenerGuard,
-    ProcessTapSession, default_device_uid, get_alert_volume, get_device_mute, get_device_volume,
-    list_audio_apps, list_devices, set_alert_volume, set_default_device_by_uid, set_device_mute,
+    AudioAppInfo, AudioDeviceInfo, CallDuckingGuard, DeviceKind, GROUP_UID_PREFIX, GroupOwnerLock,
+    HalEvent, HalListenerGuard, OutputGroupSession, ProcessTapSession, TransportKind,
+    default_device_uid, destroy_orphan_output_groups, get_alert_volume, get_device_mute,
+    get_device_volume, group_uid_for_id, is_soundmix_group_uid, list_audio_apps, list_devices,
+    select_group_members, set_alert_volume, set_default_device_by_uid, set_device_mute,
     set_device_volume,
 };
 use tracing::{debug, info, warn};
 
-use crate::config::{AppRule, SoundMixConfig, TapDecisionInput, should_tap_app};
+use crate::config::{
+    AppRule, OutputGroupConfig, SoundMixConfig, TapDecisionInput, allocate_unique_group_id,
+    should_tap_app,
+};
 
 /// Number of consecutive all-zero buffers (~2s at 48 kHz / 512 frames) across active
 /// playing taps indicating macOS denied System Audio Recording TCC permission.
@@ -33,11 +38,26 @@ pub struct AppMixerRow {
     pub vu: VuReading,
 }
 
+/// Live status of a user-defined Multi-Device Output Group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputGroupStatus {
+    pub id: String,
+    pub uid: String,
+    pub name: String,
+    pub configured_member_uids: Vec<String>,
+    pub active_member_uids: Vec<String>,
+    pub offline_member_uids: Vec<String>,
+    /// Live Bluetooth member names currently degraded to `<= 16 kHz` HFP mono.
+    pub bt_hfp_degraded_names: Vec<String>,
+    pub is_active: bool,
+}
+
 /// Immutable snapshot shared safely with the GPUI UI thread.
 #[derive(Debug, Clone, Default)]
 pub struct MixerSnapshot {
     pub revision: u64,
     pub devices: Vec<AudioDeviceInfo>,
+    pub output_groups: Vec<OutputGroupStatus>,
     pub default_output_uid: Option<String>,
     pub default_input_uid: Option<String>,
     pub default_system_uid: Option<String>,
@@ -88,8 +108,29 @@ pub enum EngineCommand {
         app_key: String,
         ignored: bool,
     },
+    SetAppEqEnabled {
+        app_key: String,
+        enabled: bool,
+    },
+    SetAppEqBand {
+        app_key: String,
+        band: usize,
+        gain_db: f32,
+    },
+    ApplyAppEqPreset {
+        app_key: String,
+        preset_id: String,
+    },
     ResetApp {
         app_key: String,
+    },
+    SaveOutputGroup {
+        /// `Some(id)` updates an existing group; `None` always creates a new unique group.
+        editing_id: Option<String>,
+        group: OutputGroupConfig,
+    },
+    DeleteOutputGroup {
+        group_id: String,
     },
     SetKeepVolumeDuringCalls(bool),
     SetAutoBypassCalls(bool),
@@ -173,7 +214,7 @@ impl AudioEngineHandle {
         }
     }
 
-    /// Gracefully shuts down the engine thread, stopping all taps and releasing duck holds.
+    /// Gracefully shuts down the engine thread, stopping all taps, groups, and duck holds.
     pub fn shutdown(&mut self) {
         let _ = self.cmd_tx.send(EngineCommand::Shutdown);
         if let Some(handle) = self.worker.take() {
@@ -235,12 +276,21 @@ struct EngineRunner {
     snapshot: Arc<RwLock<MixerSnapshot>>,
     on_change: Option<Arc<dyn Fn() + Send + Sync>>,
     duck_guard: CallDuckingGuard,
+    /// Exclusive ownership lock preventing a second instance from destroying live groups.
+    group_owner_lock: Option<GroupOwnerLock>,
+    /// Active public stacked Multi-Device Output Groups keyed by `group_id`.
+    groups: HashMap<String, OutputGroupSession>,
+    group_statuses: Vec<OutputGroupStatus>,
+    /// Requested group default retained across async Core Audio aggregate rebuild retries.
+    pending_default_output_uid: Option<String>,
+    pending_default_system_uid: Option<String>,
     taps: HashMap<String, ActiveTapEntry>,
     /// Persisted across tap recreations so a second stall cleanly fails open.
     stall_rebuilds: HashMap<String, u8>,
     failed_open: HashSet<String>,
     last_vu: HashMap<String, VuReading>,
     devices: Vec<AudioDeviceInfo>,
+    /// Fingerprints strictly for non-SoundMix hardware/virtual devices (prevents self-loops).
     device_fingerprints: HashMap<String, DeviceFingerprint>,
     apps: Vec<AudioAppInfo>,
     revision: u64,
@@ -273,6 +323,33 @@ impl EngineRunner {
         on_change: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
         let config = SoundMixConfig::load_from(&config_path);
+        let group_owner_lock =
+            GroupOwnerLock::try_acquire(&config_path.with_extension("groups.lock"));
+        let (pending_default_output_uid, pending_default_system_uid) = if let Some(ref lock) =
+            group_owner_lock
+        {
+            let orphan_default_out = default_device_uid(DeviceKind::Output)
+                .ok()
+                .filter(|u| is_soundmix_group_uid(u));
+            let orphan_default_sys = default_device_uid(DeviceKind::SystemAlert)
+                .ok()
+                .filter(|u| is_soundmix_group_uid(u));
+            let _ = destroy_orphan_output_groups(lock);
+            (
+                config
+                    .preferred_default_output_group_id
+                    .as_deref()
+                    .map(group_uid_for_id)
+                    .or(orphan_default_out),
+                orphan_default_sys,
+            )
+        } else {
+            warn!(
+                "Another SoundMix instance owns Output Groups; skipping orphan sweep and group publication"
+            );
+            (None, None)
+        };
+
         let duck_guard = CallDuckingGuard::new(config.keep_volume_during_calls);
         let (listener_guard, hal_rx) = Self::try_register_listeners();
 
@@ -283,6 +360,11 @@ impl EngineRunner {
             snapshot,
             on_change,
             duck_guard,
+            group_owner_lock,
+            groups: HashMap::new(),
+            group_statuses: Vec::new(),
+            pending_default_output_uid,
+            pending_default_system_uid,
             taps: HashMap::new(),
             stall_rebuilds: HashMap::new(),
             failed_open: HashSet::new(),
@@ -305,7 +387,6 @@ impl EngineRunner {
             Ok(guard) => (Some(guard), rx),
             Err(err) => {
                 warn!(error = %err, "Failed to register Core Audio HAL listeners; will retry on watchdog");
-                // Use `never()` so `select!` NEVER busy-spins on a disconnected receiver!
                 (None, crossbeam_channel::never())
             }
         }
@@ -344,10 +425,8 @@ impl EngineRunner {
                 recv(hal_rx) -> ev => {
                     if let Ok(event) = ev {
                         debug!(?event, "Received Core Audio HAL event");
-                        // Debounce rapid BT / Core Audio event bursts (120 ms).
                         pending_hal_reconcile = Some(Instant::now() + Duration::from_millis(120));
                     } else {
-                        // Listener dropped unexpectedly; park receiver until watchdog re-registers.
                         self.listener_guard = None;
                         self.hal_rx = crossbeam_channel::never();
                     }
@@ -365,9 +444,12 @@ impl EngineRunner {
             }
         }
 
-        // Clean tear-down: flush pending config, drop all taps, release AudioDeviceDuck holds.
+        // Clean tear-down: flush pending config, restore default output if it pointed to a
+        // SoundMix group, drop all taps, destroy output groups, release AudioDeviceDuck holds.
         self.flush_config();
         self.taps.clear();
+        self.restore_default_output_if_in_groups(None);
+        self.groups.clear();
         self.duck_guard.release_all();
         self.listener_guard = None;
     }
@@ -375,8 +457,25 @@ impl EngineRunner {
     fn handle_command(&mut self, cmd: EngineCommand) {
         match cmd {
             EngineCommand::SetDefaultDevice { kind, uid } => {
-                if let Err(err) = set_default_device_by_uid(kind, &uid) {
-                    warn!(?kind, %uid, error = %err, "Failed to set default device");
+                match set_default_device_by_uid(kind, &uid) {
+                    Ok(()) => match kind {
+                        DeviceKind::Output => {
+                            self.pending_default_output_uid = None;
+                            let next_pref = is_soundmix_group_uid(&uid)
+                                .then(|| uid.trim_start_matches(GROUP_UID_PREFIX).to_owned());
+                            if self.config.preferred_default_output_group_id != next_pref {
+                                self.config.preferred_default_output_group_id = next_pref;
+                                self.save_config_now();
+                            }
+                        }
+                        DeviceKind::SystemAlert => {
+                            self.pending_default_system_uid = None;
+                        }
+                        DeviceKind::Input => {}
+                    },
+                    Err(err) => {
+                        warn!(?kind, %uid, error = %err, "Failed to set default device");
+                    }
                 }
                 self.reconcile_all(true);
             }
@@ -470,6 +569,65 @@ impl EngineRunner {
                 self.reconcile_taps(&HashSet::new());
                 self.publish_snapshot();
             }
+            EngineCommand::SetAppEqEnabled { app_key, enabled } => {
+                self.failed_open.remove(&app_key);
+                self.stall_rebuilds.remove(&app_key);
+                self.permission_suspected_denied = false;
+                let rule = self.config.apps.entry(app_key.clone()).or_default();
+                rule.eq_enabled = enabled;
+                if let Some(entry) = self.taps.get(&app_key) {
+                    entry.session.set_eq_enabled(enabled);
+                }
+                self.save_config_now();
+                self.reconcile_taps(&HashSet::new());
+                self.publish_snapshot();
+            }
+            EngineCommand::SetAppEqBand {
+                app_key,
+                band,
+                gain_db,
+            } => {
+                if band >= EQ_BAND_COUNT {
+                    return;
+                }
+                self.failed_open.remove(&app_key);
+                self.stall_rebuilds.remove(&app_key);
+                self.permission_suspected_denied = false;
+                let clean = sanitize_band_db(gain_db);
+                let rule = self.config.apps.entry(app_key.clone()).or_default();
+                rule.eq_bands_db[band] = clean;
+                rule.eq_preset = None;
+                // Adjusting a band automatically enables EQ so users hear changes immediately.
+                if clean.abs() > 0.05 {
+                    rule.eq_enabled = true;
+                }
+                let (eq_en, eq_bands) = (rule.eq_enabled, rule.eq_bands_db);
+                if let Some(entry) = self.taps.get(&app_key) {
+                    entry.session.set_eq(eq_en, &eq_bands);
+                }
+                self.mark_config_dirty();
+                self.reconcile_taps(&HashSet::new());
+                self.publish_snapshot();
+            }
+            EngineCommand::ApplyAppEqPreset { app_key, preset_id } => {
+                let Some(preset) = find_eq_preset(&preset_id) else {
+                    return;
+                };
+                self.failed_open.remove(&app_key);
+                self.stall_rebuilds.remove(&app_key);
+                self.permission_suspected_denied = false;
+                let rule = self.config.apps.entry(app_key.clone()).or_default();
+                rule.eq_bands_db = preset.gains_db;
+                rule.eq_preset = Some(preset.id.to_owned());
+                rule.eq_enabled = preset.id != "flat";
+                let (eq_en, eq_bands) = (rule.eq_enabled, rule.eq_bands_db);
+                if let Some(entry) = self.taps.get(&app_key) {
+                    entry.session.set_eq(eq_en, &eq_bands);
+                }
+                self.save_config_now();
+                self.reconcile_taps(&HashSet::new());
+                self.publish_snapshot();
+            }
             EngineCommand::ResetApp { app_key } => {
                 self.failed_open.remove(&app_key);
                 self.stall_rebuilds.remove(&app_key);
@@ -478,6 +636,56 @@ impl EngineRunner {
                 self.save_config_now();
                 self.reconcile_taps(&HashSet::new());
                 self.publish_snapshot();
+            }
+            EngineCommand::SaveOutputGroup {
+                editing_id,
+                mut group,
+            } => {
+                group.sanitize();
+                if let Some(target_id) = editing_id {
+                    group.id = target_id;
+                    if let Some(existing) = self
+                        .config
+                        .output_groups
+                        .iter_mut()
+                        .find(|g| g.id == group.id)
+                    {
+                        *existing = group;
+                    } else {
+                        group.id =
+                            allocate_unique_group_id(&self.config.output_groups, &group.name);
+                        self.config.output_groups.push(group);
+                    }
+                } else {
+                    group.id = allocate_unique_group_id(&self.config.output_groups, &group.name);
+                    self.config.output_groups.push(group);
+                }
+                self.save_config_now();
+                self.reconcile_all(true);
+            }
+            EngineCommand::DeleteOutputGroup { group_id } => {
+                let deleted_uid = group_uid_for_id(&group_id);
+                self.config.output_groups.retain(|g| g.id != group_id);
+                if self.config.preferred_default_output_group_id.as_deref()
+                    == Some(group_id.as_str())
+                {
+                    self.config.preferred_default_output_group_id = None;
+                }
+                if self.pending_default_output_uid.as_deref() == Some(deleted_uid.as_str()) {
+                    self.pending_default_output_uid = None;
+                }
+                if self.pending_default_system_uid.as_deref() == Some(deleted_uid.as_str()) {
+                    self.pending_default_system_uid = None;
+                }
+                for rule in self.config.apps.values_mut() {
+                    if rule.output_uid.as_deref() == Some(deleted_uid.as_str()) {
+                        rule.output_uid = None;
+                    }
+                }
+                self.restore_default_output_if_in_groups(Some(&deleted_uid));
+                self.groups.remove(&group_id);
+                self.save_config_now();
+                self.reconcile_all(true);
             }
             EngineCommand::SetKeepVolumeDuringCalls(enabled) => {
                 self.config.keep_volume_during_calls = enabled;
@@ -497,7 +705,6 @@ impl EngineRunner {
                 self.flush_config();
             }
             EngineCommand::RefreshNow => {
-                // Passive refresh: preserve watchdog fail-open and stall retry budgets.
                 self.reconcile_all(true);
             }
             EngineCommand::RetryFailedTaps => {
@@ -533,17 +740,61 @@ impl EngineRunner {
             .collect()
     }
 
-    /// Refreshes non-SoundMix devices and returns the exact set of output UIDs whose
-    /// `object_id`, sample rate, liveness, or channel count actually changed (preventing
-    /// self-triggering rebuild loops when our own private aggregates appear/disappear).
+    /// If the macOS default output or alert device currently points to a SoundMix Output Group
+    /// that is being deleted, emptied, or shut down, restores the group's own first live member
+    /// (clock master) first so audio stays on the user's active headphones/DAC instead of jumping
+    /// unexpectedly to laptop speakers, falling back to Built-In Speakers only if no group member is live.
+    fn restore_default_output_if_in_groups(&self, only_uid: Option<&str>) {
+        let matches_target = |uid: &str| match only_uid {
+            Some(target) => uid == target,
+            None => is_soundmix_group_uid(uid),
+        };
+        let global_fallback = self
+            .devices
+            .iter()
+            .find(|d| d.is_eligible_group_member() && d.transport == TransportKind::BuiltIn)
+            .or_else(|| self.devices.iter().find(|d| d.is_eligible_group_member()))
+            .map(|d| d.uid.clone());
+
+        for kind in [DeviceKind::Output, DeviceKind::SystemAlert] {
+            if let Ok(cur) = default_device_uid(kind)
+                && matches_target(&cur)
+            {
+                let group_member_fallback = self
+                    .groups
+                    .values()
+                    .find(|g| g.uid() == cur)
+                    .and_then(|g| {
+                        g.active_member_uids().iter().find(|u| {
+                            self.devices
+                                .iter()
+                                .any(|d| &d.uid == *u && d.is_eligible_group_member())
+                        })
+                    })
+                    .cloned();
+                if let Some(target_uid) = group_member_fallback.or_else(|| global_fallback.clone())
+                {
+                    let _ = set_default_device_by_uid(kind, &target_uid);
+                }
+            }
+        }
+    }
+
+    /// Refreshes devices and returns `(devices_changed, changed_hw_uids)`.
+    ///
+    /// Ignores SoundMix's own Output Groups when diffing `device_fingerprints` so creating or
+    /// rebuilding a group NEVER self-triggers a `HW_DEVICES` rebuild loop.
     fn refresh_devices_and_diff(&mut self) -> (bool, HashSet<String>) {
-        let mut changed_uids = HashSet::new();
+        let mut changed_hw_uids = HashSet::new();
         let Ok(devs) = list_devices() else {
-            return (false, changed_uids);
+            return (false, changed_hw_uids);
         };
 
         let mut next_fps = HashMap::with_capacity(devs.len());
         for d in &devs {
+            if d.is_soundmix_group() {
+                continue;
+            }
             let fp = DeviceFingerprint {
                 object_id: d.object_id,
                 sample_rate_hz: d.sample_rate.round() as u32,
@@ -558,24 +809,175 @@ impl EngineRunner {
                         device = %d.name,
                         old_sr = prev.sample_rate_hz,
                         new_sr = fp.sample_rate_hz,
-                        "Detected device sample rate shift; rebuilding taps on this output"
+                        "Detected device sample rate shift; rebuilding affected taps/groups"
                     );
                 }
-                changed_uids.insert(d.uid.clone());
+                changed_hw_uids.insert(d.uid.clone());
             }
             next_fps.insert(d.uid.clone(), fp);
         }
-        // Any previously known UID that vanished also counts as changed.
         for old_uid in self.device_fingerprints.keys() {
             if !next_fps.contains_key(old_uid) {
-                changed_uids.insert(old_uid.clone());
+                changed_hw_uids.insert(old_uid.clone());
             }
         }
 
         let devices_changed = devs != self.devices;
         self.device_fingerprints = next_fps;
         self.devices = devs;
-        (devices_changed, changed_uids)
+        (devices_changed, changed_hw_uids)
+    }
+
+    /// Reconciles public stacked Multi-Device Output Groups against live hardware devices.
+    /// Automatically evicts offline members without faulting `coreaudiod`.
+    /// Returns `true` if group sessions or statuses changed.
+    fn reconcile_groups(&mut self, changed_hw_uids: &HashSet<String>) -> bool {
+        if self.group_owner_lock.is_none() {
+            return false;
+        }
+        let configured_ids: HashSet<&str> = self
+            .config
+            .output_groups
+            .iter()
+            .map(|g| g.id.as_str())
+            .collect();
+
+        let prev_len = self.groups.len();
+        self.groups
+            .retain(|id, _| configured_ids.contains(id.as_str()));
+        let mut topology_changed = self.groups.len() != prev_len;
+
+        let mut next_statuses = Vec::with_capacity(self.config.output_groups.len());
+
+        for gcfg in &self.config.output_groups {
+            let plan = select_group_members(&self.devices, &gcfg.member_uids);
+            let group_uid = group_uid_for_id(&gcfg.id);
+
+            if plan.live_ordered_uids.is_empty() {
+                if self.groups.contains_key(&gcfg.id) {
+                    self.restore_default_output_if_in_groups(Some(&group_uid));
+                    self.groups.remove(&gcfg.id);
+                    topology_changed = true;
+                }
+                next_statuses.push(OutputGroupStatus {
+                    id: gcfg.id.clone(),
+                    uid: group_uid,
+                    name: gcfg.name.clone(),
+                    configured_member_uids: gcfg.member_uids.clone(),
+                    active_member_uids: Vec::new(),
+                    offline_member_uids: plan.offline_uids,
+                    bt_hfp_degraded_names: plan.bt_hfp_degraded_names,
+                    is_active: false,
+                });
+                continue;
+            }
+
+            let needs_rebuild = match self.groups.get(&gcfg.id) {
+                None => true,
+                Some(session) => {
+                    session.name() != gcfg.name
+                        || session.active_member_uids() != plan.live_ordered_uids.as_slice()
+                        || session
+                            .active_member_uids()
+                            .iter()
+                            .any(|u| changed_hw_uids.contains(u))
+                }
+            };
+
+            if needs_rebuild {
+                let was_default_out = default_device_uid(DeviceKind::Output).ok().as_deref()
+                    == Some(group_uid.as_str());
+                let was_default_sys = default_device_uid(DeviceKind::SystemAlert).ok().as_deref()
+                    == Some(group_uid.as_str());
+                if was_default_out {
+                    self.pending_default_output_uid = Some(group_uid.clone());
+                }
+                if was_default_sys {
+                    self.pending_default_system_uid = Some(group_uid.clone());
+                }
+
+                self.groups.remove(&gcfg.id);
+                match OutputGroupSession::create(
+                    gcfg.id.clone(),
+                    gcfg.name.clone(),
+                    plan.live_ordered_uids.clone(),
+                ) {
+                    Ok(session) => {
+                        self.groups.insert(gcfg.id.clone(), session);
+                        topology_changed = true;
+                    }
+                    Err(err) => {
+                        warn!(group = %gcfg.name, error = %err, "Failed to create OutputGroupSession; will retry");
+                        if was_default_out || was_default_sys {
+                            self.restore_default_output_if_in_groups(Some(&group_uid));
+                        }
+                    }
+                }
+            }
+
+            let active = self.groups.get(&gcfg.id);
+            next_statuses.push(OutputGroupStatus {
+                id: gcfg.id.clone(),
+                uid: group_uid,
+                name: gcfg.name.clone(),
+                configured_member_uids: gcfg.member_uids.clone(),
+                active_member_uids: active
+                    .map(|s| s.active_member_uids().to_vec())
+                    .unwrap_or_default(),
+                offline_member_uids: plan.offline_uids,
+                bt_hfp_degraded_names: plan.bt_hfp_degraded_names,
+                is_active: active.is_some(),
+            });
+        }
+
+        // Apply any pending default-output / default-alert group restoration once the group is live.
+        if let Some(ref want_out) = self.pending_default_output_uid.clone()
+            && self.groups.values().any(|g| g.uid() == want_out)
+            && set_default_device_by_uid(DeviceKind::Output, want_out).is_ok()
+        {
+            self.pending_default_output_uid = None;
+            topology_changed = true;
+        }
+        if let Some(ref want_sys) = self.pending_default_system_uid.clone()
+            && self.groups.values().any(|g| g.uid() == want_sys)
+            && set_default_device_by_uid(DeviceKind::SystemAlert, want_sys).is_ok()
+        {
+            self.pending_default_system_uid = None;
+            topology_changed = true;
+        }
+
+        // Sync persisted default-group preference with confirmed external default changes
+        // (e.g. `sound-mix -o Speakers` or macOS Sound Settings) when no rebuild restore is pending.
+        if self.pending_default_output_uid.is_none()
+            && let Ok(live_out) = default_device_uid(DeviceKind::Output)
+        {
+            if is_soundmix_group_uid(&live_out) {
+                let live_id = live_out.trim_start_matches(GROUP_UID_PREFIX).to_owned();
+                if self.groups.contains_key(&live_id)
+                    && self.config.preferred_default_output_group_id.as_deref()
+                        != Some(live_id.as_str())
+                {
+                    self.config.preferred_default_output_group_id = Some(live_id);
+                    self.save_config_now();
+                }
+            } else if let Some(ref pref_id) = self.config.preferred_default_output_group_id
+                && self.groups.contains_key(pref_id)
+            {
+                // The preferred group is live, yet macOS default output is now a different
+                // device -> user/CLI explicitly switched away, so stop restoring the group on relaunch.
+                self.config.preferred_default_output_group_id = None;
+                self.save_config_now();
+            }
+        }
+
+        // Immediately refresh device list when group aggregates changed so snapshots stay current.
+        if topology_changed && let Ok(devs) = list_devices() {
+            self.devices = devs;
+        }
+
+        let statuses_changed = next_statuses != self.group_statuses;
+        self.group_statuses = next_statuses;
+        topology_changed || statuses_changed
     }
 
     fn sync_object_listeners(&mut self) {
@@ -593,14 +995,19 @@ impl EngineRunner {
         {
             watched_devs.push(d.object_id);
         }
-        // Also watch every output device currently hosting an active tap.
+        // Watch every concrete hardware output hosting an active tap or active output group.
         for entry in self.taps.values() {
-            if let Some(d) = self
-                .devices
-                .iter()
-                .find(|d| d.uid == entry.session.output_uid())
-            {
-                watched_devs.push(d.object_id);
+            for hw_uid in entry.session.hw_output_uids() {
+                if let Some(d) = self.devices.iter().find(|d| d.uid == *hw_uid) {
+                    watched_devs.push(d.object_id);
+                }
+            }
+        }
+        for group in self.groups.values() {
+            for hw_uid in group.active_member_uids() {
+                if let Some(d) = self.devices.iter().find(|d| d.uid == *hw_uid) {
+                    watched_devs.push(d.object_id);
+                }
             }
         }
         let watched_procs: Vec<u32> = self
@@ -613,7 +1020,8 @@ impl EngineRunner {
     }
 
     fn reconcile_all(&mut self, force_publish: bool) {
-        let (devices_changed, changed_output_uids) = self.refresh_devices_and_diff();
+        let (devices_changed, changed_hw_uids) = self.refresh_devices_and_diff();
+        let groups_changed = self.reconcile_groups(&changed_hw_uids);
 
         let mut apps_changed = false;
         if let Ok(apps) = list_audio_apps() {
@@ -628,20 +1036,48 @@ impl EngineRunner {
         let output_ids = self.live_output_device_ids();
         self.duck_guard.sync_output_devices(&output_ids);
 
-        let taps_changed = self.reconcile_taps(&changed_output_uids);
+        let taps_changed = self.reconcile_taps(&changed_hw_uids);
         self.sync_object_listeners();
 
-        if force_publish || devices_changed || apps_changed || taps_changed {
-            self.publish_snapshot();
-        } else {
-            // Even when topology stayed identical, hardware volume/mute may have changed externally.
+        let hw_changed = Self::current_hw_controls() != self.last_hw_controls;
+        if force_publish
+            || devices_changed
+            || groups_changed
+            || apps_changed
+            || taps_changed
+            || hw_changed
+        {
             self.publish_snapshot();
         }
     }
 
-    /// Reconciles active taps against current apps, rules, and changed output UIDs.
-    /// Returns `true` if tap membership changed.
-    fn reconcile_taps(&mut self, changed_output_uids: &HashSet<String>) -> bool {
+    /// Resolves a logical output target UID (hardware device OR SoundMix Output Group)
+    /// into concrete live hardware sub-device UIDs suitable for `ProcessTapSession`.
+    fn resolve_tap_hw_outputs(
+        &self,
+        logical_uid: &str,
+        live_output_uids: &HashSet<&str>,
+    ) -> Vec<String> {
+        if is_soundmix_group_uid(logical_uid) {
+            if let Some(session) = self.groups.values().find(|g| g.uid() == logical_uid) {
+                return session
+                    .active_member_uids()
+                    .iter()
+                    .filter(|u| live_output_uids.contains(u.as_str()))
+                    .cloned()
+                    .collect();
+            }
+            return Vec::new();
+        }
+        if live_output_uids.contains(logical_uid) {
+            vec![logical_uid.to_owned()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Reconciles active taps against current apps, rules, and changed hardware UIDs.
+    fn reconcile_taps(&mut self, changed_hw_uids: &HashSet<String>) -> bool {
         let default_out_uid = default_device_uid(DeviceKind::Output).ok();
         let live_output_uids: HashSet<&str> = self
             .devices
@@ -683,32 +1119,45 @@ impl EngineRunner {
             let target_uid = rule
                 .output_uid
                 .as_deref()
-                .filter(|uid| live_output_uids.contains(uid))
+                .filter(|uid| {
+                    !self
+                        .resolve_tap_hw_outputs(uid, &live_output_uids)
+                        .is_empty()
+                })
                 .or(default_out_uid.as_deref());
 
             let Some(target_uid) = target_uid else {
                 self.taps.remove(&app.app_key);
                 continue;
             };
+            let hw_uids = self.resolve_tap_hw_outputs(target_uid, &live_output_uids);
+            if hw_uids.is_empty() {
+                self.taps.remove(&app.app_key);
+                continue;
+            }
 
             let needs_rebuild = match self.taps.get(&app.app_key) {
                 None => true,
                 Some(entry) => {
-                    let cur_out = entry.session.output_uid();
-                    cur_out != target_uid
-                        || !live_output_uids.contains(cur_out)
-                        || changed_output_uids.contains(cur_out)
+                    entry.session.output_uid() != target_uid
+                        || entry.session.hw_output_uids() != hw_uids.as_slice()
+                        || entry.session.hw_output_uids().iter().any(|u| {
+                            !live_output_uids.contains(u.as_str()) || changed_hw_uids.contains(u)
+                        })
                 }
             };
 
             if needs_rebuild {
                 self.taps.remove(&app.app_key);
-                match ProcessTapSession::start(
+                match ProcessTapSession::start_with_eq(
                     app.app_key.clone(),
                     app.process_obj_ids.clone(),
                     target_uid.to_owned(),
+                    hw_uids,
                     rule.volume,
                     rule.muted,
+                    rule.eq_enabled,
+                    &rule.eq_bands_db,
                 ) {
                     Ok(session) => {
                         self.taps.insert(
@@ -727,6 +1176,7 @@ impl EngineRunner {
                 }
             } else if let Some(entry) = self.taps.get_mut(&app.app_key) {
                 entry.session.set_gain_and_mute(rule.volume, rule.muted);
+                entry.session.set_eq(rule.eq_enabled, &rule.eq_bands_db);
                 if entry.session.process_obj_ids() != app.process_obj_ids.as_slice()
                     && let Err(err) = entry.session.update_processes(app.process_obj_ids.clone())
                 {
@@ -741,7 +1191,6 @@ impl EngineRunner {
     }
 
     fn watchdog_step(&mut self) {
-        // Retry HAL listener registration if it previously failed (e.g. during coreaudiod restart).
         if self.listener_guard.is_none() {
             let (guard, rx) = Self::try_register_listeners();
             if guard.is_some() {
@@ -752,8 +1201,8 @@ impl EngineRunner {
             }
         }
 
-        // Refresh BOTH devices (catching in-place BT sample-rate shifts) and processes.
-        let (devices_changed, changed_output_uids) = self.refresh_devices_and_diff();
+        let (devices_changed, changed_hw_uids) = self.refresh_devices_and_diff();
+        let groups_changed = self.reconcile_groups(&changed_hw_uids);
         let mut apps_changed = false;
         if let Ok(apps) = list_audio_apps() {
             let live_keys: HashSet<&str> = apps.iter().map(|a| a.app_key.as_str()).collect();
@@ -793,7 +1242,6 @@ impl EngineRunner {
                 if zeros >= ZERO_BUFFERS_TCC_THRESHOLD {
                     sustained_zero_taps.push(app_key.clone());
                 } else if hb > 0 {
-                    // Real non-zero audio received -> TCC permission is definitely granted!
                     self.ever_heard_nonzero_audio = true;
                     self.permission_suspected_denied = false;
                 }
@@ -823,10 +1271,7 @@ impl EngineRunner {
             }
         }
 
-        // Only suspect TCC denial when we have NEVER observed non-zero audio yet in this
-        // process AND every active audible tap is receiving pure zeroes — then fail open
-        // immediately so audio isn't left muted in silence.
-        let mut state_changed = devices_changed || apps_changed;
+        let mut state_changed = devices_changed || groups_changed || apps_changed;
         if !self.ever_heard_nonzero_audio
             && active_audible_taps > 0
             && sustained_zero_taps.len() == active_audible_taps
@@ -856,7 +1301,7 @@ impl EngineRunner {
             state_changed = true;
         }
 
-        let taps_changed = self.reconcile_taps(&changed_output_uids);
+        let taps_changed = self.reconcile_taps(&changed_hw_uids);
         self.sync_object_listeners();
 
         let hw_changed = Self::current_hw_controls() != self.last_hw_controls;
@@ -971,6 +1416,7 @@ impl EngineRunner {
         let next = MixerSnapshot {
             revision: self.revision,
             devices: self.devices.clone(),
+            output_groups: self.group_statuses.clone(),
             default_output_uid,
             default_input_uid,
             default_system_uid,

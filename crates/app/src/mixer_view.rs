@@ -5,26 +5,36 @@
 //! - No animations or timers run while the popover is hidden (`0 FPS` idle).
 //! - VU meters poll at ~15 Hz ONLY while the popover is visible and at least one
 //!   app has an active Process Tap.
+//! - Per-app 10-band EQ sliders are created lazily ONLY for the currently expanded app.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, div, px,
+    App, AppContext as _, Context, Entity, Image, ImageFormat, InteractiveElement as _,
+    IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, img, px,
 };
-use sound_mix_engine::{AppMixerRow, EngineClient, EngineCommand, MixerSnapshot};
+use sound_mix_dsp::{EQ_BAND_COUNT, EQ_LABELS, EQ_MAX_DB, EQ_MIN_DB, EQ_PRESETS};
+use sound_mix_engine::{
+    AppMixerRow, EngineClient, EngineCommand, MixerSnapshot, OutputGroupConfig, OutputGroupStatus,
+};
 use sound_mix_hal::{AudioDeviceInfo, DeviceKind};
 
+use crate::login_item::{is_launch_at_login_enabled, set_launch_at_login};
 use crate::macos_tray::{
-    SystemPane, configure_popover_window, hide_popover_window, open_system_pane,
+    SystemPane, configure_popover_window, hide_popover_window, load_app_icon_png, open_system_pane,
 };
+
+const MAX_CACHED_ICONS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum OpenPicker {
@@ -40,6 +50,23 @@ struct AppSliderEntry {
     last_synced: f32,
 }
 
+struct EqBandSliderEntry {
+    slider: Entity<SliderState>,
+    _sub: Subscription,
+    last_synced: f32,
+}
+
+struct EqDrawerState {
+    app_key: String,
+    bands: [EqBandSliderEntry; EQ_BAND_COUNT],
+}
+
+struct GroupEditorState {
+    /// Existing group ID when editing, or `None` when creating a new group.
+    editing_id: Option<String>,
+    selected_uids: Vec<String>,
+}
+
 /// Root view inside the SoundMix menu bar popover window.
 pub struct SoundMixView {
     engine: EngineClient,
@@ -49,6 +76,10 @@ pub struct SoundMixView {
     show_settings: bool,
     show_daemons: bool,
     open_picker: Option<OpenPicker>,
+
+    // Launch at Login state
+    launch_at_login: bool,
+    login_item_error: Option<String>,
 
     // System sliders
     out_slider: Entity<SliderState>,
@@ -60,8 +91,17 @@ pub struct SoundMixView {
 
     // Per-app slider entities keyed by `app_key`
     app_sliders: HashMap<String, AppSliderEntry>,
+    /// Lazy 10-band EQ sliders allocated ONLY for the currently expanded app.
+    eq_drawer: Option<EqDrawerState>,
     /// Tracks which slider is actively being dragged so lagging engine snapshots never jitter the thumb.
     dragging_slider: Option<String>,
+
+    // Native macOS app icons cached lazily by `.app` bundle path
+    app_icons: HashMap<PathBuf, Option<Arc<Image>>>,
+
+    // Multi-Device Output Group editor state inside Settings
+    group_editor: Option<GroupEditorState>,
+    group_name_input: Entity<InputState>,
 
     _subs: Vec<Subscription>,
     meter_task: Option<Task<()>>,
@@ -101,6 +141,8 @@ impl SoundMixView {
                 .default_value(init_alert)
                 .step(1.0)
         });
+        let group_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Desk + Headphones"));
 
         let mut subs = Vec::new();
 
@@ -177,7 +219,6 @@ impl SoundMixView {
             }
         }));
 
-        // Keep Light / Dark mode synced live when macOS appearance toggles (unless `--theme` forced).
         if sync_system_theme {
             subs.push(cx.observe_window_appearance(window, |_this, window, cx| {
                 gpui_kit::component::Theme::sync_system_appearance(Some(window), cx);
@@ -192,6 +233,8 @@ impl SoundMixView {
             show_settings: false,
             show_daemons: false,
             open_picker: None,
+            launch_at_login: is_launch_at_login_enabled(),
+            login_item_error: None,
             out_slider,
             in_slider,
             alert_slider,
@@ -199,11 +242,16 @@ impl SoundMixView {
             last_in_vol: init_in,
             last_alert_vol: init_alert,
             app_sliders: HashMap::new(),
+            eq_drawer: None,
             dragging_slider: None,
+            app_icons: HashMap::new(),
+            group_editor: None,
+            group_name_input,
             _subs: subs,
             meter_task: None,
         };
         view.sync_app_sliders(window, cx);
+        view.cache_visible_app_icons();
         if initially_visible {
             view.start_meter_loop(cx);
         }
@@ -221,6 +269,7 @@ impl SoundMixView {
     pub fn set_visible(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.visible = visible;
         if visible {
+            self.launch_at_login = is_launch_at_login_enabled();
             self.engine.send(EngineCommand::RefreshNow);
             self.sync_from_engine(window, cx);
             self.start_meter_loop(cx);
@@ -270,11 +319,34 @@ impl SoundMixView {
 
         self.snapshot = next;
         self.sync_app_sliders(window, cx);
+        self.sync_eq_sliders(window, cx);
+        self.cache_visible_app_icons();
         cx.notify();
     }
 
+    fn cache_visible_app_icons(&mut self) {
+        if self.app_icons.len() > MAX_CACHED_ICONS {
+            let live_paths: HashSet<&PathBuf> = self
+                .snapshot
+                .apps
+                .iter()
+                .filter_map(|a| a.info.bundle_path.as_ref())
+                .collect();
+            self.app_icons.retain(|p, _| live_paths.contains(p));
+        }
+        for row in &self.snapshot.apps {
+            if let Some(ref path) = row.info.bundle_path
+                && !self.app_icons.contains_key(path)
+            {
+                let loaded = load_app_icon_png(path)
+                    .map(|bytes| Arc::new(Image::from_bytes(ImageFormat::Png, bytes)));
+                self.app_icons.insert(path.clone(), loaded);
+            }
+        }
+    }
+
     fn sync_app_sliders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let live_keys: std::collections::HashSet<&str> = self
+        let live_keys: HashSet<&str> = self
             .snapshot
             .apps
             .iter()
@@ -283,9 +355,10 @@ impl SoundMixView {
         self.app_sliders
             .retain(|k, _| live_keys.contains(k.as_str()));
 
-        // Clear drag guard if the dragged app slider was unmounted (e.g. entered call bypass or ignored).
+        // Clear drag guard if the dragged app slider was unmounted (e.g. call bypass or ignored).
         if let Some(ref drag_key) = self.dragging_slider
             && !drag_key.starts_with("__sys_")
+            && !drag_key.starts_with("__eq_")
         {
             let still_mountable =
                 self.snapshot.apps.iter().any(|a| {
@@ -348,6 +421,114 @@ impl SoundMixView {
         }
     }
 
+    fn toggle_eq_drawer(&mut self, app_key: &str, cx: &mut Context<Self>) {
+        if self
+            .eq_drawer
+            .as_ref()
+            .is_some_and(|d| d.app_key == app_key)
+        {
+            self.eq_drawer = None;
+            if self
+                .dragging_slider
+                .as_deref()
+                .is_some_and(|k| k.starts_with("__eq_"))
+            {
+                self.dragging_slider = None;
+                self.engine.send(EngineCommand::FlushConfig);
+            }
+            cx.notify();
+            return;
+        }
+
+        let initial_bands = self
+            .snapshot
+            .apps
+            .iter()
+            .find(|a| a.info.app_key == app_key)
+            .map_or([0.0; EQ_BAND_COUNT], |a| a.rule.eq_bands_db);
+
+        let key_owned = app_key.to_owned();
+        let bands = std::array::from_fn(|band_idx| {
+            let init_db = initial_bands[band_idx].clamp(EQ_MIN_DB, EQ_MAX_DB);
+            let slider = cx.new(|_| {
+                SliderState::new()
+                    .min(EQ_MIN_DB)
+                    .max(EQ_MAX_DB)
+                    .default_value(init_db)
+                    .step(0.5)
+            });
+            let drag_tag = format!("__eq_{band_idx}__");
+            let app_k = key_owned.clone();
+            let sub = cx.subscribe(&slider, move |this, _, ev: &SliderEvent, _| match ev {
+                SliderEvent::Change(val) => {
+                    this.dragging_slider = Some(drag_tag.clone());
+                    let db = val.start().clamp(EQ_MIN_DB, EQ_MAX_DB);
+                    if let Some(ref mut drawer) = this.eq_drawer
+                        && drawer.app_key == app_k
+                    {
+                        drawer.bands[band_idx].last_synced = db;
+                    }
+                    this.engine.send(EngineCommand::SetAppEqBand {
+                        app_key: app_k.clone(),
+                        band: band_idx,
+                        gain_db: db,
+                    });
+                }
+                SliderEvent::Release(_) => {
+                    if this.dragging_slider.as_deref() == Some(drag_tag.as_str()) {
+                        this.dragging_slider = None;
+                    }
+                    this.engine.send(EngineCommand::FlushConfig);
+                }
+            });
+            EqBandSliderEntry {
+                slider,
+                _sub: sub,
+                last_synced: init_db,
+            }
+        });
+
+        self.eq_drawer = Some(EqDrawerState {
+            app_key: key_owned,
+            bands,
+        });
+        cx.notify();
+    }
+
+    fn sync_eq_sliders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ref mut drawer) = self.eq_drawer else {
+            return;
+        };
+        let Some(row) =
+            self.snapshot.apps.iter().find(|a| {
+                a.info.app_key == drawer.app_key && !a.rule.ignored && !a.bypassed_for_call
+            })
+        else {
+            self.eq_drawer = None;
+            if self
+                .dragging_slider
+                .as_deref()
+                .is_some_and(|k| k.starts_with("__eq_"))
+            {
+                self.dragging_slider = None;
+                self.engine.send(EngineCommand::FlushConfig);
+            }
+            return;
+        };
+
+        for (i, band) in drawer.bands.iter_mut().enumerate() {
+            let drag_tag = format!("__eq_{i}__");
+            let next_db = row.rule.eq_bands_db[i].clamp(EQ_MIN_DB, EQ_MAX_DB);
+            if self.dragging_slider.as_deref() != Some(drag_tag.as_str())
+                && (next_db - band.last_synced).abs() >= 0.25
+            {
+                band.last_synced = next_db;
+                band.slider
+                    .update(cx, |s, cx| s.set_value(next_db, window, cx));
+            }
+        }
+    }
+
     fn start_meter_loop(&mut self, cx: &mut Context<Self>) {
         if self.meter_task.is_some() {
             return;
@@ -364,8 +545,6 @@ impl SoundMixView {
                             return false;
                         }
                         if this.snapshot.apps.iter().any(|a| a.is_tapped) {
-                            // Engine publishes a new snapshot only if VU changed,
-                            // which routes through `UiSignal::EngineChanged -> sync_from_engine`.
                             engine.send(EngineCommand::PollMeters);
                         }
                         true
@@ -388,6 +567,15 @@ impl SoundMixView {
             .devices
             .iter()
             .filter(|d| d.output_channels > 0)
+            .cloned()
+            .collect()
+    }
+
+    fn eligible_group_members(&self) -> Vec<AudioDeviceInfo> {
+        self.snapshot
+            .devices
+            .iter()
+            .filter(|d| d.is_eligible_group_member())
             .cloned()
             .collect()
     }
@@ -488,6 +676,7 @@ impl SoundMixView {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_settings = !this.show_settings;
                                 this.open_picker = None;
+                                this.group_editor = None;
                                 cx.notify();
                             })),
                     )
@@ -595,8 +784,15 @@ impl SoundMixView {
                 let is_sel = selected_uid == Some(dev.uid.as_str());
                 let uid = dev.uid.clone();
                 let pk = picker_clone.clone();
+                let extra_tag = if dev.is_soundmix_group() {
+                    " [Group]"
+                } else if dev.is_bluetooth() && dev.sample_rate <= 16_000.0 {
+                    " [BT 16kHz]"
+                } else {
+                    ""
+                };
                 let label = format!(
-                    "{} {} ({:.0} kHz)",
+                    "{} {} ({:.0} kHz){extra_tag}",
                     if is_sel { "●" } else { " " },
                     dev.name,
                     dev.sample_rate / 1000.0
@@ -903,6 +1099,176 @@ impl SoundMixView {
             )
     }
 
+    fn render_eq_drawer(
+        row_idx: usize,
+        row: &AppMixerRow,
+        drawer: &EqDrawerState,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let border = theme.border;
+        let bg = theme.background;
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let accent = theme.accent;
+        let accent_fg = theme.accent_foreground;
+
+        let app_key = row.info.app_key.clone();
+        let eq_enabled = row.rule.eq_enabled;
+        let active_preset = row.rule.eq_preset.as_deref();
+
+        let k_toggle = app_key.clone();
+        let k_flat = app_key.clone();
+
+        v_flex()
+            .mt_1()
+            .p_2()
+            .rounded_md()
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .gap_1p5()
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        Switch::new(("eq-toggle", row_idx))
+                            .small()
+                            .checked(eq_enabled)
+                            .label("10-Band EQ")
+                            .on_change(cx.listener(move |this, checked, _, _| {
+                                this.engine.send(EngineCommand::SetAppEqEnabled {
+                                    app_key: k_toggle.clone(),
+                                    enabled: *checked,
+                                });
+                            })),
+                    )
+                    .child(
+                        Button::new(("eq-flat", row_idx))
+                            .xsmall()
+                            .ghost()
+                            .label("Flat")
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                this.engine.send(EngineCommand::ApplyAppEqPreset {
+                                    app_key: k_flat.clone(),
+                                    preset_id: "flat".into(),
+                                });
+                            })),
+                    ),
+            )
+            // Built-in presets (excluding "flat" since the Flat reset button sits in the header above)
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .children(
+                        EQ_PRESETS
+                            .iter()
+                            .filter(|p| p.id != "flat")
+                            .enumerate()
+                            .map(|(p_idx, preset)| {
+                                let is_selected = active_preset == Some(preset.id);
+                                let k_p = app_key.clone();
+                                let pid = preset.id.to_owned();
+                                div()
+                                    .id(("eq-preset", row_idx * 16 + p_idx))
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .border_1()
+                                    .border_color(if is_selected { accent } else { border })
+                                    .when(is_selected, |d| d.bg(accent).text_color(accent_fg))
+                                    .when(!is_selected, |d| d.text_color(fg))
+                                    .child(compact_preset_label(preset.id, preset.name))
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        this.engine.send(EngineCommand::ApplyAppEqPreset {
+                                            app_key: k_p.clone(),
+                                            preset_id: pid.clone(),
+                                        });
+                                    }))
+                            }),
+                    ),
+            )
+            // 10 vertical band sliders
+            .child(
+                h_flex()
+                    .items_end()
+                    .justify_between()
+                    .gap_0p5()
+                    .pt_1()
+                    .children(drawer.bands.iter().enumerate().map(|(b_idx, entry)| {
+                        let db_txt = format_eq_db(entry.last_synced);
+                        v_flex()
+                            .items_center()
+                            .flex_1()
+                            .gap_0p5()
+                            .child(div().text_xs().text_color(muted).child(db_txt))
+                            .child(
+                                div()
+                                    .w(px(22.0))
+                                    .h(px(74.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(Slider::new(&entry.slider).vertical().h(px(74.0))),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(EQ_LABELS[b_idx]),
+                            )
+                    })),
+            )
+    }
+
+    fn render_app_icon(&self, row: &AppMixerRow, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let cached = row
+            .info
+            .bundle_path
+            .as_ref()
+            .and_then(|p| self.app_icons.get(p))
+            .and_then(Clone::clone);
+
+        if let Some(icon) = cached {
+            div()
+                .w(px(20.0))
+                .h(px(20.0))
+                .flex_shrink_0()
+                .rounded_sm()
+                .overflow_hidden()
+                .child(img(icon).w(px(20.0)).h(px(20.0)))
+                .into_any_element()
+        } else {
+            let initial = row
+                .info
+                .display_name
+                .chars()
+                .next()
+                .map_or('?', |c| c.to_ascii_uppercase());
+            div()
+                .w(px(20.0))
+                .h(px(20.0))
+                .flex_shrink_0()
+                .rounded_sm()
+                .bg(theme.background)
+                .border_1()
+                .border_color(theme.border)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(theme.muted_foreground)
+                .child(initial.to_string())
+                .into_any_element()
+        }
+    }
+
     fn render_app_row(
         &self,
         idx: usize,
@@ -924,6 +1290,12 @@ impl SoundMixView {
         let ignored = row.rule.ignored;
         let pct = (row.rule.volume * 100.0).round();
         let is_boosted = pct > 100.5 && !muted;
+        let has_eq = row.rule.has_active_eq();
+        let eq_open = self
+            .eq_drawer
+            .as_ref()
+            .is_some_and(|d| d.app_key == app_key);
+
         let route_label = row
             .rule
             .output_uid
@@ -942,6 +1314,12 @@ impl SoundMixView {
             )
             .into_any_element()
         });
+        let eq_drawer_el = self
+            .eq_drawer
+            .as_ref()
+            .filter(|d| d.app_key == app_key)
+            .map(|d| Self::render_eq_drawer(idx, row, d, cx).into_any_element());
+
         let peak = row.vu.mono_peak().clamp(0.0, 1.0);
         let meter_color = if peak > 0.85 {
             danger
@@ -971,6 +1349,7 @@ impl SoundMixView {
             .app_sliders
             .get(&app_key)
             .map(|e| Slider::new(&e.slider));
+        let icon_el = self.render_app_icon(row, cx);
 
         v_flex()
             .id(("app-row", idx))
@@ -985,11 +1364,12 @@ impl SoundMixView {
                 h_flex()
                     .items_center()
                     .justify_between()
-                    .gap_2()
+                    .gap_1p5()
                     .child(
                         h_flex()
                             .items_center()
                             .gap_1p5()
+                            .child(icon_el)
                             .child(
                                 div()
                                     .text_xs()
@@ -1012,7 +1392,25 @@ impl SoundMixView {
                     .child(
                         h_flex()
                             .items_center()
-                            .gap_1()
+                            .gap_0p5()
+                            .when(!ignored && !row.bypassed_for_call, |el| {
+                                let k_eq = app_key.clone();
+                                el.child(
+                                    Button::new(("eq-app", idx))
+                                        .xsmall()
+                                        .ghost()
+                                        .label(if has_eq {
+                                            "EQ ●"
+                                        } else if eq_open {
+                                            "EQ ▴"
+                                        } else {
+                                            "EQ"
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_eq_drawer(&k_eq, cx);
+                                        })),
+                                )
+                            })
                             .when(row.rule.is_modified() || ignored, |el| {
                                 let k = app_key.clone();
                                 el.child(
@@ -1072,7 +1470,6 @@ impl SoundMixView {
                                 .child(format!("{pct:.0}%")),
                         ),
                 )
-                // Thin VU meter (only active when tapped & popover visible)
                 .when(row.is_tapped, |el| {
                     el.child(
                         div()
@@ -1089,7 +1486,6 @@ impl SoundMixView {
                             ),
                     )
                 })
-                // Per-app output routing selector
                 .child(
                     h_flex()
                         .items_center()
@@ -1113,25 +1509,333 @@ impl SoundMixView {
                         ),
                 )
                 .children(picker_el)
+                .children(eq_drawer_el)
             })
     }
 
-    fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_output_group_row(
+        idx: usize,
+        group: &OutputGroupStatus,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme();
-        let keep_calls = self.snapshot.config.keep_volume_during_calls;
-        let auto_bypass = self.snapshot.config.auto_bypass_calls;
-        let show_daemons = self.show_daemons;
-        let active_taps = self.snapshot.apps.iter().filter(|a| a.is_tapped).count();
+        let border = theme.border;
+        let secondary = theme.secondary;
+        let bg = theme.background;
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let warning = theme.warning;
+
+        let live_n = group.active_member_uids.len();
+        let total_n = group.configured_member_uids.len();
+        let has_hfp = !group.bt_hfp_degraded_names.is_empty();
+        let status_txt = if group.is_active {
+            format!("{live_n}/{total_n} live")
+        } else {
+            "OFFLINE".to_owned()
+        };
+
+        let edit_group = group.clone();
+        let del_id = group.id.clone();
 
         v_flex()
-            .p_3()
-            .gap_3()
-            .flex_1()
+            .id(("og-row", idx))
+            .p_2()
+            .rounded_md()
+            .border_1()
+            .border_color(border)
+            .bg(secondary)
+            .gap_1()
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(fg)
+                                    .child(group.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(if group.is_active { bg } else { warning })
+                                    .text_xs()
+                                    .text_color(if group.is_active { muted } else { bg })
+                                    .child(status_txt),
+                            )
+                            .when(has_hfp, |el| {
+                                el.child(
+                                    div()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .bg(warning)
+                                        .text_xs()
+                                        .text_color(bg)
+                                        .child("BT 16kHz"),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_0p5()
+                            .child(
+                                Button::new(("og-edit", idx))
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Edit")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let name = edit_group.name.clone();
+                                        this.group_name_input.update(cx, |inp, cx| {
+                                            inp.set_value(name, window, cx);
+                                        });
+                                        this.group_editor = Some(GroupEditorState {
+                                            editing_id: Some(edit_group.id.clone()),
+                                            selected_uids: edit_group
+                                                .configured_member_uids
+                                                .clone(),
+                                        });
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new(("og-del", idx))
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Delete")
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        this.engine.send(EngineCommand::DeleteOutputGroup {
+                                            group_id: del_id.clone(),
+                                        });
+                                    })),
+                            ),
+                    ),
+            )
+            .when(has_hfp, |el| {
+                el.child(div().text_xs().text_color(warning).child(format!(
+                    "Bluetooth HFP 16 kHz mono active on: {}",
+                    group.bt_hfp_degraded_names.join(", ")
+                )))
+            })
+    }
+
+    fn render_group_editor(
+        &self,
+        editor: &GroupEditorState,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let secondary = theme.secondary;
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let accent = theme.accent;
+        let accent_fg = theme.accent_foreground;
+
+        let eligible = self.eligible_group_members();
+        let live_uid_set: HashSet<&str> = eligible.iter().map(|d| d.uid.as_str()).collect();
+        let selected_set: HashSet<&str> = editor.selected_uids.iter().map(String::as_str).collect();
+        let offline_selected: Vec<String> = editor
+            .selected_uids
+            .iter()
+            .filter(|u| !live_uid_set.contains(u.as_str()))
+            .cloned()
+            .collect();
+        let can_save = !editor.selected_uids.is_empty();
+        let warning = theme.warning;
+
+        v_flex()
+            .p_2()
+            .rounded_md()
+            .border_1()
+            .border_color(accent)
+            .bg(secondary)
+            .gap_1p5()
             .child(
                 div()
                     .text_xs()
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(theme.muted_foreground)
+                    .text_color(fg)
+                    .child(if editor.editing_id.is_some() {
+                        "Edit Output Group"
+                    } else {
+                        "New Multi-Device Output Group"
+                    }),
+            )
+            .child(Input::new(&self.group_name_input).xsmall())
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("Select output devices (offline Bluetooth members auto-evict safely):"),
+            )
+            .children(eligible.iter().enumerate().map(|(d_idx, dev)| {
+                let is_checked = selected_set.contains(dev.uid.as_str());
+                let uid = dev.uid.clone();
+                let label = format!(
+                    "{} {} ({:.0} kHz)",
+                    if is_checked { "☑" } else { "☐" },
+                    dev.name,
+                    dev.sample_rate / 1000.0
+                );
+                div()
+                    .id(("og-member", d_idx))
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_xs()
+                    .when(is_checked, |d| d.bg(accent).text_color(accent_fg))
+                    .when(!is_checked, |d| d.text_color(fg))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(ref mut ed) = this.group_editor {
+                            if let Some(pos) = ed.selected_uids.iter().position(|u| u == &uid) {
+                                ed.selected_uids.remove(pos);
+                            } else {
+                                ed.selected_uids.push(uid.clone());
+                            }
+                            cx.notify();
+                        }
+                    }))
+            }))
+            .children(
+                offline_selected
+                    .into_iter()
+                    .enumerate()
+                    .map(|(o_idx, uid)| {
+                        let uid_click = uid.clone();
+                        div()
+                            .id(("og-offline-member", o_idx))
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(warning)
+                            .child(format!("☑ Offline ({uid}) — click to remove"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(ref mut ed) = this.group_editor {
+                                    ed.selected_uids.retain(|u| u != &uid_click);
+                                    cx.notify();
+                                }
+                            }))
+                    }),
+            )
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_1()
+                    .pt_1()
+                    .child(
+                        Button::new("og-cancel")
+                            .xsmall()
+                            .ghost()
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.group_editor = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("og-save")
+                            .xsmall()
+                            .primary()
+                            .disabled(!can_save)
+                            .label("Save Group")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let Some(ed) = this.group_editor.take() else {
+                                    return;
+                                };
+                                if ed.selected_uids.is_empty() {
+                                    return;
+                                }
+                                let typed =
+                                    this.group_name_input.read(cx).value().trim().to_owned();
+                                let name = if typed.is_empty() {
+                                    let first_names: Vec<String> = ed
+                                        .selected_uids
+                                        .iter()
+                                        .filter_map(|u| {
+                                            this.snapshot
+                                                .devices
+                                                .iter()
+                                                .find(|d| &d.uid == u)
+                                                .map(|d| d.name.clone())
+                                        })
+                                        .take(2)
+                                        .collect();
+                                    if first_names.is_empty() {
+                                        "Multi-Output Group".to_owned()
+                                    } else {
+                                        first_names.join(" + ")
+                                    }
+                                } else {
+                                    typed
+                                };
+                                let editing_id = ed.editing_id;
+                                let id = editing_id.clone().unwrap_or_default();
+                                this.engine.send(EngineCommand::SaveOutputGroup {
+                                    editing_id,
+                                    group: OutputGroupConfig {
+                                        id,
+                                        name,
+                                        member_uids: ed.selected_uids,
+                                    },
+                                });
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
+
+    fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let border = theme.border;
+        let muted_fg = theme.muted_foreground;
+        let danger = theme.danger;
+        let keep_calls = self.snapshot.config.keep_volume_during_calls;
+        let auto_bypass = self.snapshot.config.auto_bypass_calls;
+        let show_daemons = self.show_daemons;
+        let launch_at_login = self.launch_at_login;
+        let active_taps = self.snapshot.apps.iter().filter(|a| a.is_tapped).count();
+        let active_groups = self
+            .snapshot
+            .output_groups
+            .iter()
+            .filter(|g| g.is_active)
+            .count();
+
+        let group_rows: Vec<_> = self
+            .snapshot
+            .output_groups
+            .iter()
+            .enumerate()
+            .map(|(i, g)| Self::render_output_group_row(i, g, cx).into_any_element())
+            .collect();
+        let editor_el = self
+            .group_editor
+            .as_ref()
+            .map(|ed| self.render_group_editor(ed, cx).into_any_element());
+        let login_err = self.login_item_error.clone();
+
+        v_flex()
+            .id("settings-scroll")
+            .flex_1()
+            .overflow_y_scroll()
+            .p_3()
+            .gap_3()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(muted_fg)
                     .child("CALL & RELIABILITY"),
             )
             .child(
@@ -1163,14 +1867,97 @@ impl SoundMixView {
                         cx.notify();
                     })),
             )
+            // Startup (Launch at Login — KeepAlive explicitly false)
             .child(
                 div()
                     .pt_2()
                     .border_t_1()
-                    .border_color(theme.border)
+                    .border_color(border)
                     .text_xs()
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(theme.muted_foreground)
+                    .text_color(muted_fg)
+                    .child("STARTUP"),
+            )
+            .child(
+                Switch::new("sw-login-item")
+                    .small()
+                    .checked(launch_at_login)
+                    .label("Launch SoundMix at Login (no KeepAlive)")
+                    .on_change(cx.listener(|this, checked, _, cx| {
+                        match set_launch_at_login(*checked) {
+                            Ok(()) => {
+                                this.launch_at_login = *checked;
+                                this.login_item_error = None;
+                            }
+                            Err(err) => {
+                                this.login_item_error = Some(err);
+                            }
+                        }
+                        cx.notify();
+                    })),
+            )
+            .when_some(login_err, |el, msg| {
+                el.child(div().text_xs().text_color(danger).child(msg))
+            })
+            // Multi-Device Output Groups
+            .child(
+                h_flex()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(border)
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(muted_fg)
+                            .child("MULTI-DEVICE OUTPUT GROUPS"),
+                    )
+                    .when(self.group_editor.is_none(), |el| {
+                        el.child(
+                            Button::new("og-new-btn")
+                                .xsmall()
+                                .outline()
+                                .label("+ New Group")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.group_name_input.update(cx, |inp, cx| {
+                                        inp.set_value(String::new(), window, cx);
+                                    });
+                                    let default_uids: Vec<String> = this
+                                        .eligible_group_members()
+                                        .into_iter()
+                                        .take(2)
+                                        .map(|d| d.uid)
+                                        .collect();
+                                    this.group_editor = Some(GroupEditorState {
+                                        editing_id: None,
+                                        selected_uids: default_uids,
+                                    });
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .when(group_rows.is_empty() && editor_el.is_none(), |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(muted_fg)
+                        .child("Play to multiple speakers/headphones at once. Offline Bluetooth devices auto-evict cleanly."),
+                )
+            })
+            .children(group_rows)
+            .children(editor_el)
+            // macOS Tools
+            .child(
+                div()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(border)
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(muted_fg)
                     .child("MACOS AUDIO TOOLS"),
             )
             .child(
@@ -1200,14 +1987,13 @@ impl SoundMixView {
             )
             .child(
                 div()
-                    .mt_auto()
                     .pt_2()
                     .border_t_1()
-                    .border_color(theme.border)
+                    .border_color(border)
                     .text_xs()
-                    .text_color(theme.muted_foreground)
+                    .text_color(muted_fg)
                     .child(SharedString::from(format!(
-                        "Zero HAL driver · Lazy Process Taps ({active_taps} active) · Fail-open safe"
+                        "Zero HAL driver · {active_taps} taps · {active_groups} groups · Fail-open safe"
                     ))),
             )
     }
@@ -1285,7 +2071,7 @@ impl Render for SoundMixView {
                                     .bg(secondary)
                                     .text_xs()
                                     .text_color(muted_fg)
-                                    .child("No active audio apps yet. Start playing music, video, or browser audio to control its volume or route."),
+                                    .child("No active audio apps yet. Start playing music, video, or browser audio to control its volume, EQ, or route."),
                             )
                         })
                         .children(app_rows),
@@ -1310,5 +2096,51 @@ impl Render for SoundMixView {
             .child(header)
             .children(perm_banner)
             .child(body)
+    }
+}
+
+/// Compact single-row pill label for the 376pt popover while preserving canonical preset names in `sound-mix-dsp`.
+fn compact_preset_label<'a>(id: &str, canonical: &'a str) -> &'a str {
+    match id {
+        "bass_boost" => "Bass",
+        "vocal_clarity" => "Vocal",
+        "treble_boost" => "Treble",
+        _ => canonical,
+    }
+}
+
+/// Formats an EQ band gain in dB without Rust's half-to-even `"+0"` / `"-0"` artifact at `±0.5`.
+fn format_eq_db(db: f32) -> String {
+    if !db.is_finite() || db.abs() < 0.25 {
+        "0".to_owned()
+    } else if db.abs() < 1.0 {
+        if db > 0.0 {
+            "+0.5".to_owned()
+        } else {
+            "-0.5".to_owned()
+        }
+    } else {
+        let rounded = db.round() as i32;
+        if rounded > 0 {
+            format!("+{rounded}")
+        } else {
+            format!("{rounded}")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eq_db_labels_never_render_signed_zero() {
+        assert_eq!(format_eq_db(0.0), "0");
+        assert_eq!(format_eq_db(0.1), "0");
+        assert_eq!(format_eq_db(0.5), "+0.5");
+        assert_eq!(format_eq_db(-0.5), "-0.5");
+        assert_eq!(format_eq_db(1.5), "+2");
+        assert_eq!(format_eq_db(-2.5), "-3");
+        assert_eq!(format_eq_db(12.0), "+12");
     }
 }

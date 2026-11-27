@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! `sound-mix` CLI — compatible with `nriley/SoundSource` flags plus modern per-app inspection,
-//! diagnostics (`doctor`), and live Process Tap verification (`tap-test`).
+//! Multi-Device Output Group diagnostics, EQ presets, and live Process Tap verification (`tap-test`).
 
 use std::env;
 use std::path::Path;
@@ -9,10 +9,13 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use sound_mix_dsp::{EQ_BAND_COUNT, EQ_PRESETS, find_eq_preset};
+use sound_mix_engine::SoundMixConfig;
 use sound_mix_hal::{
-    AudioDeviceInfo, CallDuckingGuard, DeviceKind, ProcessTapSession, default_device_uid,
-    get_alert_volume, get_device_mute, get_device_volume, list_audio_apps, list_devices,
-    set_alert_volume, set_default_device_by_uid, set_device_mute, set_device_volume,
+    AudioDeviceInfo, CallDuckingGuard, DeviceKind, GROUP_UID_PREFIX, OutputGroupSession,
+    ProcessTapSession, default_device_uid, get_alert_volume, get_device_mute, get_device_volume,
+    is_soundmix_group_uid, list_audio_apps, list_devices, select_group_members, set_alert_volume,
+    set_default_device_by_uid, set_device_mute, set_device_volume,
 };
 
 fn print_usage() {
@@ -21,7 +24,7 @@ fn print_usage() {
 usage: sound-mix [-ios] [device]
    or: sound-mix [-IOS] volume
    or: sound-mix [-Mm]
-   or: sound-mix <devices|apps|doctor|tap-test> [args]
+   or: sound-mix <devices|apps|groups|presets|doctor|tap-test|group-test> [args]
 
 nriley/SoundSource compatible flags:
   -i [device]   display or set default input device (by name or UID)
@@ -35,9 +38,13 @@ nriley/SoundSource compatible flags:
 Modern subcommands:
   devices [--json]   list all live Core Audio devices (UID, sample rate, transport)
   apps [--json]      list audio apps grouped by responsible parent app
+  groups             list configured Multi-Device Output Groups and live member status
+  presets            list built-in 10-band EQ presets
   doctor             check HAL plugins (ARK.driver), running arkaudiod, sample rates
-  tap-test <app> [--volume 0.5] [--output <name|uid>] [--seconds 5] [--unduck]
+  tap-test <app> [--volume 0.5] [--preset <id>] [--output <name|uid>] [--seconds 5] [--unduck]
                      run a live Process Tap smoke test (restores direct audio on exit)
+  group-test <dev1> [dev2...] [--seconds 3]
+                     create a temporary stacked Multi-Device Output Group and destroy it cleanly
 "
     );
 }
@@ -55,7 +62,6 @@ fn find_device<'a>(
             d.output_channels > 0
         }
     };
-    // Exact UID match first, then exact case-insensitive name, then substring.
     devices
         .iter()
         .filter(eligible)
@@ -185,6 +191,34 @@ fn cmd_apps(json: bool) -> Result<()> {
     Ok(())
 }
 
+fn cmd_groups() -> Result<()> {
+    let cfg = SoundMixConfig::load_from(&SoundMixConfig::default_path());
+    let devices = list_devices()?;
+    if cfg.output_groups.is_empty() {
+        println!("No Multi-Device Output Groups configured yet.");
+        return Ok(());
+    }
+    for g in &cfg.output_groups {
+        let plan = select_group_members(&devices, &g.member_uids);
+        let hfp = if plan.bt_hfp_degraded_names.is_empty() {
+            String::new()
+        } else {
+            format!(" | [BT_HFP_16KHZ: {:?}]", plan.bt_hfp_degraded_names)
+        };
+        println!(
+            "{} (id={}) | live={:?} | offline={:?}{hfp}",
+            g.name, g.id, plan.live_ordered_uids, plan.offline_uids
+        );
+    }
+    Ok(())
+}
+
+fn cmd_presets() {
+    for p in EQ_PRESETS {
+        println!("{:<14} {:<12} {:?}", p.id, p.name, p.gains_db);
+    }
+}
+
 fn cmd_doctor() -> Result<()> {
     println!("=== SoundMix System Doctor ===");
     let ark_driver = Path::new("/Library/Audio/Plug-Ins/HAL/ARK.driver");
@@ -227,6 +261,9 @@ fn cmd_doctor() -> Result<()> {
         if def_in.as_deref() == Some(d.uid.as_str()) {
             tags.push("DEFAULT_IN");
         }
+        if d.is_soundmix_group() {
+            tags.push("OUTPUT_GROUP");
+        }
         if d.is_bluetooth() && d.sample_rate <= 16_000.0 {
             tags.push("BT_HFP_16KHZ");
         }
@@ -255,13 +292,61 @@ fn cmd_doctor() -> Result<()> {
     Ok(())
 }
 
+fn cmd_group_test(args: &[String]) -> Result<()> {
+    let mut seconds = 2_u64;
+    let mut queries: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--seconds" && i + 1 < args.len() {
+            seconds = args[i + 1].parse().context("invalid --seconds")?;
+            i += 2;
+        } else {
+            queries.push(&args[i]);
+            i += 1;
+        }
+    }
+    if queries.is_empty() {
+        bail!("usage: sound-mix group-test <dev1> [dev2...] [--seconds 2]");
+    }
+    let devices = list_devices()?;
+    let mut member_uids = Vec::new();
+    for q in queries {
+        let dev = find_device(&devices, q, false)
+            .with_context(|| format!("no output device matching '{q}'"))?;
+        member_uids.push(dev.uid.clone());
+    }
+    let plan = select_group_members(&devices, &member_uids);
+    if plan.live_ordered_uids.is_empty() {
+        bail!("no eligible physical/virtual output devices matched");
+    }
+    println!(
+        "Creating temporary stacked Multi-Device Output Group with {:?} for {seconds}s...",
+        plan.live_ordered_uids
+    );
+    let session = OutputGroupSession::create(
+        format!("cli-test-{}", std::process::id()),
+        "SoundMix CLI Test Group".into(),
+        plan.live_ordered_uids,
+    )?;
+    let uid = session.uid().to_owned();
+    let visible = list_devices()?.iter().any(|d| d.uid == uid);
+    println!("  Group UID={uid} visible_in_coreaudio={visible}");
+    thread::sleep(Duration::from_secs(seconds));
+    drop(session);
+    thread::sleep(Duration::from_millis(150));
+    let still_present = list_devices()?.iter().any(|d| d.uid == uid);
+    println!("  Destroyed cleanly (still_present={still_present}).");
+    Ok(())
+}
+
 fn cmd_tap_test(args: &[String]) -> Result<()> {
     let Some(app_query) = args.first() else {
         bail!(
-            "usage: sound-mix tap-test <app-name-or-bundle-id> [--volume 0.5] [--output <name|uid>] [--seconds 5] [--unduck]"
+            "usage: sound-mix tap-test <app-name-or-bundle-id> [--volume 0.5] [--preset <id>] [--output <name|uid>] [--seconds 5] [--unduck]"
         );
     };
     let mut volume = 0.5_f32;
+    let mut preset_id: Option<String> = None;
     let mut output_query: Option<String> = None;
     let mut seconds = 5_u64;
     let mut unduck = false;
@@ -271,6 +356,10 @@ fn cmd_tap_test(args: &[String]) -> Result<()> {
         match args[i].as_str() {
             "--volume" if i + 1 < args.len() => {
                 volume = args[i + 1].parse().context("invalid --volume")?;
+                i += 2;
+            }
+            "--preset" if i + 1 < args.len() => {
+                preset_id = Some(args[i + 1].clone());
                 i += 2;
             }
             "--output" if i + 1 < args.len() => {
@@ -288,6 +377,14 @@ fn cmd_tap_test(args: &[String]) -> Result<()> {
             other => bail!("unknown tap-test flag: {other}"),
         }
     }
+
+    let (eq_enabled, eq_bands) = if let Some(ref pid) = preset_id {
+        let p = find_eq_preset(pid)
+            .with_context(|| format!("unknown EQ preset '{pid}' (run `sound-mix presets`)"))?;
+        (p.id != "flat", p.gains_db)
+    } else {
+        (false, [0.0; EQ_BAND_COUNT])
+    };
 
     let apps = list_audio_apps()?;
     let ql = app_query.to_lowercase();
@@ -311,6 +408,27 @@ fn cmd_tap_test(args: &[String]) -> Result<()> {
         default_device_uid(DeviceKind::Output)?
     };
 
+    // Expand SoundMix Output Group UIDs to their live hardware members so we never build
+    // a forbidden nested Core Audio aggregate.
+    let hw_output_uids = if is_soundmix_group_uid(&target_uid) {
+        let group_id = target_uid.trim_start_matches(GROUP_UID_PREFIX);
+        let cfg = SoundMixConfig::load_from(&SoundMixConfig::default_path());
+        let group = cfg
+            .output_groups
+            .iter()
+            .find(|g| g.id == group_id)
+            .with_context(|| {
+                format!("output group '{target_uid}' is not present in SoundMix config")
+            })?;
+        let plan = select_group_members(&devices, &group.member_uids);
+        if plan.live_ordered_uids.is_empty() {
+            bail!("output group '{}' has no live hardware members", group.name);
+        }
+        plan.live_ordered_uids
+    } else {
+        vec![target_uid.clone()]
+    };
+
     let mut duck_guard = CallDuckingGuard::new(unduck);
     if unduck {
         let out_ids: Vec<u32> = devices
@@ -322,20 +440,25 @@ fn cmd_tap_test(args: &[String]) -> Result<()> {
     }
 
     println!(
-        "Tapping '{}' ({:?}) -> output '{}' at {:.0}% for {}s (unduck={})...",
+        "Tapping '{}' ({:?}) -> output '{}' (hw={:?}) at {:.0}% eq={} for {}s (unduck={})...",
         app.display_name,
         app.process_obj_ids,
         target_uid,
+        hw_output_uids,
         volume * 100.0,
+        preset_id.as_deref().unwrap_or("off"),
         seconds,
         unduck
     );
-    let session = ProcessTapSession::start(
+    let session = ProcessTapSession::start_with_eq(
         app.app_key.clone(),
         app.process_obj_ids.clone(),
         target_uid,
+        hw_output_uids,
         volume,
         false,
+        eq_enabled,
+        &eq_bands,
     )?;
 
     for sec in 1..=seconds {
@@ -368,8 +491,14 @@ fn run() -> Result<()> {
         }
         "devices" => return cmd_devices(args.iter().any(|a| a == "--json")),
         "apps" => return cmd_apps(args.iter().any(|a| a == "--json")),
+        "groups" => return cmd_groups(),
+        "presets" => {
+            cmd_presets();
+            return Ok(());
+        }
         "doctor" => return cmd_doctor(),
         "tap-test" => return cmd_tap_test(&args[1..]),
+        "group-test" => return cmd_group_test(&args[1..]),
         _ => {}
     }
 

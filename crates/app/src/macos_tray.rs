@@ -3,19 +3,21 @@
 //!
 //! All raw AppKit/Obj-C interactions in `crates/app` are isolated to this file.
 
+use std::path::Path;
 use std::process::Command;
 
 use crossbeam_channel::Sender;
 use gpui_kit::Window;
 use objc2::rc::Retained;
-use objc2::runtime::NSObject;
+use objc2::runtime::{AnyObject, NSObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSEventMask, NSEventType, NSImage, NSMenu,
-    NSMenuItem, NSScreen, NSStatusBar, NSStatusItem, NSVariableStatusItemLength, NSView,
-    NSWindowCollectionBehavior,
+    NSApplication, NSApplicationActivationPolicy, NSBitmapImageFileType, NSBitmapImageRep,
+    NSEventMask, NSEventType, NSGraphicsContext, NSImage, NSMenu, NSMenuItem, NSScreen,
+    NSStatusBar, NSStatusItem, NSVariableStatusItemLength, NSView, NSWindowCollectionBehavior,
+    NSWorkspace,
 };
-use objc2_foundation::{NSPoint, NSRect, NSString};
+use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize, NSString};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 /// Width of the compact SoundMix menu bar popover in logical points.
@@ -375,6 +377,56 @@ pub fn show_popover_window(
             app.activateIgnoringOtherApps(true);
         }
     });
+}
+
+/// Extracts a crisp 40×40 (20pt @2x Retina) PNG representation of a macOS `.app` bundle's
+/// native Finder icon via `NSWorkspace::iconForFile`.
+///
+/// Runs inside an `autoreleasepool` so temporary AppKit bitmap/graphics objects are freed
+/// immediately and never accumulate memory.
+#[must_use]
+pub fn load_app_icon_png(bundle_path: &Path) -> Option<Vec<u8>> {
+    let path_str = bundle_path.to_str()?;
+    objc2::rc::autoreleasepool(|_| {
+        let workspace = NSWorkspace::sharedWorkspace();
+        let icon: Retained<NSImage> = workspace.iconForFile(&NSString::from_str(path_str));
+        let px_size: isize = 40;
+        let color_space = NSString::from_str("NSCalibratedRGBColorSpace");
+
+        // SAFETY: `planes` is null so AppKit allocates a managed 40x40 RGBA8 bitmap buffer.
+        let rep: Retained<NSBitmapImageRep> = unsafe {
+            NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+                objc2::AnyThread::alloc(),
+                std::ptr::null_mut(),
+                px_size,
+                px_size,
+                8,
+                4,
+                true,
+                false,
+                &color_space,
+                0,
+                0,
+            )?
+        };
+
+        let ctx = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep)?;
+        NSGraphicsContext::saveGraphicsState_class();
+        NSGraphicsContext::setCurrentContext(Some(&ctx));
+        icon.drawInRect(NSRect::new(
+            NSPoint::new(0.0, 0.0),
+            NSSize::new(px_size as f64, px_size as f64),
+        ));
+        NSGraphicsContext::restoreGraphicsState_class();
+
+        let empty_props: Retained<NSDictionary<NSString, AnyObject>> = NSDictionary::new();
+        // SAFETY: Valid PNG file type with empty properties dictionary.
+        let png_data = unsafe {
+            rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &empty_props)?
+        };
+        let bytes = png_data.to_vec();
+        (!bytes.is_empty()).then_some(bytes)
+    })
 }
 
 /// Hides the popover window without destroying Metal/GPUI state (zero idle GPU/CPU when hidden).

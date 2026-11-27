@@ -5,11 +5,16 @@
 //! panics, and system calls. State updates from the UI/control thread cross
 //! exclusively through relaxed/acquire-release atomics.
 
+pub mod eq;
 pub mod gain;
 pub mod limiter;
 pub mod meter;
 pub mod processor;
 
+pub use eq::{
+    AtomicEqParams, EQ_BAND_COUNT, EQ_FREQUENCIES_HZ, EQ_LABELS, EQ_MAX_DB, EQ_MIN_DB, EQ_PRESETS,
+    EqPreset, GraphicEq, eq_bands_are_active, find_eq_preset, sanitize_band_db, sanitize_eq_bands,
+};
 pub use gain::{AtomicGainParams, GainSmoother, MAX_BOOST_GAIN, MIN_GAIN};
 pub use limiter::soft_limit;
 pub use meter::{AtomicVuMeter, VuReading};

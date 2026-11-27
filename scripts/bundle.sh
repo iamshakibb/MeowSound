@@ -51,17 +51,27 @@ cat > "${APP_DIR}/Contents/Info.plist" <<'EOF'
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSAudioCaptureUsageDescription</key>
-  <string>SoundMix uses local System Audio Recording solely for real-time per-app volume, mute, and output routing. No audio is recorded or transmitted.</string>
+  <string>SoundMix uses local System Audio Recording solely for real-time per-app volume, mute, 10-band EQ, and output routing. No audio is recorded or transmitted.</string>
 </dict>
 </plist>
 EOF
 
-SIGN_ID="-"
-CERT_HASH="$(security find-identity -p codesigning | grep -F "\"${CERT_NAME}\"" | head -n 1 | awk '{print $2}' || true)"
-if [[ -n "${CERT_HASH}" ]]; then
-  SIGN_ID="${CERT_HASH}"
-else
-  echo "Warning: '${CERT_NAME}' not found; falling back to ad-hoc signing (run ./scripts/make_cert.sh for stable TCC permissions)."
+SIGN_ID="${SOUNDMIX_SIGN_ID:-}"
+if [[ -z "${SIGN_ID}" ]]; then
+  # Only auto-select a valid/trusted identity (`-v`) so unattended builds never hang in Keychain UI.
+  CERT_HASH="$(security find-identity -v -p codesigning | grep -F "\"${CERT_NAME}\"" | head -n 1 | awk '{print $2}' || true)"
+  if [[ -n "${CERT_HASH}" ]]; then
+    SIGN_ID="${CERT_HASH}"
+  else
+    SIGN_ID="-"
+    UNTRUSTED_HASH="$(security find-identity -p codesigning | grep -F "\"${CERT_NAME}\"" | head -n 1 | awk '{print $2}' || true)"
+    if [[ -n "${UNTRUSTED_HASH}" ]]; then
+      echo "Warning: '${CERT_NAME}' (${UNTRUSTED_HASH}) exists but is not yet marked Always Trust for Code Signing."
+      echo "         Mark it Always Trust in Keychain Access (or pass SOUNDMIX_SIGN_ID=${UNTRUSTED_HASH}); falling back to ad-hoc signing."
+    else
+      echo "Warning: '${CERT_NAME}' not found; falling back to ad-hoc signing (run ./scripts/make_cert.sh for stable TCC permissions)."
+    fi
+  fi
 fi
 
 codesign --force --deep --sign "${SIGN_ID}" "${APP_DIR}"
