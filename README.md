@@ -11,7 +11,9 @@ Lightweight, native macOS menu bar audio controller written in Rust using [GPUI 
 - **Bluetooth-Resilient Multi-Device Output Groups & Priority Auto-Switching:** Stacked Core Audio `AggregateDevice` groups keyed by stable `DeviceUID` (never transient `AudioObjectID`), hardware clock-master ranking, drift compensation on secondary members, automatic offline member eviction, 16 kHz BT HFP warning badges, non-nested Process Tap routing, plus opt-in Output & Input Device Priority Auto-Switching on plug/unplug.
 - **Call Un-Ducking (`AudioDeviceDuck`) & Call App Volume Control:** Keeps media apps at full volume during FaceTime / WhatsApp / Teams / Zoom calls while letting you directly adjust calling app output volume, mute, EQ, and routing (never touches your microphone; untouched call apps at 100% stay on direct hardware audio, with opt-in `Auto-bypass` in Settings).
 - **Focused Applications List & Pin/Start Favorites:** By default shows only apps actively outputting sound or using voice/mic plus your starred (`★`) favorites (with an opt-in toggle in Settings for silent apps). Click **`+ Add`** to search and pin or launch any installed macOS app ahead of time so its volume, EQ, and route are ready before audio starts.
-- **Menu Bar Polish & Customizable Global Hotkeys:** Native macOS app icons in popover rows, live menu bar output-mute / mic-mute / call status icon, hide noisy virtual devices from pickers, opt-in Launch at Login (`KeepAlive = false`), and customizable zero-permission Carbon global hotkeys (defaults: `⌃⌥⌘S` toggle popover, `⌃⌥⌘M` toggle output mute, `⌃⌥⌘I` toggle microphone mute — rebindable or toggleable anytime in Settings).
+- **Audio Unit (AU) Effects Hosting:** Discover and host installed macOS Audio Unit effects (`aufx` / `aumf`, such as Apple `AULowpass`, `AUDynamicsProcessor`, `AUPeakLimiter`, `AUDelay`, and third-party plugins) per app in an ordered fail-open chain with live lock-free bypass and real-time parameter sliders.
+- **Super Volume Keys (HDMI / USB DAC Software Volume):** Automatic software volume & mute control for fixed-volume mono/stereo HDMI/DisplayPort displays, USB DACs, and Multi-Device Output Groups (applied across tapped user apps without installing a HAL driver), controllable via zero-permission global volume hotkeys (`⌃⌥⌘↑` / `⌃⌥⌘↓`) or opt-in hardware `F10`/`F11`/`F12` media key interception (including `Option+Shift` fine steps) in Settings.
+- **Menu Bar Polish & Customizable Global Hotkeys:** Native macOS app icons in popover rows, live menu bar output-mute / mic-mute / call status icon, hide noisy virtual devices from pickers, opt-in Launch at Login (`KeepAlive = false`), and customizable zero-permission Carbon global hotkeys (defaults: `⌃⌥⌘S` toggle popover, `⌃⌥⌘M` toggle output mute, `⌃⌥⌘I` toggle microphone mute, `⌃⌥⌘↑`/`⌃⌥⌘↓` output volume up/down — rebindable or toggleable anytime in Settings).
 - **Low RAM & 0 FPS Idle:** Menu bar popover is created lazily on first click and renders zero frames when hidden (~53 MB idle RSS, 0.0% idle CPU).
 
 ## Requirements
@@ -52,6 +54,7 @@ sound-mix devices --json  # All live devices with stable UIDs & sample rates
 sound-mix apps --json     # Audio apps grouped by responsible parent app
 sound-mix groups          # Configured Multi-Device Output Groups and live/offline status
 sound-mix presets         # Built-in and user-saved custom 10-band EQ presets
+sound-mix effects --json  # Installed macOS Audio Unit effects (aufx / aumf)
 sound-mix doctor          # Check HAL conflicts, sample rates, active voice calls
 sound-mix tap-test Zen --volume 0.5 --preset bass_boost --seconds 5 --unduck
 sound-mix group-test "MacBook Pro Speakers" "AirPods" --seconds 3
@@ -63,4 +66,4 @@ sound-mix group-test "MacBook Pro Speakers" "AirPods" --seconds 3
 - `crates/audio-hal` — Isolated `unsafe` FFI over `cidre` (UID devices, process-tree grouping, RAII `ProcessTapSession`, `OutputGroupSession`, `CallDuckingGuard`, HAL listeners).
 - `crates/engine` (`#![forbid(unsafe_code)]`) — Lazy tap orchestration, Output Group lifecycle, BT/sample-rate recovery, watchdog fail-open, TOML config (`~/Library/Application Support/dev.soundmix.app/config.toml`).
 - `crates/cli` (`#![forbid(unsafe_code)]`) — `nriley/SoundSource`-compatible CLI + `groups` / `presets` / `doctor` / `tap-test` / `group-test`.
-- `crates/app` — `gpui-kit` menu bar popover (`LSUIElement`, `NSStatusItem`, floating/pinned panel, native app icons, Carbon global hotkeys, Launch at Login).
+- `crates/app` — `gpui-kit` menu bar popover (`LSUIElement`, `NSStatusItem`, floating/pinned panel, native app icons, Carbon global hotkeys, opt-in `CGEventTap` Super Volume Keys, Launch at Login).

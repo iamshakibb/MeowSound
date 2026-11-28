@@ -23,10 +23,24 @@ use sound_mix_dsp::{
     AtomicEqParams, AtomicGainParams, AtomicVuMeter, EQ_BAND_COUNT, TapDspProcessor, VuReading,
     balance_gains,
 };
-use tracing::debug;
+use tracing::{debug, warn};
 
+use crate::au::{
+    AuComponentId, AuEffectChain, AuSlotHandle, AuSlotSpec, AuSlotStatus, MAX_AU_FRAMES,
+};
 use crate::device::{is_soundmix_group_uid, resolve_device_by_uid};
 use crate::error::{HalError, Result};
+
+/// Core Audio error codes indicating the target device/object no longer exists, meaning the
+/// IOProc cannot fire again even if `AudioDeviceDestroyIOProcID` returned non-zero.
+const K_AUDIO_HARDWARE_BAD_OBJECT_ERR: i32 = u32::from_be_bytes(*b"!obj") as i32;
+const K_AUDIO_HARDWARE_BAD_DEVICE_ERR: i32 = u32::from_be_bytes(*b"!dev") as i32;
+
+fn is_ioproc_detached(status: i32) -> bool {
+    status == 0
+        || status == K_AUDIO_HARDWARE_BAD_OBJECT_ERR
+        || status == K_AUDIO_HARDWARE_BAD_DEVICE_ERR
+}
 
 /// Raw Core Audio `AudioBuffer` C layout matching `<CoreAudioTypes/CoreAudioBaseTypes.h>`.
 #[repr(C)]
@@ -60,6 +74,11 @@ struct RtShared {
     heartbeat: AtomicU64,
     consecutive_zeros: AtomicU32,
     unsupported_layout: AtomicBool,
+    /// Latched true on the RT thread as soon as ANY non-zero raw input sample arrives,
+    /// regardless of effective mute/gain, so positive TCC permission evidence is never lost.
+    ever_saw_nonzero_input: AtomicBool,
+    /// Set true before stopping/destroying the IOProc so a late callback immediately exits.
+    disarmed: AtomicBool,
 }
 
 const MAX_STACKED_OUT_BUFS: usize = 16;
@@ -78,6 +97,8 @@ enum StackedOutRole {
 struct IoProcContext {
     shared: Arc<RtShared>,
     dsp: TapDspProcessor,
+    /// Optional real-time Audio Unit effect chain (pre-allocated on control thread).
+    au_chain: Option<AuEffectChain>,
     /// First input buffer index belonging to our process tap (after any disabled hardware inputs).
     tap_input_start: usize,
     /// Number of input buffers belonging to our process tap.
@@ -135,19 +156,27 @@ unsafe extern "C" fn tap_io_proc(
     }
 
     // SAFETY: `in_client_data` points to `IoProcContext` owned by `ProcessTapSession`,
-    // which stops & destroys this IOProc before freeing the box. Core Audio serializes
-    // invocations of a single IOProcID on one real-time thread.
+    // which disarms, stops & confirms IOProc destruction before freeing the box. Core Audio
+    // serializes invocations of a single IOProcID on one real-time thread.
     let ctx = unsafe { &mut *in_client_data.cast::<IoProcContext>() };
+    if ctx.shared.disarmed.load(Ordering::Acquire) {
+        return os::Status::NO_ERR;
+    }
     ctx.shared.heartbeat.fetch_add(1, Ordering::Relaxed);
 
-    // SAFETY: `out_output_data` is a valid Core Audio `AudioBufferList` for this callback.
-    let out_count = unsafe { (*out_output_data).number_buffers as usize };
+    // SAFETY: Read flexible `AudioBufferList` count via raw pointer and derive the buffer array
+    // base from the list pointer + `offset_of!` (never borrowing the 1-element placeholder field).
+    let out_count =
+        unsafe { std::ptr::addr_of!((*out_output_data).number_buffers).read() } as usize;
     if out_count == 0 {
         return os::Status::NO_ERR;
     }
-    // SAFETY: Core Audio guarantees `number_buffers` contiguous `RawAudioBuffer` entries.
+    // SAFETY: Core Audio guarantees `out_count` contiguous `RawAudioBuffer` entries at `buffers`.
     let out_bufs = unsafe {
-        std::slice::from_raw_parts_mut((*out_output_data).buffers.as_mut_ptr(), out_count)
+        let base = out_output_data
+            .byte_add(std::mem::offset_of!(RawAudioBufferList, buffers))
+            .cast::<RawAudioBuffer>();
+        std::slice::from_raw_parts_mut(base, out_count)
     };
 
     if in_input_data.is_null() {
@@ -155,16 +184,20 @@ unsafe extern "C" fn tap_io_proc(
         return os::Status::NO_ERR;
     }
 
-    // SAFETY: `in_input_data` is a valid Core Audio `AudioBufferList` for this callback.
-    let total_in = unsafe { (*in_input_data).number_buffers as usize };
+    // SAFETY: Read flexible `AudioBufferList` count via raw pointer + `offset_of!`.
+    let total_in = unsafe { std::ptr::addr_of!((*in_input_data).number_buffers).read() } as usize;
     if total_in == 0 || ctx.tap_input_start >= total_in {
         zero_all_outputs(out_bufs);
         ctx.shared.unsupported_layout.store(true, Ordering::Relaxed);
         return os::Status::NO_ERR;
     }
-    // SAFETY: Core Audio guarantees `total_in` contiguous `RawAudioBuffer` entries.
-    let all_in_bufs =
-        unsafe { std::slice::from_raw_parts((*in_input_data).buffers.as_ptr(), total_in) };
+    // SAFETY: Core Audio guarantees `total_in` contiguous `RawAudioBuffer` entries at `buffers`.
+    let all_in_bufs = unsafe {
+        let base = in_input_data
+            .byte_add(std::mem::offset_of!(RawAudioBufferList, buffers))
+            .cast::<RawAudioBuffer>();
+        std::slice::from_raw_parts(base, total_in)
+    };
 
     let tap_end = (ctx.tap_input_start + ctx.tap_input_count).min(total_in);
     let in_bufs = &all_in_bufs[ctx.tap_input_start..tap_end];
@@ -175,52 +208,284 @@ unsafe extern "C" fn tap_io_proc(
         return os::Status::NO_ERR;
     }
 
-    let stats = if in_count == 1 && out_count == 1 {
-        process_single_to_single(ctx, &in_bufs[0], &mut out_bufs[0])
-    } else if ctx.is_stacked && out_count >= 2 {
-        // Stacked Multi-Device Output Group exposing per-member streams (including all-mono
-        // BT HFP headsets, mixed stereo + mono, or planar stereo + mono): process stereo once
-        // per frame and map each output buffer by its resolved member stream role.
-        process_stacked_multi_stream(ctx, in_bufs, out_bufs)
-    } else if in_count >= 2 && out_count >= 2 {
-        if out_bufs.iter().all(|b| b.number_channels <= 1) {
-            process_planar_to_planar(ctx, in_bufs, out_bufs)
-        } else if out_bufs[0].number_channels >= 2 {
-            // Single non-stacked multi-stream output device: write stereo into stream 0, zero rest.
-            let (first, rest) = out_bufs.split_at_mut(1);
-            zero_all_outputs(rest);
-            process_planar_to_interleaved(ctx, in_bufs, &mut first[0])
-        } else {
-            zero_all_outputs(out_bufs);
-            ctx.shared.unsupported_layout.store(true, Ordering::Relaxed);
-            return os::Status::NO_ERR;
-        }
-    } else if in_count == 1 && out_count >= 2 {
-        if out_bufs.iter().all(|b| b.number_channels <= 1) {
-            process_interleaved_to_planar(ctx, &in_bufs[0], out_bufs)
-        } else if out_bufs[0].number_channels >= 2 {
-            // Single non-stacked multi-stream device (e.g. USB interface outs 1-2 + 3-4):
-            // write strictly to stream 0 and zero secondary streams.
-            let (first, rest) = out_bufs.split_at_mut(1);
-            zero_all_outputs(rest);
-            process_single_to_single(ctx, &in_bufs[0], &mut first[0])
-        } else {
-            zero_all_outputs(out_bufs);
-            ctx.shared.unsupported_layout.store(true, Ordering::Relaxed);
-            return os::Status::NO_ERR;
-        }
-    } else if in_count >= 2 && out_count == 1 {
-        process_planar_to_interleaved(ctx, in_bufs, &mut out_bufs[0])
+    // Only route through the stereo Audio Unit chain when the buffer topology does not carry
+    // >2-channel discrete buses (preserving channels 3+ on multichannel dry paths).
+    let au_topology_ok = in_count <= 2
+        && (in_count > 1 || in_bufs[0].number_channels <= 2)
+        && (ctx.is_stacked
+            || (out_count <= 2 && (out_count > 1 || out_bufs[0].number_channels <= 2)));
+    let au_active = au_topology_ok
+        && ctx
+            .au_chain
+            .as_ref()
+            .is_some_and(AuEffectChain::has_any_enabled);
+
+    let stats = if au_active {
+        process_with_au_chain(ctx, in_bufs, out_bufs)
     } else {
-        zero_all_outputs(out_bufs);
-        ctx.shared.unsupported_layout.store(true, Ordering::Relaxed);
-        return os::Status::NO_ERR;
+        // Keep the AU chain's sample clock advancing and mark slots bypassed while using the
+        // zero-overhead dry fast path so re-enabling later resets stale tails cleanly.
+        if let Some(ref mut au) = ctx.au_chain {
+            let est_frames = estimate_input_frames(in_bufs);
+            au.note_bypassed_frames(est_frames);
+        }
+        if in_count == 1 && out_count == 1 {
+            process_single_to_single(ctx, &in_bufs[0], &mut out_bufs[0])
+        } else if ctx.is_stacked && out_count >= 2 {
+            // Stacked Multi-Device Output Group exposing per-member streams (including all-mono
+            // BT HFP headsets, mixed stereo + mono, or planar stereo + mono): process stereo once
+            // per frame and map each output buffer by its resolved member stream role.
+            process_stacked_multi_stream(ctx, in_bufs, out_bufs)
+        } else if in_count >= 2 && out_count >= 2 {
+            if out_bufs.iter().all(|b| b.number_channels <= 1) {
+                process_planar_to_planar(ctx, in_bufs, out_bufs)
+            } else if out_bufs[0].number_channels >= 2 {
+                // Single non-stacked multi-stream output device: write stereo into stream 0, zero rest.
+                let (first, rest) = out_bufs.split_at_mut(1);
+                zero_all_outputs(rest);
+                process_planar_to_interleaved(ctx, in_bufs, &mut first[0])
+            } else {
+                zero_all_outputs(out_bufs);
+                ctx.shared.unsupported_layout.store(true, Ordering::Relaxed);
+                return os::Status::NO_ERR;
+            }
+        } else if in_count == 1 && out_count >= 2 {
+            if out_bufs.iter().all(|b| b.number_channels <= 1) {
+                process_interleaved_to_planar(ctx, &in_bufs[0], out_bufs)
+            } else if out_bufs[0].number_channels >= 2 {
+                // Single non-stacked multi-stream device (e.g. USB interface outs 1-2 + 3-4):
+                // write strictly to stream 0 and zero secondary streams.
+                let (first, rest) = out_bufs.split_at_mut(1);
+                zero_all_outputs(rest);
+                process_single_to_single(ctx, &in_bufs[0], &mut first[0])
+            } else {
+                zero_all_outputs(out_bufs);
+                ctx.shared.unsupported_layout.store(true, Ordering::Relaxed);
+                return os::Status::NO_ERR;
+            }
+        } else if in_count >= 2 && out_count == 1 {
+            process_planar_to_interleaved(ctx, in_bufs, &mut out_bufs[0])
+        } else {
+            zero_all_outputs(out_bufs);
+            ctx.shared.unsupported_layout.store(true, Ordering::Relaxed);
+            return os::Status::NO_ERR;
+        }
     };
 
+    if !stats.input_was_silent {
+        ctx.shared
+            .ever_saw_nonzero_input
+            .store(true, Ordering::Relaxed);
+    }
     ctx.shared
         .consecutive_zeros
         .store(stats.consecutive_zero_buffers, Ordering::Relaxed);
     os::Status::NO_ERR
+}
+
+fn estimate_input_frames(in_bufs: &[RawAudioBuffer]) -> usize {
+    if in_bufs.is_empty() {
+        return 0;
+    }
+    if in_bufs.len() == 1 {
+        let ch = in_bufs[0].number_channels.max(1) as usize;
+        ((in_bufs[0].data_byte_size as usize) / std::mem::size_of::<f32>()) / ch
+    } else {
+        (in_bufs[0].data_byte_size as usize) / std::mem::size_of::<f32>()
+    }
+}
+
+/// Unified zero-allocation RT path used whenever at least one hosted Audio Unit slot is enabled.
+///
+/// Extracts stereo planar chunks (`<= MAX_AU_FRAMES`), measures pre-AU input peak for accurate
+/// silence/TCC detection, runs the Audio Unit chain fail-open, applies 10-band EQ + mono/balance +
+/// gain + soft-limiter, and fans out to any Core Audio output topology (interleaved, planar, or
+/// stacked Multi-Device Output Groups).
+fn process_with_au_chain(
+    ctx: &mut IoProcContext,
+    in_bufs: &[RawAudioBuffer],
+    out_bufs: &mut [RawAudioBuffer],
+) -> sound_mix_dsp::processor::BufferStats {
+    ctx.dsp.sync_eq(&ctx.shared.eq_params);
+    zero_all_outputs(out_bufs);
+
+    let out_count = out_bufs.len();
+    let stacked = ctx.is_stacked && out_count >= 2;
+    let planar_out = !stacked && out_count >= 2 && out_bufs.iter().all(|b| b.number_channels <= 1);
+    let multi_stream_interleaved = !stacked && !planar_out && out_count >= 2;
+    if multi_stream_interleaved && out_bufs[0].number_channels < 2 {
+        ctx.shared.unsupported_layout.store(true, Ordering::Relaxed);
+        return ctx.dsp.finish_buffer(0.0, 0.0, 0.0, &ctx.shared.meter);
+    }
+
+    let (in_interleaved, in_ch, in_l, in_r, total_frames) = if in_bufs.len() == 1 {
+        let b = &in_bufs[0];
+        if b.data.is_null() {
+            return ctx.dsp.finish_buffer(0.0, 0.0, 0.0, &ctx.shared.meter);
+        }
+        let ch = b.number_channels.max(1) as usize;
+        let len = (b.data_byte_size as usize) / std::mem::size_of::<f32>();
+        // SAFETY: Core Audio supplies valid float32 PCM slice for callback lifetime.
+        let slice = unsafe { std::slice::from_raw_parts(b.data.cast::<f32>(), len) };
+        (Some(slice), ch, &[][..], &[][..], len / ch)
+    } else {
+        let l = if in_bufs[0].data.is_null() {
+            &[]
+        } else {
+            let len = (in_bufs[0].data_byte_size as usize) / std::mem::size_of::<f32>();
+            // SAFETY: Valid float32 PCM slice for channel 0.
+            unsafe { std::slice::from_raw_parts(in_bufs[0].data.cast::<f32>(), len) }
+        };
+        let r = if in_bufs[1].data.is_null() {
+            &[]
+        } else {
+            let len = (in_bufs[1].data_byte_size as usize) / std::mem::size_of::<f32>();
+            // SAFETY: Valid float32 PCM slice for channel 1.
+            unsafe { std::slice::from_raw_parts(in_bufs[1].data.cast::<f32>(), len) }
+        };
+        (None, 2, l, r, l.len().max(r.len()))
+    };
+
+    let Some(au_chain) = ctx.au_chain.as_mut() else {
+        return ctx.dsp.finish_buffer(0.0, 0.0, 0.0, &ctx.shared.meter);
+    };
+
+    let target = ctx.shared.params.effective_target();
+    let (balance, mono) = ctx.shared.params.load_stereo();
+    let (pan_l, pan_r) = balance_gains(balance);
+    let mut raw_in_peak = 0.0_f32;
+    let mut left_peak = 0.0_f32;
+    let mut right_peak = 0.0_f32;
+
+    let mut offset = 0usize;
+    while offset < total_frames {
+        let chunk = (total_frames - offset).min(MAX_AU_FRAMES);
+        {
+            let (stage_l, stage_r) = au_chain.staging_buffers_mut();
+            for i in 0..chunk {
+                let frame = offset + i;
+                let (rl, rr) = if let Some(inter) = in_interleaved {
+                    let base = frame * in_ch;
+                    let l = inter[base];
+                    let r = if in_ch >= 2 { inter[base + 1] } else { l };
+                    (l, r)
+                } else {
+                    (
+                        in_l.get(frame).copied().unwrap_or(0.0),
+                        in_r.get(frame).copied().unwrap_or(0.0),
+                    )
+                };
+                let cl = if rl.is_finite() { rl } else { 0.0 };
+                let cr = if rr.is_finite() { rr } else { 0.0 };
+                raw_in_peak = raw_in_peak.max(cl.abs().max(cr.abs()));
+                stage_l[i] = cl;
+                stage_r[i] = cr;
+            }
+        }
+
+        au_chain.process_staged_in_place(chunk);
+        let (au_l, au_r) = au_chain.staging_buffers_mut();
+
+        let matched_mono = !stacked
+            && !planar_out
+            && out_count == 1
+            && in_bufs.len() == 1
+            && in_ch == 1
+            && out_bufs[0].number_channels <= 1;
+
+        for i in 0..chunk {
+            let frame = offset + i;
+            let gain = ctx.dsp.next_gain(target);
+            let (out_l, out_r) = if matched_mono {
+                let (_, mono_out) = ctx.dsp.process_sample(0, au_l[i], gain);
+                (mono_out, mono_out)
+            } else {
+                let (_, l, r) = ctx
+                    .dsp
+                    .process_stereo_frame(au_l[i], au_r[i], gain, pan_l, pan_r, mono);
+                (l, r)
+            };
+            left_peak = left_peak.max(out_l.abs());
+            right_peak = right_peak.max(out_r.abs());
+
+            if stacked {
+                let mono_mix = f32::midpoint(out_l, out_r);
+                for (buf_idx, ob) in out_bufs.iter_mut().enumerate() {
+                    if ob.data.is_null() {
+                        continue;
+                    }
+                    let out_ch = ob.number_channels.max(1) as usize;
+                    let total_samples = (ob.data_byte_size as usize) / std::mem::size_of::<f32>();
+                    let base = frame * out_ch;
+                    if base + out_ch > total_samples {
+                        continue;
+                    }
+                    let role = if buf_idx < ctx.stacked_buf_role_count {
+                        ctx.stacked_buf_roles[buf_idx]
+                    } else if out_ch == 1 {
+                        StackedOutRole::MonoMix
+                    } else {
+                        StackedOutRole::StereoInterleaved
+                    };
+                    // SAFETY: `base + out_ch <= total_samples` bounds-checked above.
+                    unsafe {
+                        let ptr = ob.data.cast::<f32>().add(base);
+                        match role {
+                            StackedOutRole::MonoMix => *ptr = mono_mix,
+                            StackedOutRole::PlanarLeft => *ptr = out_l,
+                            StackedOutRole::PlanarRight => *ptr = out_r,
+                            StackedOutRole::StereoInterleaved => {
+                                if out_ch == 1 {
+                                    *ptr = mono_mix;
+                                } else {
+                                    *ptr = out_l;
+                                    *ptr.add(1) = out_r;
+                                }
+                            }
+                            StackedOutRole::Zero => {}
+                        }
+                    }
+                }
+            } else if planar_out {
+                let samples = [out_l, out_r];
+                for (c, sample) in samples.iter().copied().enumerate().take(out_count.min(2)) {
+                    let b = &mut out_bufs[c];
+                    if !b.data.is_null() {
+                        let len = (b.data_byte_size as usize) / std::mem::size_of::<f32>();
+                        if frame < len {
+                            // SAFETY: `frame < len` bounds-checked against `data_byte_size`.
+                            unsafe {
+                                *b.data.cast::<f32>().add(frame) = sample;
+                            }
+                        }
+                    }
+                }
+            } else {
+                let ob = &mut out_bufs[0];
+                if !ob.data.is_null() {
+                    let out_ch = ob.number_channels.max(1) as usize;
+                    let total_samples = (ob.data_byte_size as usize) / std::mem::size_of::<f32>();
+                    let base = frame * out_ch;
+                    if base + out_ch <= total_samples {
+                        // SAFETY: `base + out_ch <= total_samples` bounds-checked above.
+                        unsafe {
+                            let ptr = ob.data.cast::<f32>().add(base);
+                            if out_ch == 1 {
+                                *ptr = f32::midpoint(out_l, out_r);
+                            } else {
+                                *ptr = out_l;
+                                *ptr.add(1) = out_r;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        offset += chunk;
+    }
+
+    ctx.dsp
+        .finish_buffer(raw_in_peak, left_peak, right_peak, &ctx.shared.meter)
 }
 
 /// Processes tap input (interleaved or planar) once through DSP and fans out each frame to
@@ -679,11 +944,15 @@ pub struct ProcessTapSession {
     /// Concrete live hardware sub-device UIDs backing this private aggregate.
     hw_output_uids: Vec<String>,
     process_obj_ids: Vec<u32>,
+    /// Ordered `(instance_id, component_id)` pairs hosted inside this tap (detects any reorder/edit).
+    au_slot_identities: Vec<(u64, AuComponentId)>,
+    /// Lock-free atomic handles for live bypass and parameter updates (`None` if slot failed init).
+    au_handles: Vec<Option<Arc<AuSlotHandle>>>,
     shared: Arc<RtShared>,
     ctx_ptr: *mut IoProcContext,
     io_proc_id: *mut c_void,
     agg_device_id: u32,
-    _agg_device: ca::AggregateDevice,
+    agg_device: Option<ca::AggregateDevice>,
     tap: ca::TapGuard,
     tap_desc: arc::R<ca::TapDesc>,
 }
@@ -706,10 +975,13 @@ impl std::fmt::Debug for ProcessTapSession {
 }
 
 /// Initial lock-free DSP parameters applied from sample frame 0 of a new `ProcessTapSession`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct TapInitialDsp {
     pub gain: f32,
     pub muted: bool,
+    /// When true on a newly attached tap for an already-playing app, initialize the gain smoother
+    /// at unity (`1.0`) so software volume / attenuation ramps smoothly without a step discontinuity.
+    pub ramp_gain_from_unity: bool,
     pub balance: f32,
     pub mono_downmix: bool,
     /// When true on a newly attached live tap, start the mono smoother at stereo (`0.0`) so
@@ -717,6 +989,8 @@ pub struct TapInitialDsp {
     pub ramp_mono_from_stereo: bool,
     pub eq_enabled: bool,
     pub eq_bands_db: [f32; EQ_BAND_COUNT],
+    /// Ordered Audio Unit effect chain to host inside this tap (pre-initialized off-RT).
+    pub au_effects: Vec<AuSlotSpec>,
 }
 
 impl Default for TapInitialDsp {
@@ -724,14 +998,19 @@ impl Default for TapInitialDsp {
         Self {
             gain: 1.0,
             muted: false,
+            ramp_gain_from_unity: false,
             balance: 0.0,
             mono_downmix: false,
             ramp_mono_from_stereo: false,
             eq_enabled: false,
             eq_bands_db: [0.0; EQ_BAND_COUNT],
+            au_effects: Vec::new(),
         }
     }
 }
+
+/// Pre-initialized Audio Unit effect chain + handles built off-RT before tearing down an old tap.
+pub type PrebuiltAuChain = (f64, Option<AuEffectChain>, Vec<Option<Arc<AuSlotHandle>>>);
 
 impl ProcessTapSession {
     /// Creates and starts a live process tap for `process_obj_ids` routed to a single `output_uid`
@@ -749,7 +1028,7 @@ impl ProcessTapSession {
             process_obj_ids,
             output_uid,
             hw_uids,
-            TapInitialDsp {
+            &TapInitialDsp {
                 gain: initial_gain,
                 muted: initial_muted,
                 ..Default::default()
@@ -764,7 +1043,28 @@ impl ProcessTapSession {
         process_obj_ids: Vec<u32>,
         output_uid: String,
         hw_output_uids: Vec<String>,
-        initial: TapInitialDsp,
+        initial: &TapInitialDsp,
+    ) -> Result<Self> {
+        Self::start_with_dsp_and_au(
+            app_key,
+            process_obj_ids,
+            output_uid,
+            hw_output_uids,
+            initial,
+            None,
+        )
+    }
+
+    /// Creates and starts a live process tap, adopting an optional pre-built Audio Unit chain
+    /// (built while a previous tap remained active to avoid direct-audio gaps) when its sample
+    /// rate matches the resolved aggregate device rate.
+    pub fn start_with_dsp_and_au(
+        app_key: String,
+        process_obj_ids: Vec<u32>,
+        output_uid: String,
+        hw_output_uids: Vec<String>,
+        initial: &TapInitialDsp,
+        prebuilt_au: Option<PrebuiltAuChain>,
     ) -> Result<Self> {
         if process_obj_ids.is_empty() {
             return Err(HalError::EmptyProcessList);
@@ -927,8 +1227,27 @@ impl ProcessTapSession {
             heartbeat: AtomicU64::new(0),
             consecutive_zeros: AtomicU32::new(0),
             unsupported_layout: AtomicBool::new(false),
+            ever_saw_nonzero_input: AtomicBool::new(false),
+            disarmed: AtomicBool::new(false),
         });
-        let effective_init = if initial.muted { 0.0 } else { initial.gain };
+        let (au_chain, au_handles) = match prebuilt_au {
+            Some((sr, chain, handles)) if (sr - f64::from(primary_sample_rate)).abs() < 1.0 => {
+                (chain, handles)
+            }
+            _ => AuEffectChain::build(&initial.au_effects, f64::from(primary_sample_rate)),
+        };
+        let au_slot_identities: Vec<(u64, AuComponentId)> = initial
+            .au_effects
+            .iter()
+            .map(|s| (s.instance_id, s.id))
+            .collect();
+        let effective_init = if initial.ramp_gain_from_unity {
+            1.0
+        } else if initial.muted {
+            0.0
+        } else {
+            initial.gain
+        };
         let ctx_box = Box::new(IoProcContext {
             shared: Arc::clone(&shared),
             dsp: TapDspProcessor::with_stereo(
@@ -937,6 +1256,7 @@ impl ProcessTapSession {
                 initial.mono_downmix && !initial.ramp_mono_from_stereo,
                 primary_sample_rate,
             ),
+            au_chain,
             tap_input_start,
             tap_input_count,
             is_stacked,
@@ -947,7 +1267,7 @@ impl ProcessTapSession {
 
         let mut io_proc_id: *mut c_void = std::ptr::null_mut();
         // SAFETY: `agg_device_id` is a live Core Audio aggregate device; `ctx_ptr` stays
-        // valid until Drop stops and destroys `io_proc_id`.
+        // valid until Drop disarms, stops, and confirms destruction of `io_proc_id`.
         let create_status = unsafe {
             AudioDeviceCreateIOProcID(
                 agg_device_id,
@@ -973,10 +1293,22 @@ impl ProcessTapSession {
                 total_input_streams,
             )
         {
-            // SAFETY: Clean up the registered IOProc before reclaiming `ctx_ptr`.
+            shared.disarmed.store(true, Ordering::Release);
+            // SAFETY: Only reclaim `ctx_ptr` after `AudioDeviceDestroyIOProcID` confirms detachment.
             unsafe {
-                let _ = AudioDeviceDestroyIOProcID(agg_device_id, io_proc_id);
-                drop(Box::from_raw(ctx_ptr));
+                let mut st = AudioDeviceDestroyIOProcID(agg_device_id, io_proc_id);
+                if !is_ioproc_detached(st) {
+                    drop(agg_device);
+                    st = AudioDeviceDestroyIOProcID(agg_device_id, io_proc_id);
+                }
+                if is_ioproc_detached(st) {
+                    drop(Box::from_raw(ctx_ptr));
+                } else {
+                    warn!(
+                        status = st,
+                        "AudioDeviceDestroyIOProcID failed during stream setup cleanup; keeping disarmed context allocated"
+                    );
+                }
             }
             return Err(err);
         }
@@ -984,10 +1316,22 @@ impl ProcessTapSession {
         // SAFETY: `io_proc_id` was just created and configured on `agg_device_id`.
         let start_status = unsafe { AudioDeviceStart(agg_device_id, io_proc_id) };
         if start_status != 0 {
-            // SAFETY: Clean up the registered IOProc before reclaiming `ctx_ptr`.
+            shared.disarmed.store(true, Ordering::Release);
+            // SAFETY: Only reclaim `ctx_ptr` after `AudioDeviceDestroyIOProcID` confirms detachment.
             unsafe {
-                let _ = AudioDeviceDestroyIOProcID(agg_device_id, io_proc_id);
-                drop(Box::from_raw(ctx_ptr));
+                let mut st = AudioDeviceDestroyIOProcID(agg_device_id, io_proc_id);
+                if !is_ioproc_detached(st) {
+                    drop(agg_device);
+                    st = AudioDeviceDestroyIOProcID(agg_device_id, io_proc_id);
+                }
+                if is_ioproc_detached(st) {
+                    drop(Box::from_raw(ctx_ptr));
+                } else {
+                    warn!(
+                        status = st,
+                        "AudioDeviceDestroyIOProcID failed after start failure; keeping disarmed context allocated"
+                    );
+                }
             }
             return Err(HalError::from_status(start_status, "AudioDeviceStart"));
         }
@@ -1012,11 +1356,13 @@ impl ProcessTapSession {
             output_uid,
             hw_output_uids,
             process_obj_ids,
+            au_slot_identities,
+            au_handles,
             shared,
             ctx_ptr,
             io_proc_id,
             agg_device_id,
-            _agg_device: agg_device,
+            agg_device: Some(agg_device),
             tap,
             tap_desc,
         })
@@ -1035,6 +1381,46 @@ impl ProcessTapSession {
     #[must_use]
     pub fn process_obj_ids(&self) -> &[u32] {
         &self.process_obj_ids
+    }
+
+    /// Ordered `(instance_id, component_id)` pairs hosted in this tap session.
+    #[must_use]
+    pub fn au_slot_identities(&self) -> &[(u64, AuComponentId)] {
+        &self.au_slot_identities
+    }
+
+    /// Live per-slot Audio Unit status aligned 1:1 with `au_slot_identities()`.
+    #[must_use]
+    pub fn au_slot_statuses(&self) -> Vec<AuSlotStatus> {
+        self.au_handles
+            .iter()
+            .map(|h| match h {
+                Some(handle) => handle.status(),
+                None => AuSlotStatus::FailedInit,
+            })
+            .collect()
+    }
+
+    /// Toggles bypass on an active Audio Unit slot by stable `instance_id` lock-free.
+    pub fn set_au_slot_enabled_by_id(&self, instance_id: u64, enabled: bool) {
+        if let Some(Some(handle)) = self
+            .au_handles
+            .iter()
+            .find(|h| h.as_ref().is_some_and(|x| x.instance_id == instance_id))
+        {
+            handle.set_enabled(enabled);
+        }
+    }
+
+    /// Updates a scalar parameter on an active Audio Unit slot by stable `instance_id` lock-free.
+    pub fn set_au_slot_param_by_id(&self, instance_id: u64, param_id: u32, value: f32) {
+        if let Some(Some(handle)) = self
+            .au_handles
+            .iter()
+            .find(|h| h.as_ref().is_some_and(|x| x.instance_id == instance_id))
+        {
+            handle.set_param(param_id, value);
+        }
     }
 
     /// Updates gain & mute lock-free (takes effect smoothly on the very next audio sample).
@@ -1091,13 +1477,15 @@ impl ProcessTapSession {
         }
     }
 
-    /// Reads watchdog health counters without draining VU peaks.
+    /// Reads watchdog health counters (`heartbeat, consecutive_zeros, unsupported_layout, ever_saw_nonzero_input`)
+    /// without draining VU peaks.
     #[must_use]
-    pub fn watchdog_counters(&self) -> (u64, u32, bool) {
+    pub fn watchdog_counters(&self) -> (u64, u32, bool, bool) {
         (
             self.shared.heartbeat.load(Ordering::Relaxed),
             self.shared.consecutive_zeros.load(Ordering::Relaxed),
             self.shared.unsupported_layout.load(Ordering::Relaxed),
+            self.shared.ever_saw_nonzero_input.load(Ordering::Relaxed),
         )
     }
 }
@@ -1105,15 +1493,32 @@ impl ProcessTapSession {
 impl Drop for ProcessTapSession {
     fn drop(&mut self) {
         debug!(app = %self.app_key, output = %self.output_uid, "Stopping ProcessTapSession");
+        self.shared.disarmed.store(true, Ordering::Release);
         // SAFETY: Stop and destroy IOProc synchronously before freeing `ctx_ptr`.
-        // Core Audio guarantees no callback runs after `AudioDeviceDestroyIOProcID` returns.
+        // Reclaim `ctx_ptr` ONLY when `AudioDeviceDestroyIOProcID` confirms detachment.
         unsafe {
+            let mut detached = self.io_proc_id.is_null();
             if !self.io_proc_id.is_null() {
-                let _ = AudioDeviceStop(self.agg_device_id, self.io_proc_id);
-                let _ = AudioDeviceDestroyIOProcID(self.agg_device_id, self.io_proc_id);
+                let proc_id = self.io_proc_id;
                 self.io_proc_id = std::ptr::null_mut();
+                let _ = AudioDeviceStop(self.agg_device_id, proc_id);
+                let mut st = AudioDeviceDestroyIOProcID(self.agg_device_id, proc_id);
+                if !is_ioproc_detached(st) {
+                    // Destroy the private aggregate device explicitly and re-check detachment so
+                    // unexpected transient errors do not permanently leak the hosted AU chain.
+                    let _ = self.agg_device.take();
+                    st = AudioDeviceDestroyIOProcID(self.agg_device_id, proc_id);
+                }
+                detached = is_ioproc_detached(st);
+                if !detached {
+                    warn!(
+                        app = %self.app_key,
+                        status = st,
+                        "AudioDeviceDestroyIOProcID failed on Drop even after aggregate teardown; keeping disarmed context allocated"
+                    );
+                }
             }
-            if !self.ctx_ptr.is_null() {
+            if detached && !self.ctx_ptr.is_null() {
                 drop(Box::from_raw(self.ctx_ptr));
                 self.ctx_ptr = std::ptr::null_mut();
             }
@@ -1207,10 +1612,13 @@ mod tests {
             heartbeat: AtomicU64::new(0),
             consecutive_zeros: AtomicU32::new(0),
             unsupported_layout: AtomicBool::new(false),
+            ever_saw_nonzero_input: AtomicBool::new(false),
+            disarmed: AtomicBool::new(false),
         });
         let mut ctx = IoProcContext {
             shared,
             dsp: TapDspProcessor::new(1.0, 48_000.0),
+            au_chain: None,
             tap_input_start: 0,
             tap_input_count: 1,
             is_stacked: true,

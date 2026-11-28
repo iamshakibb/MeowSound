@@ -3,6 +3,7 @@
 //! This is the ONLY crate in the workspace permitted to contain `unsafe` FFI code.
 //! Every `unsafe` block is isolated here with explicit safety invariants.
 
+pub mod au;
 pub mod device;
 pub mod ducking;
 pub mod error;
@@ -10,6 +11,12 @@ pub mod group;
 pub mod listener;
 pub mod process;
 pub mod tap;
+
+pub use au::{
+    AuComponentId, AuEffectChain, AuParamInfo, AuSlotHandle, AuSlotSpec, AuSlotStatus,
+    AudioUnitInfo, MAX_AU_EXPOSED_PARAMS, MAX_AU_SLOTS, inspect_audio_unit_params,
+    list_audio_unit_effects,
+};
 
 pub use device::{
     AudioDeviceInfo, DeviceKind, GROUP_UID_PREFIX, TransportKind, default_device_uid,
@@ -24,4 +31,4 @@ pub use group::{
 };
 pub use listener::{HalEvent, HalListenerGuard};
 pub use process::{AudioAppInfo, list_audio_apps, list_running_gui_bundle_ids};
-pub use tap::{ProcessTapSession, TapInitialDsp, TapTelemetry};
+pub use tap::{PrebuiltAuChain, ProcessTapSession, TapInitialDsp, TapTelemetry};

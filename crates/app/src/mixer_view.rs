@@ -29,9 +29,12 @@ use sound_mix_engine::{
     MixerSnapshot, OutputGroupConfig, OutputGroupStatus, canonical_app_key,
     hotkey_code_from_key_name,
 };
-use sound_mix_hal::{AudioDeviceInfo, DeviceKind};
+use sound_mix_hal::{
+    AuComponentId, AuSlotStatus, AudioDeviceInfo, DeviceKind, MAX_AU_EXPOSED_PARAMS, MAX_AU_SLOTS,
+};
 
 use crate::login_item::{is_launch_at_login_enabled, set_launch_at_login};
+use crate::macos_hotkeys::HotkeyBindings;
 use crate::macos_tray::{
     InstalledAppInfo, SystemPane, configure_popover_window, hide_popover_window, launch_app_bundle,
     list_running_addable_apps, load_app_icon_png, merge_installed_mac_apps, open_system_pane,
@@ -49,6 +52,18 @@ pub struct HotkeyStatusGlobal {
 }
 
 impl Global for HotkeyStatusGlobal {}
+
+/// Shared global status published by `MediaKeyTapManager` so Settings can show Accessibility
+/// permission status and tap health for opt-in Super Volume Keys.
+#[derive(Debug, Default)]
+pub struct MediaKeyStatusGlobal {
+    pub enabled: bool,
+    pub accessibility_trusted: bool,
+    pub tap_installed: bool,
+    pub error: Option<String>,
+}
+
+impl Global for MediaKeyStatusGlobal {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum OpenPicker {
@@ -81,6 +96,18 @@ struct EqDrawerState {
 struct DeviceEqDrawerState {
     device_uid: String,
     bands: [EqBandSliderEntry; EQ_BAND_COUNT],
+}
+
+struct AuParamSliderEntry {
+    slider: Entity<SliderState>,
+    _sub: Subscription,
+    last_synced: f32,
+}
+
+struct AuDrawerState {
+    app_key: String,
+    adding: bool,
+    param_sliders: HashMap<(u64, AuComponentId, u32), AuParamSliderEntry>,
 }
 
 struct GroupEditorState {
@@ -118,6 +145,8 @@ pub struct SoundMixView {
     app_sliders: HashMap<String, AppSliderEntry>,
     /// Lazy 10-band EQ + Balance sliders allocated ONLY for the currently expanded app.
     eq_drawer: Option<EqDrawerState>,
+    /// Lazy Audio Unit effects drawer & live parameter sliders for the currently expanded app.
+    au_drawer: Option<AuDrawerState>,
     /// Lazy 10-band Per-Device EQ sliders allocated ONLY when the System Output EQ drawer is open.
     device_eq_drawer: Option<DeviceEqDrawerState>,
     /// Inline "Save Custom EQ Preset" input inside the EQ drawer.
@@ -125,6 +154,10 @@ pub struct SoundMixView {
     preset_name_input: Entity<InputState>,
     /// Tracks which slider is actively being dragged so lagging engine snapshots never jitter the thumb.
     dragging_slider: Option<String>,
+    /// Tracks the starting device UID of an output slider gesture and suppresses remaining events
+    /// if the default output route or volume mode changes mid-drag.
+    out_drag_start_uid: Option<String>,
+    out_drag_invalidated: bool,
 
     // Native macOS app icons cached lazily by `.app` bundle path
     app_icons: HashMap<PathBuf, Option<Arc<Image>>>,
@@ -193,10 +226,21 @@ impl SoundMixView {
         subs.push(
             cx.subscribe(&out_slider, |this, _, ev: &SliderEvent, _| match ev {
                 SliderEvent::Change(val) => {
+                    if this.out_drag_invalidated {
+                        return;
+                    }
+                    let cur_uid = this.snapshot.default_output_uid.clone();
+                    if this.dragging_slider.as_deref() != Some("__sys_out__") {
+                        this.out_drag_start_uid.clone_from(&cur_uid);
+                    } else if this.out_drag_start_uid != cur_uid {
+                        this.out_drag_invalidated = true;
+                        this.cancel_active_drag();
+                        return;
+                    }
                     this.dragging_slider = Some("__sys_out__".into());
                     let scalar = (val.start() / 100.0).clamp(0.0, 1.0);
                     this.last_out_vol = val.start();
-                    if let Some(uid) = this.snapshot.default_output_uid.clone() {
+                    if let Some(uid) = cur_uid {
                         this.engine.send(EngineCommand::SetDeviceVolume {
                             uid,
                             is_input: false,
@@ -205,8 +249,14 @@ impl SoundMixView {
                     }
                 }
                 SliderEvent::Release(_) => {
+                    let was_invalidated = this.out_drag_invalidated;
+                    this.out_drag_invalidated = false;
+                    this.out_drag_start_uid = None;
                     if this.dragging_slider.as_deref() == Some("__sys_out__") {
                         this.dragging_slider = None;
+                    }
+                    if !was_invalidated && this.snapshot.output_volume_is_software {
+                        this.engine.send(EngineCommand::FlushConfig);
                     }
                 }
             }),
@@ -250,9 +300,19 @@ impl SoundMixView {
             }),
         );
 
-        // Auto-dismiss popover when clicking outside (unless pinned).
+        // Auto-dismiss popover when clicking outside (unless pinned), and refresh Accessibility
+        // trust status when returning focus from System Settings.
         subs.push(cx.observe_window_activation(window, |this, window, cx| {
-            if !window.is_window_active() {
+            if window.is_window_active() {
+                let uid = this.snapshot.default_output_uid.clone();
+                crate::apply_media_keys_now(
+                    cx,
+                    this.snapshot.config.super_volume_keys_enabled,
+                    this.snapshot.output_volume_is_software,
+                    uid.as_deref(),
+                );
+                cx.notify();
+            } else {
                 if this.cancel_active_drag() {
                     this.sync_from_engine(window, cx);
                 }
@@ -292,10 +352,13 @@ impl SoundMixView {
             last_alert_vol: init_alert,
             app_sliders: HashMap::new(),
             eq_drawer: None,
+            au_drawer: None,
             device_eq_drawer: None,
             saving_preset: false,
             preset_name_input,
             dragging_slider: None,
+            out_drag_start_uid: None,
+            out_drag_invalidated: false,
             app_icons: HashMap::new(),
             group_editor: None,
             group_name_input,
@@ -425,13 +488,25 @@ impl SoundMixView {
             self.launch_at_login = is_launch_at_login_enabled();
             self.engine.send(EngineCommand::RefreshNow);
             self.sync_from_engine(window, cx);
+            let uid = self.snapshot.default_output_uid.clone();
+            crate::apply_media_keys_now(
+                cx,
+                self.snapshot.config.super_volume_keys_enabled,
+                self.snapshot.output_volume_is_software,
+                uid.as_deref(),
+            );
             self.start_meter_loop(cx);
         } else {
             self.open_picker = None;
             self.saving_preset = false;
             self.app_action_error = None;
+            if let Some(ref mut d) = self.au_drawer {
+                d.adding = false;
+            }
             self.close_add_app_picker();
             self.stop_hotkey_recording(cx);
+            self.out_drag_invalidated = false;
+            self.out_drag_start_uid = None;
             self.cancel_active_drag();
             self.meter_task = None;
             hide_popover_window(window);
@@ -443,6 +518,15 @@ impl SoundMixView {
         let next = self.engine.snapshot();
         if next.revision == self.snapshot.revision && !self.app_sliders.is_empty() {
             return;
+        }
+
+        if self.dragging_slider.as_deref() == Some("__sys_out__")
+            && (next.default_output_uid != self.snapshot.default_output_uid
+                || next.output_volume_is_software != self.snapshot.output_volume_is_software)
+        {
+            self.out_drag_invalidated = true;
+            self.out_drag_start_uid = None;
+            self.cancel_active_drag();
         }
 
         let new_out = (next.output_volume.unwrap_or(1.0) * 100.0).round();
@@ -486,6 +570,7 @@ impl SoundMixView {
         }
         self.sync_app_sliders(window, cx);
         self.sync_eq_sliders(window, cx);
+        self.sync_au_drawer_sliders(window, cx);
         self.sync_device_eq_sliders(window, cx);
         self.cache_visible_app_icons();
         if self.add_app_open && !self.add_app_loading {
@@ -529,6 +614,7 @@ impl SoundMixView {
             && !drag_key.starts_with("__sys_")
             && !drag_key.starts_with("__eq_")
             && !drag_key.starts_with("__dev_eq_")
+            && !drag_key.starts_with("__au_")
             && !drag_key.starts_with("__bal__")
         {
             let still_mountable = self.snapshot.apps.iter().any(|a| {
@@ -598,16 +684,25 @@ impl SoundMixView {
         }
     }
 
+    fn current_hotkey_bindings(&self) -> HotkeyBindings {
+        HotkeyBindings {
+            popover: self.snapshot.config.popover_hotkey,
+            mute: self.snapshot.config.mute_hotkey,
+            mic_mute: self.snapshot.config.mic_mute_hotkey,
+            volume_up: self.snapshot.config.volume_up_hotkey,
+            volume_down: self.snapshot.config.volume_down_hotkey,
+        }
+    }
+
     fn toggle_eq_drawer(&mut self, app_key: &str, cx: &mut Context<Self>) {
         self.saving_preset = false;
-        // Cancel any active EQ or balance drag before closing OR replacing the current drawer.
-        if self
-            .dragging_slider
-            .as_deref()
-            .is_some_and(|k| k.starts_with("__eq_") || k.starts_with("__bal__"))
-        {
+        // Cancel any active EQ, AU, or balance drag before closing OR replacing the current drawer.
+        if self.dragging_slider.as_deref().is_some_and(|k| {
+            k.starts_with("__eq_") || k.starts_with("__bal__") || k.starts_with("__au_")
+        }) {
             self.cancel_active_drag();
         }
+        self.au_drawer = None;
         if self
             .eq_drawer
             .as_ref()
@@ -617,6 +712,7 @@ impl SoundMixView {
             cx.notify();
             return;
         }
+        self.open_picker = None;
 
         let (initial_bands, initial_balance_pct) = self
             .snapshot
@@ -721,6 +817,198 @@ impl SoundMixView {
         cx.notify();
     }
 
+    fn toggle_au_drawer(&mut self, app_key: &str, cx: &mut Context<Self>) {
+        if self.dragging_slider.as_deref().is_some_and(|k| {
+            k.starts_with("__au_") || k.starts_with("__eq_") || k.starts_with("__bal__")
+        }) {
+            self.cancel_active_drag();
+        }
+        self.eq_drawer = None;
+        self.saving_preset = false;
+        if self
+            .au_drawer
+            .as_ref()
+            .is_some_and(|d| d.app_key == app_key)
+        {
+            self.au_drawer = None;
+            cx.notify();
+            return;
+        }
+        self.open_picker = None;
+        let mut drawer = AuDrawerState {
+            app_key: app_key.to_owned(),
+            adding: false,
+            param_sliders: HashMap::new(),
+        };
+        self.populate_au_sliders(&mut drawer, cx);
+        self.au_drawer = Some(drawer);
+        cx.notify();
+    }
+
+    fn populate_au_sliders(&self, drawer: &mut AuDrawerState, cx: &mut Context<Self>) {
+        let Some(row) = self
+            .snapshot
+            .apps
+            .iter()
+            .find(|a| a.info.app_key == drawer.app_key)
+        else {
+            drawer.param_sliders.clear();
+            return;
+        };
+        let mut wanted_keys: HashSet<(u64, AuComponentId, u32)> = HashSet::new();
+        for slot in &row.rule.au_effects {
+            let slot_id = slot.instance_id;
+            let comp_id = slot.id;
+            let Some(infos) = self.snapshot.au_param_cache.get(&comp_id) else {
+                continue;
+            };
+            for info in infos.iter().take(MAX_AU_EXPOSED_PARAMS) {
+                wanted_keys.insert((slot_id, comp_id, info.id));
+                let cur_val = slot
+                    .param_value(info.id)
+                    .unwrap_or(info.default)
+                    .clamp(info.min, info.max);
+                drawer
+                    .param_sliders
+                    .entry((slot_id, comp_id, info.id))
+                    .or_insert_with(|| {
+                        let span = (info.max - info.min).abs();
+                        let step = if span >= 500.0 {
+                            10.0
+                        } else if span >= 50.0 {
+                            1.0
+                        } else if span >= 5.0 {
+                            0.1
+                        } else if span >= 0.5 {
+                            0.01
+                        } else {
+                            (span / 100.0).max(1e-4)
+                        };
+                        let slider = cx.new(|_| {
+                            SliderState::new()
+                                .min(info.min)
+                                .max(info.max)
+                                .default_value(cur_val)
+                                .step(step)
+                        });
+                        let app_k = drawer.app_key.clone();
+                        let pid = info.id;
+                        let min_v = info.min;
+                        let max_v = info.max;
+                        let drag_tag = format!("__au_{slot_id}_{pid}__");
+                        let sub =
+                            cx.subscribe(&slider, move |this, _, ev: &SliderEvent, _| match ev {
+                                SliderEvent::Change(val) => {
+                                    this.dragging_slider = Some(drag_tag.clone());
+                                    let clamped = val.start().clamp(min_v, max_v);
+                                    if let Some(ref mut d) = this.au_drawer
+                                        && d.app_key == app_k
+                                        && let Some(e) =
+                                            d.param_sliders.get_mut(&(slot_id, comp_id, pid))
+                                    {
+                                        e.last_synced = clamped;
+                                    }
+                                    this.engine.send(EngineCommand::SetAppAuEffectParam {
+                                        app_key: app_k.clone(),
+                                        instance_id: slot_id,
+                                        param_id: pid,
+                                        value: clamped,
+                                    });
+                                }
+                                SliderEvent::Release(_) => {
+                                    if this.dragging_slider.as_deref() == Some(drag_tag.as_str()) {
+                                        this.dragging_slider = None;
+                                    }
+                                    this.engine.send(EngineCommand::FlushConfig);
+                                }
+                            });
+                        AuParamSliderEntry {
+                            slider,
+                            _sub: sub,
+                            last_synced: cur_val,
+                        }
+                    });
+            }
+        }
+        drawer.param_sliders.retain(|k, _| wanted_keys.contains(k));
+    }
+
+    fn sync_au_drawer_sliders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(app_key) = self.au_drawer.as_ref().map(|d| d.app_key.clone()) else {
+            return;
+        };
+        let valid = self
+            .snapshot
+            .apps
+            .iter()
+            .any(|a| a.info.app_key == app_key && !a.rule.ignored && !a.bypassed_for_call);
+        if !valid {
+            if self
+                .dragging_slider
+                .as_deref()
+                .is_some_and(|k| k.starts_with("__au_"))
+            {
+                self.cancel_active_drag();
+            }
+            self.au_drawer = None;
+            return;
+        }
+        let Some(mut drawer) = self.au_drawer.take() else {
+            return;
+        };
+        self.populate_au_sliders(&mut drawer, cx);
+        // Cancel any active AU slider drag whose slot/parameter disappeared (e.g. removed or reset).
+        if let Some(ref drag_key) = self.dragging_slider
+            && let Some(rest) = drag_key.strip_prefix("__au_")
+        {
+            let still_present = rest
+                .strip_suffix("__")
+                .and_then(|pair| pair.split_once('_'))
+                .and_then(|(s, p)| Some((s.parse::<u64>().ok()?, p.parse::<u32>().ok()?)))
+                .is_some_and(|(sid, pid)| {
+                    drawer
+                        .param_sliders
+                        .keys()
+                        .any(|(k_sid, _, k_pid)| *k_sid == sid && *k_pid == pid)
+                });
+            if !still_present {
+                self.cancel_active_drag();
+            }
+        }
+        if let Some(row) = self
+            .snapshot
+            .apps
+            .iter()
+            .find(|a| a.info.app_key == drawer.app_key)
+        {
+            for slot in &row.rule.au_effects {
+                let slot_id = slot.instance_id;
+                let comp_id = slot.id;
+                let Some(infos) = self.snapshot.au_param_cache.get(&comp_id) else {
+                    continue;
+                };
+                for info in infos.iter().take(MAX_AU_EXPOSED_PARAMS) {
+                    let drag_tag = format!("__au_{slot_id}_{}__", info.id);
+                    let target = slot
+                        .param_value(info.id)
+                        .unwrap_or(info.default)
+                        .clamp(info.min, info.max);
+                    let eps = ((info.max - info.min).abs() / 1000.0).clamp(1e-5, 1e-3);
+                    if let Some(entry) = drawer.param_sliders.get_mut(&(slot_id, comp_id, info.id))
+                        && self.dragging_slider.as_deref() != Some(drag_tag.as_str())
+                        && (target - entry.last_synced).abs() >= eps
+                    {
+                        entry.last_synced = target;
+                        entry
+                            .slider
+                            .update(cx, |s, cx| s.set_value(target, window, cx));
+                    }
+                }
+            }
+        }
+        self.au_drawer = Some(drawer);
+    }
+
     fn toggle_picker(&mut self, picker: OpenPicker, cx: &mut Context<Self>) {
         if self.open_picker.as_ref() == Some(&picker) {
             self.open_picker = None;
@@ -728,7 +1016,7 @@ impl SoundMixView {
             if self
                 .dragging_slider
                 .as_deref()
-                .is_some_and(|k| k.starts_with("__dev_eq_"))
+                .is_some_and(|k| k.starts_with("__dev_eq_") || k.starts_with("__au_"))
             {
                 self.cancel_active_drag();
             }
@@ -990,6 +1278,10 @@ impl SoundMixView {
                     .eq_drawer
                     .as_ref()
                     .is_some_and(|d| d.app_key == a.info.app_key)
+                    || self
+                        .au_drawer
+                        .as_ref()
+                        .is_some_and(|d| d.app_key == a.info.app_key)
                     || self.open_picker.as_ref()
                         == Some(&OpenPicker::AppOutput(a.info.app_key.clone()))
                     || self.dragging_slider.as_deref() == Some(a.info.app_key.as_str());
@@ -1393,14 +1685,33 @@ impl SoundMixView {
                             .justify_between()
                             .gap_2()
                             .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                    .text_color(fg)
-                                    .child("Output"),
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(fg)
+                                            .child("Output"),
+                                    )
+                                    .when(self.snapshot.output_volume_is_software, |el| {
+                                        el.child(
+                                            div()
+                                                .px_1()
+                                                .rounded_sm()
+                                                .bg(cx.theme().secondary)
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child("SW"),
+                                        )
+                                    }),
                             )
                             .child(
                                 h_flex()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .items_center()
                                     .gap_1()
                                     .when_some(out_uid_for_eq, |el, eq_uid| {
@@ -1425,7 +1736,10 @@ impl SoundMixView {
                                         Button::new("pick-sys-out")
                                             .xsmall()
                                             .ghost()
-                                            .label(format!("{out_name} ▾"))
+                                            .label(format!(
+                                                "{} ▾",
+                                                truncate_label(&out_name, 22)
+                                            ))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.toggle_picker(OpenPicker::SystemOutput, cx);
                                             })),
@@ -1909,6 +2223,304 @@ impl SoundMixView {
             )
     }
 
+    fn render_au_drawer(
+        &self,
+        row: &AppMixerRow,
+        drawer: &AuDrawerState,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let bg = theme.background;
+        let secondary = theme.secondary;
+        let border = theme.border;
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+
+        let app_key = row.info.app_key.clone();
+        let slots = &row.rule.au_effects;
+        let total_slots = slots.len();
+        let can_add = total_slots < MAX_AU_SLOTS && !self.snapshot.available_au_effects.is_empty();
+
+        v_flex()
+            .mt_1()
+            .p_2()
+            .rounded_md()
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .gap_1p5()
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(fg)
+                            .child(format!("Audio Unit Effects ({total_slots}/{MAX_AU_SLOTS})")),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("au-add-toggle-{app_key}")))
+                            .xsmall()
+                            .outline()
+                            .disabled(!can_add && !drawer.adding)
+                            .label(if drawer.adding { "Close" } else { "+ Add AU" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(ref mut d) = this.au_drawer {
+                                    d.adding = !d.adding;
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            )
+            .when(drawer.adding, |el| {
+                let k_add = app_key.clone();
+                el.child(
+                    v_flex()
+                        .id(SharedString::from(format!("au-catalog-{app_key}")))
+                        .max_h(px(150.0))
+                        .overflow_y_scroll()
+                        .p_1()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(border)
+                        .bg(secondary)
+                        .gap_0p5()
+                        .children(self.snapshot.available_au_effects.iter().enumerate().map(
+                            |(fx_idx, fx)| {
+                                let k_click = k_add.clone();
+                                let fx_id = fx.id;
+                                let fx_name = fx.name.clone();
+                                let mfr = fx.manufacturer.clone();
+                                h_flex()
+                                    .id(SharedString::from(format!(
+                                        "au-pick-{k_click}-{fx_idx}"
+                                    )))
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(fg)
+                                            .child(fx.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(mfr),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(ref mut d) = this.au_drawer {
+                                            d.adding = false;
+                                        }
+                                        this.engine.send(EngineCommand::AddAppAuEffect {
+                                            app_key: k_click.clone(),
+                                            id: fx_id,
+                                            name: fx_name.clone(),
+                                        });
+                                        cx.notify();
+                                    }))
+                            },
+                        )),
+                )
+            })
+            .when(slots.is_empty() && !drawer.adding, |el| {
+                el.child(div().text_xs().text_color(muted).child(
+                    "No Audio Units loaded. Click + Add AU to insert macOS effects (AULowpass, AUDynamicsProcessor, AUPeakLimiter, etc.).",
+                ))
+            })
+            .children(slots.iter().enumerate().map(|(slot_idx, slot)| {
+                let slot_id = slot.instance_id;
+                let key_toggle = app_key.clone();
+                let key_move_up = app_key.clone();
+                let key_move_down = app_key.clone();
+                let key_remove = app_key.clone();
+                let params_meta = self.snapshot.au_param_cache.get(&slot.id);
+                let danger = theme.danger;
+                let status_badge: Option<String> = match row.au_slot_statuses.get(slot_idx).copied()
+                {
+                    Some(AuSlotStatus::FailedInit) => Some("Failed".to_owned()),
+                    Some(AuSlotStatus::Faulted(n)) => Some(format!("Fault ({n})")),
+                    _ => None,
+                };
+                v_flex()
+                    .p_1p5()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(border)
+                    .bg(secondary)
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Switch::new(SharedString::from(format!(
+                                            "au-en-{app_key}-{slot_id}"
+                                        )))
+                                        .small()
+                                        .checked(slot.enabled)
+                                        .label(slot.name.clone())
+                                        .on_change(cx.listener(
+                                            move |this, checked: &bool, _, _| {
+                                                this.engine.send(
+                                                    EngineCommand::SetAppAuEffectEnabled {
+                                                        app_key: key_toggle.clone(),
+                                                        instance_id: slot_id,
+                                                        enabled: *checked,
+                                                    },
+                                                );
+                                            },
+                                        )),
+                                    )
+                                    .when_some(status_badge, |el, txt| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px_1()
+                                                .rounded_sm()
+                                                .bg(danger)
+                                                .text_xs()
+                                                .text_color(bg)
+                                                .child(txt),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap_0p5()
+                                    .when(slot_idx > 0, |btns| {
+                                        btns.child(
+                                            Button::new(SharedString::from(format!(
+                                                "au-up-{app_key}-{slot_id}"
+                                            )))
+                                            .xsmall()
+                                            .ghost()
+                                            .label("↑")
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                if this
+                                                    .dragging_slider
+                                                    .as_deref()
+                                                    .is_some_and(|k| k.starts_with("__au_"))
+                                                {
+                                                    this.cancel_active_drag();
+                                                }
+                                                this.engine.send(EngineCommand::MoveAppAuEffect {
+                                                    app_key: key_move_up.clone(),
+                                                    instance_id: slot_id,
+                                                    up: true,
+                                                });
+                                            })),
+                                        )
+                                    })
+                                    .when(slot_idx + 1 < total_slots, |btns| {
+                                        btns.child(
+                                            Button::new(SharedString::from(format!(
+                                                "au-dn-{app_key}-{slot_id}"
+                                            )))
+                                            .xsmall()
+                                            .ghost()
+                                            .label("↓")
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                if this
+                                                    .dragging_slider
+                                                    .as_deref()
+                                                    .is_some_and(|k| k.starts_with("__au_"))
+                                                {
+                                                    this.cancel_active_drag();
+                                                }
+                                                this.engine.send(EngineCommand::MoveAppAuEffect {
+                                                    app_key: key_move_down.clone(),
+                                                    instance_id: slot_id,
+                                                    up: false,
+                                                });
+                                            })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "au-rm-{app_key}-{slot_id}"
+                                        )))
+                                        .xsmall()
+                                        .ghost()
+                                        .label("×")
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            if this
+                                                .dragging_slider
+                                                .as_deref()
+                                                .is_some_and(|k| k.starts_with("__au_"))
+                                            {
+                                                this.cancel_active_drag();
+                                            }
+                                            this.engine.send(EngineCommand::RemoveAppAuEffect {
+                                                app_key: key_remove.clone(),
+                                                instance_id: slot_id,
+                                            });
+                                        })),
+                                    ),
+                            ),
+                    )
+                    .when_some(params_meta, |el, list| {
+                        let comp_id = slot.id;
+                        el.children(list.iter().take(MAX_AU_EXPOSED_PARAMS).filter_map(move |p| {
+                            let slider_entry = drawer.param_sliders.get(&(slot_id, comp_id, p.id))?;
+                            let val_txt = format_au_param_value(
+                                slider_entry.last_synced,
+                                &p.unit_label,
+                            );
+                            Some(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(p.name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_xs()
+                                                    .text_color(fg)
+                                                    .child(val_txt),
+                                            ),
+                                    )
+                                    .child(Slider::new(&slider_entry.slider)),
+                            )
+                        }))
+                    })
+            }))
+    }
+
     fn render_device_eq_drawer(
         &self,
         device_name: &str,
@@ -2136,6 +2748,11 @@ impl SoundMixView {
             .eq_drawer
             .as_ref()
             .is_some_and(|d| d.app_key == app_key);
+        let has_au = row.rule.has_active_au_effects();
+        let au_open = self
+            .au_drawer
+            .as_ref()
+            .is_some_and(|d| d.app_key == app_key);
 
         let route_label = self.device_name(row.rule.output_uid.as_deref(), "Default Output");
 
@@ -2156,6 +2773,11 @@ impl SoundMixView {
             .as_ref()
             .filter(|d| d.app_key == app_key)
             .map(|d| self.render_eq_drawer(idx, row, d, cx).into_any_element());
+        let au_drawer_el = self
+            .au_drawer
+            .as_ref()
+            .filter(|d| d.app_key == app_key)
+            .map(|d| self.render_au_drawer(row, d, cx).into_any_element());
 
         let peak = row.vu.mono_peak().clamp(0.0, 1.0);
         let meter_color = if peak > 0.85 {
@@ -2342,6 +2964,7 @@ impl SoundMixView {
                             })
                             .when(!ignored && !row.bypassed_for_call, |el| {
                                 let k_eq = app_key.clone();
+                                let k_au = app_key.clone();
                                 el.child(
                                     Button::new(SharedString::from(format!("eq-app-{app_key}")))
                                         .xsmall()
@@ -2357,6 +2980,21 @@ impl SoundMixView {
                                             this.toggle_eq_drawer(&k_eq, cx);
                                         })),
                                 )
+                                .child(
+                                    Button::new(SharedString::from(format!("au-app-{app_key}")))
+                                        .xsmall()
+                                        .ghost()
+                                        .label(if has_au {
+                                            "FX ●"
+                                        } else if au_open {
+                                            "FX ▴"
+                                        } else {
+                                            "FX"
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_au_drawer(&k_au, cx);
+                                        })),
+                                )
                             })
                             .when(row.rule.is_modified() || ignored, |el| {
                                 let k = app_key.clone();
@@ -2366,6 +3004,7 @@ impl SoundMixView {
                                         .ghost()
                                         .label("Reset")
                                         .on_click(cx.listener(move |this, _, _, _| {
+                                            this.cancel_active_drag();
                                             this.engine.send(EngineCommand::ResetApp {
                                                 app_key: k.clone(),
                                             });
@@ -2450,6 +3089,7 @@ impl SoundMixView {
                 )
                 .children(picker_el)
                 .children(eq_drawer_el)
+                .children(au_drawer_el)
             })
     }
 
@@ -2756,6 +3396,8 @@ impl SoundMixView {
             HotkeySlot::Popover => "hk-record-popover",
             HotkeySlot::Mute => "hk-record-mute",
             HotkeySlot::MicMute => "hk-record-mic-mute",
+            HotkeySlot::VolumeUp => "hk-record-vol-up",
+            HotkeySlot::VolumeDown => "hk-record-vol-down",
         };
         let pill_text = if is_recording {
             "Press shortcut…".to_owned()
@@ -3237,6 +3879,9 @@ impl SoundMixView {
                         cx.notify();
                     })),
             )
+            .when_some(login_err, |el, msg| {
+                el.child(div().text_xs().text_color(danger).child(msg))
+            })
             .child(
                 h_flex()
                     .items_center()
@@ -3252,13 +3897,8 @@ impl SoundMixView {
                                     this.stop_hotkey_recording(cx);
                                 }
                                 this.snapshot.config.global_hotkeys_enabled = *checked;
-                                crate::apply_hotkeys_now(
-                                    cx,
-                                    *checked,
-                                    this.snapshot.config.popover_hotkey,
-                                    this.snapshot.config.mute_hotkey,
-                                    this.snapshot.config.mic_mute_hotkey,
-                                );
+                                let bindings = this.current_hotkey_bindings();
+                                crate::apply_hotkeys_now(cx, *checked, bindings);
                                 this.engine
                                     .send(EngineCommand::SetGlobalHotkeysEnabled(*checked));
                                 cx.notify();
@@ -3268,7 +3908,11 @@ impl SoundMixView {
                         self.snapshot.config.popover_hotkey != HotkeyBinding::default_popover()
                             || self.snapshot.config.mute_hotkey != HotkeyBinding::default_mute()
                             || self.snapshot.config.mic_mute_hotkey
-                                != HotkeyBinding::default_mic_mute(),
+                                != HotkeyBinding::default_mic_mute()
+                            || self.snapshot.config.volume_up_hotkey
+                                != HotkeyBinding::default_volume_up()
+                            || self.snapshot.config.volume_down_hotkey
+                                != HotkeyBinding::default_volume_down(),
                         |el| {
                             el.child(
                                 Button::new("hk-reset-btn")
@@ -3277,18 +3921,21 @@ impl SoundMixView {
                                     .label("Reset")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.stop_hotkey_recording(cx);
-                                        let def_pop = HotkeyBinding::default_popover();
-                                        let def_mute = HotkeyBinding::default_mute();
-                                        let def_mic = HotkeyBinding::default_mic_mute();
-                                        this.snapshot.config.popover_hotkey = def_pop;
-                                        this.snapshot.config.mute_hotkey = def_mute;
-                                        this.snapshot.config.mic_mute_hotkey = def_mic;
+                                        this.snapshot.config.popover_hotkey =
+                                            HotkeyBinding::default_popover();
+                                        this.snapshot.config.mute_hotkey =
+                                            HotkeyBinding::default_mute();
+                                        this.snapshot.config.mic_mute_hotkey =
+                                            HotkeyBinding::default_mic_mute();
+                                        this.snapshot.config.volume_up_hotkey =
+                                            HotkeyBinding::default_volume_up();
+                                        this.snapshot.config.volume_down_hotkey =
+                                            HotkeyBinding::default_volume_down();
+                                        let bindings = this.current_hotkey_bindings();
                                         crate::apply_hotkeys_now(
                                             cx,
                                             this.snapshot.config.global_hotkeys_enabled,
-                                            def_pop,
-                                            def_mute,
-                                            def_mic,
+                                            bindings,
                                         );
                                         this.engine.send(EngineCommand::ResetHotkeysToDefault);
                                         cx.notify();
@@ -3318,6 +3965,18 @@ impl SoundMixView {
                         HotkeySlot::MicMute,
                         self.snapshot.config.mic_mute_hotkey,
                         cx,
+                    ))
+                    .child(self.render_hotkey_row(
+                        "Output Volume Up",
+                        HotkeySlot::VolumeUp,
+                        self.snapshot.config.volume_up_hotkey,
+                        cx,
+                    ))
+                    .child(self.render_hotkey_row(
+                        "Output Volume Down",
+                        HotkeySlot::VolumeDown,
+                        self.snapshot.config.volume_down_hotkey,
+                        cx,
                     )),
             )
             .when_some(self.hotkey_record_hint.clone(), |el, msg| {
@@ -3334,9 +3993,99 @@ impl SoundMixView {
                     .and_then(|s| s.error.clone()),
                 |el, msg| el.child(div().text_xs().text_color(danger).child(msg)),
             )
-            .when_some(login_err, |el, msg| {
-                el.child(div().text_xs().text_color(danger).child(msg))
-            })
+            .child(
+                v_flex()
+                    .pt_1()
+                    .gap_1()
+                    .child(
+                        Switch::new("sw-super-vol-keys")
+                            .small()
+                            .checked(self.snapshot.config.super_volume_keys_enabled)
+                            .label("Super Volume Keys (F10/F11/F12 on HDMI/DAC)")
+                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                if !this
+                                    .engine
+                                    .try_send(EngineCommand::SetSuperVolumeKeysEnabled(*checked))
+                                {
+                                    return;
+                                }
+                                this.snapshot.config.super_volume_keys_enabled = *checked;
+                                let sw_out = this.snapshot.output_volume_is_software;
+                                let uid = this.snapshot.default_output_uid.clone();
+                                crate::apply_media_keys_now(cx, *checked, sw_out, uid.as_deref());
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().text_xs().text_color(muted_fg).child(
+                        "Control fixed-volume HDMI displays, USB DACs & Output Groups with keyboard volume keys (or ⌃⌥⌘↑/↓ with zero permissions).",
+                    ))
+                    .when(self.snapshot.config.super_volume_keys_enabled, |el| {
+                        let mk = cx.try_global::<MediaKeyStatusGlobal>();
+                        let trusted = mk.is_some_and(|m| m.accessibility_trusted);
+                        let tap_installed = mk.is_some_and(|m| m.tap_installed);
+                        let err_msg = mk.and_then(|m| m.error.clone());
+                        let healthy = trusted && tap_installed;
+                        el.when(!healthy, |inner| {
+                            let btn_label = if trusted { "Retry" } else { "Grant…" };
+                            let needs_prompt = !trusted;
+                            inner.child(
+                                h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_xs()
+                                            .text_color(warning)
+                                            .child(err_msg.unwrap_or_else(|| {
+                                                if trusted {
+                                                    "Media key tap inactive — click Retry to re-enable."
+                                                        .to_owned()
+                                                } else {
+                                                    "Accessibility permission needed for F10/F11/F12."
+                                                        .to_owned()
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("ax-prompt-btn")
+                                            .xsmall()
+                                            .outline()
+                                            .label(btn_label)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let uid = this.snapshot.default_output_uid.clone();
+                                                if needs_prompt {
+                                                    crate::request_accessibility_and_sync(
+                                                        cx,
+                                                        this.snapshot
+                                                            .config
+                                                            .super_volume_keys_enabled,
+                                                        this.snapshot.output_volume_is_software,
+                                                        uid.as_deref(),
+                                                    );
+                                                } else {
+                                                    crate::reinstall_media_keys_now(
+                                                        cx,
+                                                        this.snapshot
+                                                            .config
+                                                            .super_volume_keys_enabled,
+                                                        this.snapshot.output_volume_is_software,
+                                                        uid.as_deref(),
+                                                    );
+                                                }
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                        })
+                        .when(healthy, |inner| {
+                            inner.child(div().text_xs().text_color(muted_fg).child(
+                                "Accessibility granted — intercepts F10/F11/F12 only when active output lacks hardware volume.",
+                            ))
+                        })
+                    }),
+            )
             // Multi-Device Output Groups
             .child(
                 h_flex()
@@ -3933,35 +4682,39 @@ impl Render for SoundMixView {
                         cx.notify();
                         return;
                     }
-                    let other_conflict = match slot {
-                        HotkeySlot::Popover => {
-                            if this.snapshot.config.mute_hotkey == candidate {
-                                Some("Toggle Output Mute")
-                            } else if this.snapshot.config.mic_mute_hotkey == candidate {
-                                Some("Toggle Mic Mute")
-                            } else {
-                                None
-                            }
-                        }
-                        HotkeySlot::Mute => {
-                            if this.snapshot.config.popover_hotkey == candidate {
-                                Some("Toggle Popover")
-                            } else if this.snapshot.config.mic_mute_hotkey == candidate {
-                                Some("Toggle Mic Mute")
-                            } else {
-                                None
-                            }
-                        }
-                        HotkeySlot::MicMute => {
-                            if this.snapshot.config.popover_hotkey == candidate {
-                                Some("Toggle Popover")
-                            } else if this.snapshot.config.mute_hotkey == candidate {
-                                Some("Toggle Output Mute")
-                            } else {
-                                None
-                            }
-                        }
-                    };
+                    let all_slots = [
+                        (
+                            HotkeySlot::Popover,
+                            "Toggle Popover",
+                            this.snapshot.config.popover_hotkey,
+                        ),
+                        (
+                            HotkeySlot::Mute,
+                            "Toggle Output Mute",
+                            this.snapshot.config.mute_hotkey,
+                        ),
+                        (
+                            HotkeySlot::MicMute,
+                            "Toggle Mic Mute",
+                            this.snapshot.config.mic_mute_hotkey,
+                        ),
+                        (
+                            HotkeySlot::VolumeUp,
+                            "Output Volume Up",
+                            this.snapshot.config.volume_up_hotkey,
+                        ),
+                        (
+                            HotkeySlot::VolumeDown,
+                            "Output Volume Down",
+                            this.snapshot.config.volume_down_hotkey,
+                        ),
+                    ];
+                    let other_conflict = all_slots
+                        .iter()
+                        .find(|(other_slot, _, other_b)| {
+                            *other_slot != slot && *other_b == candidate
+                        })
+                        .map(|(_, label, _)| *label);
                     if let Some(other_name) = other_conflict {
                         this.hotkey_record_hint = Some(format!(
                             "Already assigned to {other_name} — press another shortcut (Esc to cancel)"
@@ -3973,16 +4726,19 @@ impl Render for SoundMixView {
                         HotkeySlot::Popover => this.snapshot.config.popover_hotkey = candidate,
                         HotkeySlot::Mute => this.snapshot.config.mute_hotkey = candidate,
                         HotkeySlot::MicMute => this.snapshot.config.mic_mute_hotkey = candidate,
+                        HotkeySlot::VolumeUp => this.snapshot.config.volume_up_hotkey = candidate,
+                        HotkeySlot::VolumeDown => {
+                            this.snapshot.config.volume_down_hotkey = candidate;
+                        }
                     }
                     this.recording_hotkey = None;
                     this.hotkey_record_hint = None;
                     crate::set_hotkeys_suspended(cx, false);
+                    let bindings = this.current_hotkey_bindings();
                     crate::apply_hotkeys_now(
                         cx,
                         this.snapshot.config.global_hotkeys_enabled,
-                        this.snapshot.config.popover_hotkey,
-                        this.snapshot.config.mute_hotkey,
-                        this.snapshot.config.mic_mute_hotkey,
+                        bindings,
                     );
                     this.engine.send(EngineCommand::SetHotkeyBinding {
                         slot,
@@ -3994,6 +4750,11 @@ impl Render for SoundMixView {
                 if ev.keystroke.key == "escape" {
                     if this.add_app_open {
                         this.close_add_app_picker();
+                        cx.notify();
+                    } else if this.au_drawer.as_ref().is_some_and(|d| d.adding) {
+                        if let Some(ref mut d) = this.au_drawer {
+                            d.adding = false;
+                        }
                         cx.notify();
                     } else if this.saving_preset {
                         this.saving_preset = false;
@@ -4075,9 +4836,51 @@ fn format_balance_label(pct: f32) -> String {
     }
 }
 
+/// Truncates a long device label gracefully with an ellipsis so popover headers stay within 376pt.
+fn truncate_label(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+/// Formats a hosted Audio Unit scalar parameter value with clean precision and optional unit suffix.
+fn format_au_param_value(val: f32, unit: &str) -> String {
+    if !val.is_finite() {
+        return "0".to_owned();
+    }
+    let clean = if val.abs() < 1e-5 { 0.0 } else { val };
+    let num = if clean.abs() >= 100.0 {
+        format!("{clean:.0}")
+    } else if clean.abs() >= 10.0 {
+        format!("{clean:.1}")
+    } else if clean.abs() >= 1.0 || clean == 0.0 {
+        format!("{clean:.2}")
+    } else {
+        format!("{clean:.3}")
+    };
+    if unit.is_empty() {
+        num
+    } else {
+        format!("{num} {unit}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn au_param_value_formatting_handles_small_and_large_ranges() {
+        assert_eq!(format_au_param_value(0.001, "s"), "0.001 s");
+        assert_eq!(format_au_param_value(0.0, "dB"), "0.00 dB");
+        assert_eq!(format_au_param_value(12.5, "Hz"), "12.5 Hz");
+        assert_eq!(format_au_param_value(1000.0, "Hz"), "1000 Hz");
+        assert_eq!(format_au_param_value(f32::NAN, "dB"), "0");
+    }
 
     #[test]
     fn eq_db_labels_never_render_signed_zero() {
@@ -4130,6 +4933,7 @@ mod tests {
                 is_live: true,
                 is_running: true,
                 vu: VuReading::default(),
+                au_slot_statuses: Vec::new(),
             };
 
         let silent = make_row(false, false, false, false, true);

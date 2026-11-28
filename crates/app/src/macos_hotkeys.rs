@@ -20,6 +20,8 @@ pub enum HotKeyAction {
     TogglePopover,
     ToggleOutputMute,
     ToggleInputMute,
+    VolumeUp,
+    VolumeDown,
 }
 
 const K_EVENT_CLASS_KEYBOARD: u32 = u32::from_be_bytes(*b"keyb");
@@ -38,6 +40,8 @@ const HOTKEY_SIGNATURE: u32 = u32::from_be_bytes(*b"SMIX");
 const HOTKEY_ID_TOGGLE_POPOVER: u32 = 1;
 const HOTKEY_ID_TOGGLE_MUTE: u32 = 2;
 const HOTKEY_ID_TOGGLE_MIC_MUTE: u32 = 3;
+const HOTKEY_ID_VOLUME_UP: u32 = 4;
+const HOTKEY_ID_VOLUME_DOWN: u32 = 5;
 
 struct CallbackContext {
     tx: Sender<HotKeyAction>,
@@ -142,6 +146,14 @@ unsafe extern "C" fn hotkey_callback(
             let _ = ctx.tx.try_send(HotKeyAction::ToggleInputMute);
             0
         }
+        HOTKEY_ID_VOLUME_UP => {
+            let _ = ctx.tx.try_send(HotKeyAction::VolumeUp);
+            0
+        }
+        HOTKEY_ID_VOLUME_DOWN => {
+            let _ = ctx.tx.try_send(HotKeyAction::VolumeDown);
+            0
+        }
         _ => EVENT_NOT_HANDLED_ERR,
     }
 }
@@ -150,20 +162,36 @@ fn is_gone_status(status: i32) -> bool {
     status == 0 || status == PARAM_ERR || status == EVENT_NOT_FOUND_ERR
 }
 
+/// All five customizable global shortcut bindings passed to `HotKeyManager`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HotkeyBindings {
+    pub popover: HotkeyBinding,
+    pub mute: HotkeyBinding,
+    pub mic_mute: HotkeyBinding,
+    pub volume_up: HotkeyBinding,
+    pub volume_down: HotkeyBinding,
+}
+
+impl HotkeyBindings {
+    const fn as_array(self) -> [(u32, &'static str, HotkeyBinding); 5] {
+        [
+            (HOTKEY_ID_TOGGLE_POPOVER, "popover", self.popover),
+            (HOTKEY_ID_TOGGLE_MUTE, "mute", self.mute),
+            (HOTKEY_ID_TOGGLE_MIC_MUTE, "mic_mute", self.mic_mute),
+            (HOTKEY_ID_VOLUME_UP, "volume_up", self.volume_up),
+            (HOTKEY_ID_VOLUME_DOWN, "volume_down", self.volume_down),
+        ]
+    }
+}
+
 /// RAII manager for global Carbon hotkeys, dynamically rebindable and toggleable at runtime.
 pub struct HotKeyManager {
     ctx_ptr: *mut CallbackContext,
     handler_ref: *mut c_void,
-    popover_key_ref: *mut c_void,
-    mute_key_ref: *mut c_void,
-    mic_mute_key_ref: *mut c_void,
+    key_refs: [*mut c_void; 5],
+    registered: [Option<HotkeyBinding>; 5],
     desired_enabled: bool,
-    desired_popover: HotkeyBinding,
-    desired_mute: HotkeyBinding,
-    desired_mic_mute: HotkeyBinding,
-    registered_popover: Option<HotkeyBinding>,
-    registered_mute: Option<HotkeyBinding>,
-    registered_mic_mute: Option<HotkeyBinding>,
+    desired: HotkeyBindings,
     /// Temporarily unregisters global shortcuts while the user is recording a new keystroke.
     suspended: bool,
     last_error: Option<String>,
@@ -174,12 +202,11 @@ impl std::fmt::Debug for HotKeyManager {
         f.debug_struct("HotKeyManager")
             .field("desired_enabled", &self.desired_enabled)
             .field("suspended", &self.suspended)
-            .field("desired_popover", &self.desired_popover)
-            .field("desired_mute", &self.desired_mute)
-            .field("desired_mic_mute", &self.desired_mic_mute)
-            .field("popover_registered", &(!self.popover_key_ref.is_null()))
-            .field("mute_registered", &(!self.mute_key_ref.is_null()))
-            .field("mic_mute_registered", &(!self.mic_mute_key_ref.is_null()))
+            .field("desired", &self.desired)
+            .field(
+                "registered_count",
+                &self.key_refs.iter().filter(|p| !p.is_null()).count(),
+            )
             .field("last_error", &self.last_error)
             .finish_non_exhaustive()
     }
@@ -188,13 +215,7 @@ impl std::fmt::Debug for HotKeyManager {
 impl HotKeyManager {
     /// Creates the hotkey manager on the main thread and registers shortcuts if `enabled`.
     #[must_use]
-    pub fn new(
-        tx: Sender<HotKeyAction>,
-        enabled: bool,
-        popover: HotkeyBinding,
-        mute: HotkeyBinding,
-        mic_mute: HotkeyBinding,
-    ) -> Self {
+    pub fn new(tx: Sender<HotKeyAction>, enabled: bool, bindings: HotkeyBindings) -> Self {
         let ctx_ptr = Box::into_raw(Box::new(CallbackContext {
             tx,
             disarmed: AtomicBool::new(false),
@@ -202,21 +223,15 @@ impl HotKeyManager {
         let mut mgr = Self {
             ctx_ptr,
             handler_ref: std::ptr::null_mut(),
-            popover_key_ref: std::ptr::null_mut(),
-            mute_key_ref: std::ptr::null_mut(),
-            mic_mute_key_ref: std::ptr::null_mut(),
+            key_refs: [std::ptr::null_mut(); 5],
+            registered: [None; 5],
             desired_enabled: false,
-            desired_popover: popover,
-            desired_mute: mute,
-            desired_mic_mute: mic_mute,
-            registered_popover: None,
-            registered_mute: None,
-            registered_mic_mute: None,
+            desired: bindings,
             suspended: false,
             last_error: None,
         };
         if enabled {
-            mgr.sync(true, popover, mute, mic_mute);
+            mgr.sync(true, bindings);
         }
         mgr
     }
@@ -237,28 +252,16 @@ impl HotKeyManager {
         self.apply_registration();
     }
 
-    /// Dynamically registers, rebinds, or unregisters all three global shortcuts.
+    /// Dynamically registers, rebinds, or unregisters all five global shortcuts.
     ///
     /// Only calls Carbon APIs when `enabled` or any binding actually changed (so routine
     /// engine wakes never churn Carbon or spam warnings when another app owns a shortcut).
-    pub fn sync(
-        &mut self,
-        enabled: bool,
-        popover: HotkeyBinding,
-        mute: HotkeyBinding,
-        mic_mute: HotkeyBinding,
-    ) {
-        if self.desired_enabled == enabled
-            && self.desired_popover == popover
-            && self.desired_mute == mute
-            && self.desired_mic_mute == mic_mute
-        {
+    pub fn sync(&mut self, enabled: bool, bindings: HotkeyBindings) {
+        if self.desired_enabled == enabled && self.desired == bindings {
             return;
         }
         self.desired_enabled = enabled;
-        self.desired_popover = popover;
-        self.desired_mute = mute;
-        self.desired_mic_mute = mic_mute;
+        self.desired = bindings;
         self.apply_registration();
     }
 
@@ -323,28 +326,14 @@ impl HotKeyManager {
             return;
         }
 
-        let popover = self.desired_popover;
-        let mute = self.desired_mute;
-        let mic_mute = self.desired_mic_mute;
+        let slots = self.desired.as_array();
 
         // Unregister any changed bindings BEFORE registering new ones so swapping or reassigning
         // shortcuts across slots never self-collides inside Carbon.
-        if !self.popover_key_ref.is_null() && self.registered_popover != Some(popover) {
-            Self::unregister_slot(
-                &mut self.popover_key_ref,
-                &mut self.registered_popover,
-                "popover",
-            );
-        }
-        if !self.mute_key_ref.is_null() && self.registered_mute != Some(mute) {
-            Self::unregister_slot(&mut self.mute_key_ref, &mut self.registered_mute, "mute");
-        }
-        if !self.mic_mute_key_ref.is_null() && self.registered_mic_mute != Some(mic_mute) {
-            Self::unregister_slot(
-                &mut self.mic_mute_key_ref,
-                &mut self.registered_mic_mute,
-                "mic_mute",
-            );
+        for (idx, (_, name, binding)) in slots.iter().enumerate() {
+            if !self.key_refs[idx].is_null() && self.registered[idx] != Some(*binding) {
+                Self::unregister_slot(&mut self.key_refs[idx], &mut self.registered[idx], name);
+            }
         }
 
         // SAFETY: Verified on the main thread; Carbon out-refs are written into local pointers
@@ -357,37 +346,25 @@ impl HotKeyManager {
             }
 
             let mut failed: Vec<String> = Vec::new();
-            Self::register_slot(
-                target,
-                HOTKEY_ID_TOGGLE_POPOVER,
-                popover,
-                &mut self.popover_key_ref,
-                &mut self.registered_popover,
-                &mut failed,
-            );
-            Self::register_slot(
-                target,
-                HOTKEY_ID_TOGGLE_MUTE,
-                mute,
-                &mut self.mute_key_ref,
-                &mut self.registered_mute,
-                &mut failed,
-            );
-            Self::register_slot(
-                target,
-                HOTKEY_ID_TOGGLE_MIC_MUTE,
-                mic_mute,
-                &mut self.mic_mute_key_ref,
-                &mut self.registered_mic_mute,
-                &mut failed,
-            );
+            for (idx, (id, _, binding)) in slots.iter().enumerate() {
+                Self::register_slot(
+                    target,
+                    *id,
+                    *binding,
+                    &mut self.key_refs[idx],
+                    &mut self.registered[idx],
+                    &mut failed,
+                );
+            }
 
             if failed.is_empty() {
                 self.last_error = None;
                 debug!(
-                    popover = %popover.format_display(),
-                    mute = %mute.format_display(),
-                    mic_mute = %mic_mute.format_display(),
+                    popover = %self.desired.popover.format_display(),
+                    mute = %self.desired.mute.format_display(),
+                    mic_mute = %self.desired.mic_mute.format_display(),
+                    vol_up = %self.desired.volume_up.format_display(),
+                    vol_down = %self.desired.volume_down.format_display(),
                     "Registered global hotkeys"
                 );
             } else {
@@ -454,17 +431,10 @@ impl HotKeyManager {
     }
 
     fn unregister_keys(&mut self) {
-        Self::unregister_slot(
-            &mut self.popover_key_ref,
-            &mut self.registered_popover,
-            "popover",
-        );
-        Self::unregister_slot(&mut self.mute_key_ref, &mut self.registered_mute, "mute");
-        Self::unregister_slot(
-            &mut self.mic_mute_key_ref,
-            &mut self.registered_mic_mute,
-            "mic_mute",
-        );
+        let names = ["popover", "mute", "mic_mute", "volume_up", "volume_down"];
+        for (idx, name) in names.iter().enumerate() {
+            Self::unregister_slot(&mut self.key_refs[idx], &mut self.registered[idx], name);
+        }
     }
 }
 

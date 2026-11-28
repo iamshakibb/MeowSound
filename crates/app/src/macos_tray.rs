@@ -45,6 +45,7 @@ pub enum SystemPane {
     SoundSettings,
     AudioMidiSetup,
     AudioCapturePrivacy,
+    AccessibilityPrivacy,
 }
 
 /// Opens a macOS System Settings pane or Audio MIDI Setup utility without leaving zombie children.
@@ -56,6 +57,9 @@ pub fn open_system_pane(pane: SystemPane) {
         SystemPane::AudioMidiSetup => &["-a", "Audio MIDI Setup"],
         SystemPane::AudioCapturePrivacy => {
             &["x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture"]
+        }
+        SystemPane::AccessibilityPrivacy => {
+            &["x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]
         }
     };
     let mut cmd = Command::new("/usr/bin/open");

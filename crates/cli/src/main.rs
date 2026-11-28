@@ -14,9 +14,9 @@ use sound_mix_engine::{SoundMixConfig, app_keys_match, canonical_app_key};
 use sound_mix_hal::{
     AudioDeviceInfo, CallDuckingGuard, DeviceKind, GROUP_UID_PREFIX, OutputGroupSession,
     ProcessTapSession, TapInitialDsp, default_device_uid, get_alert_volume, get_device_mute,
-    get_device_volume, is_soundmix_group_uid, list_audio_apps, list_devices,
-    list_running_gui_bundle_ids, select_group_members, set_alert_volume, set_default_device_by_uid,
-    set_device_mute, set_device_volume,
+    get_device_volume, is_soundmix_group_uid, list_audio_apps, list_audio_unit_effects,
+    list_devices, list_running_gui_bundle_ids, select_group_members, set_alert_volume,
+    set_default_device_by_uid, set_device_mute, set_device_volume,
 };
 
 fn print_usage() {
@@ -25,7 +25,7 @@ fn print_usage() {
 usage: sound-mix [-ios] [device]
    or: sound-mix [-IOS] volume
    or: sound-mix [-Mm]
-   or: sound-mix <devices|apps|groups|presets|doctor|tap-test|group-test> [args]
+   or: sound-mix <devices|apps|groups|presets|effects|doctor|tap-test|group-test> [args]
 
 nriley/SoundSource compatible flags:
   -i [device]   display or set default input device (by name or UID)
@@ -42,6 +42,7 @@ Modern subcommands:
                      list audio apps grouped by responsible parent app
   groups             list configured Multi-Device Output Groups and live member status
   presets            list built-in and custom 10-band EQ presets
+  effects [--json]   list installed macOS Audio Unit effects (aufx / aumf)
   doctor             check HAL plugins (ARK.driver), running arkaudiod, sample rates
   tap-test <app> [--volume 0.5] [--preset <id>] [--output <name|uid>] [--seconds 5] [--unduck]
                      run a live Process Tap smoke test (restores direct audio on exit)
@@ -85,23 +86,42 @@ fn find_device<'a>(
 
 fn print_summary() -> Result<()> {
     let devices = list_devices()?;
+    let cfg = SoundMixConfig::load_from(&SoundMixConfig::default_path());
     let def_out = default_device_uid(DeviceKind::Output).ok();
     let def_in = default_device_uid(DeviceKind::Input).ok();
     let def_sys = default_device_uid(DeviceKind::SystemAlert).ok();
 
-    let out_vol = def_out
-        .as_deref()
-        .and_then(|u| get_device_volume(u, false).ok());
-    let out_muted = def_out
-        .as_deref()
-        .and_then(|u| get_device_mute(u, false).ok())
-        .unwrap_or(false);
+    let out_is_sw = def_out.as_deref().is_some_and(|u| {
+        devices
+            .iter()
+            .find(|d| d.uid == u)
+            .is_some_and(AudioDeviceInfo::supports_software_volume)
+    });
+    let (out_vol, out_muted) = if out_is_sw && let Some(ref uid) = def_out {
+        let sw = cfg.device_software_volume_for(uid);
+        (Some(sw.volume), sw.muted)
+    } else {
+        (
+            def_out
+                .as_deref()
+                .and_then(|u| get_device_volume(u, false).ok()),
+            def_out
+                .as_deref()
+                .and_then(|u| get_device_mute(u, false).ok())
+                .unwrap_or(false),
+        )
+    };
     let in_vol = def_in
         .as_deref()
         .and_then(|u| get_device_volume(u, true).ok());
     let sys_vol = get_alert_volume();
 
-    let out_hdr = if out_muted { "Output muted" } else { "Output" };
+    let out_hdr = match (out_is_sw, out_muted) {
+        (true, true) => "Output [SW] muted",
+        (true, false) => "Output [SW]",
+        (false, true) => "Output muted",
+        (false, false) => "Output",
+    };
     match out_vol {
         Some(v) => println!("{out_hdr} (volume {v:.3}):"),
         None => println!("{out_hdr}:"),
@@ -147,8 +167,10 @@ fn cmd_devices(json: bool) -> Result<()> {
             .map(|d| {
                 let mut val = serde_json::to_value(d).unwrap_or(serde_json::Value::Null);
                 let eq_active = d.supports_device_eq() && cfg.device_eq_for(&d.uid).has_active_eq();
+                let sw_vol = d.supports_software_volume();
                 if let Some(obj) = val.as_object_mut() {
                     obj.insert("device_eq_active".to_owned(), eq_active.into());
+                    obj.insert("supports_software_volume".to_owned(), sw_vol.into());
                 }
                 val
             })
@@ -162,8 +184,13 @@ fn cmd_devices(json: bool) -> Result<()> {
         } else {
             ""
         };
+        let sw_tag = if d.supports_software_volume() {
+            " | [SW]"
+        } else {
+            ""
+        };
         println!(
-            "{} | uid={} | {:?} | {:.0}Hz | in={} out={} | id={}{eq_tag}",
+            "{} | uid={} | {:?} | {:.0}Hz | in={} out={} | id={}{eq_tag}{sw_tag}",
             d.name,
             d.uid,
             d.transport,
@@ -319,6 +346,44 @@ fn cmd_presets() {
     for p in &cfg.custom_eq_presets {
         println!("{:<18} {:<16} {:?} [custom]", p.id, p.name, p.gains_db);
     }
+}
+
+fn cmd_effects(args: &[String]) -> Result<()> {
+    let mut json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            other => bail!("unknown effects flag: {other} (usage: sound-mix effects [--json])"),
+        }
+    }
+    let effects = list_audio_unit_effects();
+    if json {
+        let enriched: Vec<serde_json::Value> = effects
+            .iter()
+            .map(|fx| {
+                let mut val = serde_json::to_value(fx).unwrap_or(serde_json::Value::Null);
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("code".to_owned(), fx.id.display_code().into());
+                }
+                val
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&enriched)?);
+        return Ok(());
+    }
+    if effects.is_empty() {
+        println!("No macOS Audio Unit effects found.");
+        return Ok(());
+    }
+    for fx in &effects {
+        println!(
+            "{}: {} [{}]",
+            fx.manufacturer,
+            fx.name,
+            fx.id.display_code()
+        );
+    }
+    Ok(())
 }
 
 fn cmd_doctor() -> Result<()> {
@@ -558,7 +623,7 @@ fn cmd_tap_test(args: &[String]) -> Result<()> {
         app.process_obj_ids.clone(),
         target_uid,
         hw_output_uids,
-        TapInitialDsp {
+        &TapInitialDsp {
             gain: volume,
             eq_enabled,
             eq_bands_db: eq_bands,
@@ -606,6 +671,7 @@ fn run() -> Result<()> {
             cmd_presets();
             return Ok(());
         }
+        "effects" => return cmd_effects(&args[1..]),
         "doctor" => return cmd_doctor(),
         "tap-test" => return cmd_tap_test(&args[1..]),
         "group-test" => return cmd_group_test(&args[1..]),
@@ -650,17 +716,47 @@ fn run() -> Result<()> {
             }
             ('O', None) => {
                 let uid = default_device_uid(DeviceKind::Output)?;
-                println!("{:.3}", get_device_volume(&uid, false)?);
+                let devs = list_devices()?;
+                let is_sw = devs
+                    .iter()
+                    .find(|d| d.uid == uid)
+                    .is_some_and(AudioDeviceInfo::supports_software_volume);
+                if is_sw {
+                    let cfg = SoundMixConfig::load_from(&SoundMixConfig::default_path());
+                    println!("{:.3}", cfg.device_software_volume_for(&uid).volume);
+                } else {
+                    println!("{:.3}", get_device_volume(&uid, false)?);
+                }
             }
             ('S', None) => {
                 println!("{:.3}", get_alert_volume());
             }
             ('M', None) => {
                 let uid = default_device_uid(DeviceKind::Output)?;
+                let devs = list_devices()?;
+                if devs
+                    .iter()
+                    .find(|d| d.uid == uid)
+                    .is_some_and(AudioDeviceInfo::supports_software_volume)
+                {
+                    bail!(
+                        "default output uses SoundMix software volume (no hardware mute); use the SoundMix menu bar app, ⌃⌥⌘M, or Super Volume Keys"
+                    );
+                }
                 set_device_mute(&uid, false, true)?;
             }
             ('m', None) => {
                 let uid = default_device_uid(DeviceKind::Output)?;
+                let devs = list_devices()?;
+                if devs
+                    .iter()
+                    .find(|d| d.uid == uid)
+                    .is_some_and(AudioDeviceInfo::supports_software_volume)
+                {
+                    bail!(
+                        "default output uses SoundMix software volume (no hardware mute); use the SoundMix menu bar app, ⌃⌥⌘M, or Super Volume Keys"
+                    );
+                }
                 set_device_mute(&uid, false, false)?;
             }
             ('i', Some(query)) => {
@@ -689,6 +785,16 @@ fn run() -> Result<()> {
             ('O', Some(v)) => {
                 let vol = parse_unit_volume(v)?;
                 let uid = default_device_uid(DeviceKind::Output)?;
+                let devs = list_devices()?;
+                if devs
+                    .iter()
+                    .find(|d| d.uid == uid)
+                    .is_some_and(AudioDeviceInfo::supports_software_volume)
+                {
+                    bail!(
+                        "default output uses SoundMix software volume (no hardware volume control); adjust it via the SoundMix menu bar app, ⌃⌥⌘↑/↓, or Super Volume Keys"
+                    );
+                }
                 set_device_volume(&uid, false, vol)?;
             }
             ('S', Some(v)) => {

@@ -3,6 +3,42 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Maximum Audio Unit slot `instance_id` representable in TOML's signed 64-bit integers.
+const MAX_TOML_SAFE_AU_ID: u64 = i64::MAX as u64;
+/// Process-wide monotonic AU slot ID counter so deleting and re-adding a slot never reuses IDs.
+static NEXT_AU_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn advance_au_id_floor(seen_id: u64) {
+    if seen_id > 0 && seen_id < MAX_TOML_SAFE_AU_ID {
+        let next_floor = seen_id + 1;
+        let _ = NEXT_AU_INSTANCE_ID.fetch_max(next_floor, Ordering::Relaxed);
+    }
+}
+
+fn allocate_monotonic_au_id(used: &HashSet<u64>) -> u64 {
+    loop {
+        let candidate = NEXT_AU_INSTANCE_ID
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                let next = if cur == 0 || cur >= MAX_TOML_SAFE_AU_ID {
+                    1
+                } else {
+                    cur + 1
+                };
+                Some(next)
+            })
+            .unwrap_or(1);
+        let id = if candidate == 0 || candidate > MAX_TOML_SAFE_AU_ID {
+            1
+        } else {
+            candidate
+        };
+        if !used.contains(&id) {
+            return id;
+        }
+    }
+}
 
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
@@ -10,9 +46,82 @@ use sound_mix_dsp::{
     EQ_BAND_COUNT, MAX_BOOST_GAIN, MIN_GAIN, eq_bands_are_active, find_eq_preset, sanitize_balance,
     sanitize_eq_bands,
 };
+use sound_mix_hal::{AuComponentId, MAX_AU_SLOTS};
 use tracing::warn;
 
-/// Saved per-application mixing, stereo balance, mono downmix, and 10-band EQ rule.
+/// Persisted Audio Unit effect slot inside an application's effects chain.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuEffectSlot {
+    /// Stable per-slot instance ID used to address UI commands and detect same-component swaps.
+    #[serde(default)]
+    pub instance_id: u64,
+    pub id: AuComponentId,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Saved scalar Audio Unit parameter values keyed by canonical decimal `AudioUnitParameterID`
+    /// string (TOML requires string table keys).
+    #[serde(default)]
+    pub params: BTreeMap<String, f32>,
+}
+
+const MAX_AU_SAVED_PARAMS: usize = 64;
+
+impl AuEffectSlot {
+    pub fn sanitize(&mut self) {
+        let cleaned = clean_display_label(&self.name);
+        let chosen = if cleaned.is_empty() {
+            self.id.display_code()
+        } else {
+            cleaned
+        };
+        let capped: String = chosen.chars().take(48).collect();
+        capped.trim().clone_into(&mut self.name);
+        let mut canonical = BTreeMap::new();
+        for (k, &v) in &self.params {
+            if canonical.len() >= MAX_AU_SAVED_PARAMS {
+                break;
+            }
+            if v.is_finite()
+                && let Ok(pid) = k.trim().parse::<u32>()
+            {
+                canonical.insert(pid.to_string(), v);
+            }
+        }
+        self.params = canonical;
+    }
+
+    #[must_use]
+    pub fn param_value(&self, param_id: u32) -> Option<f32> {
+        self.params.get(&param_id.to_string()).copied()
+    }
+
+    pub fn set_param(&mut self, param_id: u32, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
+        let key = param_id.to_string();
+        if self.params.contains_key(&key) || self.params.len() < MAX_AU_SAVED_PARAMS {
+            self.params.insert(key, value);
+        }
+    }
+
+    #[must_use]
+    pub fn param_pairs(&self) -> Vec<(u32, f32)> {
+        self.params
+            .iter()
+            .filter_map(|(k, &v)| {
+                k.parse::<u32>()
+                    .ok()
+                    .filter(|_| v.is_finite())
+                    .map(|id| (id, v))
+            })
+            .collect()
+    }
+}
+
+/// Saved per-application mixing, stereo balance, mono downmix, 10-band EQ, and Audio Unit FX rule.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppRule {
     #[serde(default = "default_volume")]
@@ -35,6 +144,9 @@ pub struct AppRule {
     pub eq_preset: Option<String>,
     #[serde(default = "default_eq_bands")]
     pub eq_bands_db: [f32; EQ_BAND_COUNT],
+    /// Ordered Audio Unit (`aufx` / `aumf`) effects hosted for this app.
+    #[serde(default)]
+    pub au_effects: Vec<AuEffectSlot>,
 }
 
 const MAX_PRESET_NAME_CHARS: usize = 32;
@@ -297,6 +409,7 @@ impl Default for AppRule {
             eq_enabled: false,
             eq_preset: None,
             eq_bands_db: [0.0; EQ_BAND_COUNT],
+            au_effects: Vec::new(),
         }
     }
 }
@@ -309,11 +422,44 @@ impl AppRule {
         self.volume = self.volume.clamp(MIN_GAIN, MAX_BOOST_GAIN);
         self.balance = sanitize_balance(self.balance);
         sanitize_eq_bands(&mut self.eq_bands_db);
+        self.au_effects.retain(|slot| slot.id.is_valid_effect());
+        for slot in &mut self.au_effects {
+            slot.sanitize();
+        }
+        self.au_effects.truncate(MAX_AU_SLOTS);
+        // Ensure every persisted AU slot has a unique TOML-safe `instance_id` in `1..=i64::MAX`,
+        // advancing the process-wide monotonic counter so deleted slot IDs are never reused.
+        let mut used_ids: HashSet<u64> = HashSet::new();
+        for slot in &mut self.au_effects {
+            if slot.instance_id == 0
+                || slot.instance_id > MAX_TOML_SAFE_AU_ID
+                || !used_ids.insert(slot.instance_id)
+            {
+                let fresh = allocate_monotonic_au_id(&used_ids);
+                slot.instance_id = fresh;
+                used_ids.insert(fresh);
+            } else {
+                advance_au_id_floor(slot.instance_id);
+            }
+        }
+    }
+
+    /// Allocates the next monotonically increasing, TOML-safe `instance_id` for a new AU slot,
+    /// guaranteeing that deleting and re-adding a slot never reuses a prior instance identity.
+    #[must_use]
+    pub fn next_au_instance_id(&self) -> u64 {
+        let used: HashSet<u64> = self.au_effects.iter().map(|s| s.instance_id).collect();
+        allocate_monotonic_au_id(&used)
     }
 
     #[must_use]
     pub fn has_active_eq(&self) -> bool {
         self.eq_enabled && eq_bands_are_active(&self.eq_bands_db)
+    }
+
+    #[must_use]
+    pub fn has_active_au_effects(&self) -> bool {
+        self.au_effects.iter().any(|slot| slot.enabled)
     }
 
     #[must_use]
@@ -324,6 +470,7 @@ impl AppRule {
             || self.mono_downmix
             || self.output_uid.is_some()
             || self.has_active_eq()
+            || self.has_active_au_effects()
     }
 }
 
@@ -333,6 +480,8 @@ pub enum HotkeySlot {
     Popover,
     Mute,
     MicMute,
+    VolumeUp,
+    VolumeDown,
 }
 
 /// Persistent macOS global keyboard shortcut binding (Carbon ANSI virtual keycode + modifiers).
@@ -380,6 +529,30 @@ impl HotkeyBinding {
     pub const fn default_mic_mute() -> Self {
         Self {
             key_code: 0x22, // kVK_ANSI_I
+            command: true,
+            option: true,
+            control: true,
+            shift: false,
+        }
+    }
+
+    /// Default global shortcut to step default output volume up (`+1/16`): `⌃⌥⌘↑`.
+    #[must_use]
+    pub const fn default_volume_up() -> Self {
+        Self {
+            key_code: 0x7E, // kVK_UpArrow
+            command: true,
+            option: true,
+            control: true,
+            shift: false,
+        }
+    }
+
+    /// Default global shortcut to step default output volume down (`-1/16`): `⌃⌥⌘↓`.
+    #[must_use]
+    pub const fn default_volume_down() -> Self {
+        Self {
+            key_code: 0x7D, // kVK_DownArrow
             command: true,
             option: true,
             control: true,
@@ -650,6 +823,40 @@ impl DevicePriorityConfig {
     }
 }
 
+/// Per-device software volume and mute for output devices lacking native hardware volume
+/// (e.g., HDMI/DisplayPort monitors, fixed-level USB DACs, and SoundMix Output Groups).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DeviceSoftwareVolume {
+    #[serde(default = "default_volume")]
+    pub volume: f32,
+    #[serde(default)]
+    pub muted: bool,
+}
+
+impl Default for DeviceSoftwareVolume {
+    fn default() -> Self {
+        Self {
+            volume: 1.0,
+            muted: false,
+        }
+    }
+}
+
+impl DeviceSoftwareVolume {
+    pub fn sanitize(&mut self) {
+        if !self.volume.is_finite() {
+            self.volume = 1.0;
+        }
+        self.volume = self.volume.clamp(0.0, 1.0);
+    }
+
+    /// True when software volume attenuation or mute is actively modifying audio.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.muted || (self.volume - 1.0).abs() > 0.005
+    }
+}
+
 /// Top-level persisted SoundMix configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SoundMixConfig {
@@ -662,6 +869,10 @@ pub struct SoundMixConfig {
     pub auto_bypass_calls: bool,
     #[serde(default = "default_true")]
     pub global_hotkeys_enabled: bool,
+    /// Opt-in hardware media key interception (`F10`/`F11`/`F12`) for HDMI / USB DAC devices
+    /// lacking native macOS hardware volume (requires Accessibility permission when enabled).
+    #[serde(default)]
+    pub super_volume_keys_enabled: bool,
     /// Global shortcut to toggle the SoundMix popover (default: `⌃⌥⌘S`).
     #[serde(default = "HotkeyBinding::default_popover")]
     pub popover_hotkey: HotkeyBinding,
@@ -671,11 +882,20 @@ pub struct SoundMixConfig {
     /// Global shortcut to toggle default microphone mute (default: `⌃⌥⌘I`).
     #[serde(default = "HotkeyBinding::default_mic_mute")]
     pub mic_mute_hotkey: HotkeyBinding,
+    /// Global shortcut to raise default output volume (default: `⌃⌥⌘↑`).
+    #[serde(default = "HotkeyBinding::default_volume_up")]
+    pub volume_up_hotkey: HotkeyBinding,
+    /// Global shortcut to lower default output volume (default: `⌃⌥⌘↓`).
+    #[serde(default = "HotkeyBinding::default_volume_down")]
+    pub volume_down_hotkey: HotkeyBinding,
     #[serde(default)]
     pub apps: BTreeMap<String, AppRule>,
     /// Per-output-device 10-band EQ profiles keyed by stable `DeviceUID`.
     #[serde(default)]
     pub device_eq: BTreeMap<String, DeviceEqConfig>,
+    /// Per-output-device software volume/mute for fixed-volume outputs (HDMI, USB DAC, Groups).
+    #[serde(default)]
+    pub device_software_volume: BTreeMap<String, DeviceSoftwareVolume>,
     /// Opt-in priority lists for automatic output/input device switching on connect/disconnect.
     #[serde(default)]
     pub device_priority: DevicePriorityConfig,
@@ -710,11 +930,15 @@ impl Default for SoundMixConfig {
             keep_volume_during_calls: true,
             auto_bypass_calls: false,
             global_hotkeys_enabled: true,
+            super_volume_keys_enabled: false,
             popover_hotkey: HotkeyBinding::default_popover(),
             mute_hotkey: HotkeyBinding::default_mute(),
             mic_mute_hotkey: HotkeyBinding::default_mic_mute(),
+            volume_up_hotkey: HotkeyBinding::default_volume_up(),
+            volume_down_hotkey: HotkeyBinding::default_volume_down(),
             apps: BTreeMap::new(),
             device_eq: BTreeMap::new(),
+            device_software_volume: BTreeMap::new(),
             device_priority: DevicePriorityConfig::default(),
             known_device_names: BTreeMap::new(),
             output_groups: Vec::new(),
@@ -880,6 +1104,11 @@ impl SoundMixConfig {
                     };
                 }
                 cfg.device_eq.retain(|uid, _| !uid.trim().is_empty());
+                for sw in cfg.device_software_volume.values_mut() {
+                    sw.sanitize();
+                }
+                cfg.device_software_volume
+                    .retain(|uid, _| !uid.trim().is_empty());
                 cfg.device_priority.sanitize();
                 cfg.known_device_names.retain(|uid, name| {
                     *name = clean_display_label(name);
@@ -894,6 +1123,8 @@ impl SoundMixConfig {
                     &mut cfg.popover_hotkey,
                     &mut cfg.mute_hotkey,
                     &mut cfg.mic_mute_hotkey,
+                    &mut cfg.volume_up_hotkey,
+                    &mut cfg.volume_down_hotkey,
                 );
                 cfg
             }
@@ -916,18 +1147,45 @@ impl SoundMixConfig {
         Ok(())
     }
 
+    /// Resolves the canonical stored key in `self.apps` matching `app_key` (preferring exact match,
+    /// falling back to case-insensitive bundle ID match) so reads, edits, and resets agree.
+    #[must_use]
+    pub fn resolve_rule_key(&self, app_key: &str) -> Option<String> {
+        if self.apps.contains_key(app_key) {
+            return Some(app_key.to_owned());
+        }
+        self.apps
+            .keys()
+            .find(|k| app_keys_match(k, app_key))
+            .cloned()
+    }
+
     #[must_use]
     pub fn rule_for(&self, app_key: &str) -> AppRule {
-        self.apps
-            .get(app_key)
-            .or_else(|| {
-                self.apps
-                    .iter()
-                    .find(|(k, _)| app_keys_match(k, app_key))
-                    .map(|(_, v)| v)
-            })
+        self.resolve_rule_key(app_key)
+            .and_then(|k| self.apps.get(&k))
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// Returns a mutable reference to an existing matching rule (preferring exact key match),
+    /// or inserts a fresh default rule under `app_key`.
+    pub fn rule_mut_or_insert(&mut self, app_key: &str) -> &mut AppRule {
+        let key = self
+            .resolve_rule_key(app_key)
+            .unwrap_or_else(|| app_key.to_owned());
+        self.apps.entry(key).or_default()
+    }
+
+    /// Returns a mutable reference to an existing matching rule without inserting one.
+    pub fn rule_mut_existing(&mut self, app_key: &str) -> Option<&mut AppRule> {
+        let key = self.resolve_rule_key(app_key)?;
+        self.apps.get_mut(&key)
+    }
+
+    /// Removes the exact key and any case-variant legacy keys matching `app_key`.
+    pub fn remove_rules_matching(&mut self, app_key: &str) {
+        self.apps.retain(|k, _| !app_keys_match(k, app_key));
     }
 
     /// Resolves either a built-in EQ preset or a user-saved custom preset by ID.
@@ -973,18 +1231,30 @@ impl SoundMixConfig {
     pub fn device_eq_for(&self, uid: &str) -> DeviceEqConfig {
         self.device_eq.get(uid).cloned().unwrap_or_default()
     }
+
+    #[must_use]
+    pub fn device_software_volume_for(&self, uid: &str) -> DeviceSoftwareVolume {
+        self.device_software_volume
+            .get(uid)
+            .copied()
+            .unwrap_or_default()
+    }
 }
 
-/// Ensures all three global shortcut slots are valid and pairwise distinct.
+/// Ensures all five global shortcut slots are valid and pairwise distinct.
 fn sanitize_hotkeys(
     popover: &mut HotkeyBinding,
     mute: &mut HotkeyBinding,
     mic_mute: &mut HotkeyBinding,
+    vol_up: &mut HotkeyBinding,
+    vol_down: &mut HotkeyBinding,
 ) {
     let defaults = [
         HotkeyBinding::default_popover(),
         HotkeyBinding::default_mute(),
         HotkeyBinding::default_mic_mute(),
+        HotkeyBinding::default_volume_up(),
+        HotkeyBinding::default_volume_down(),
     ];
     let pick_unused = |used: &[HotkeyBinding], preferred: HotkeyBinding| {
         if !used.contains(&preferred) {
@@ -995,14 +1265,13 @@ fn sanitize_hotkeys(
             .find(|cand| !used.contains(cand))
             .unwrap_or(preferred)
     };
-    if !popover.is_valid() {
-        *popover = defaults[0];
-    }
-    if !mute.is_valid() || *mute == *popover {
-        *mute = pick_unused(&[*popover], defaults[1]);
-    }
-    if !mic_mute.is_valid() || *mic_mute == *popover || *mic_mute == *mute {
-        *mic_mute = pick_unused(&[*popover, *mute], defaults[2]);
+    let mut slots = [popover, mute, mic_mute, vol_up, vol_down];
+    let mut used: Vec<HotkeyBinding> = Vec::with_capacity(5);
+    for (idx, slot) in slots.iter_mut().enumerate() {
+        if !slot.is_valid() || used.contains(*slot) {
+            **slot = pick_unused(&used, defaults[idx]);
+        }
+        used.push(**slot);
     }
 }
 
@@ -1085,6 +1354,34 @@ pub struct TapDecisionInput<'a> {
     pub auto_bypass_calls: bool,
     /// True when the app's resolved destination output device has an active non-flat Device EQ.
     pub target_device_has_active_eq: bool,
+    /// True when the app's resolved destination output device lacks hardware volume and has
+    /// active software volume attenuation or mute.
+    pub target_device_has_active_sw_volume: bool,
+}
+
+/// Pure composition of per-app volume/mute with optional device-level software volume/mute
+/// (for HDMI monitors, fixed-output USB DACs, and SoundMix Output Groups).
+#[must_use]
+pub fn compose_effective_gain_and_mute(
+    app_volume: f32,
+    app_muted: bool,
+    sw: Option<DeviceSoftwareVolume>,
+) -> (f32, bool) {
+    let base_vol = if app_volume.is_finite() {
+        app_volume.clamp(MIN_GAIN, MAX_BOOST_GAIN)
+    } else {
+        1.0
+    };
+    match sw {
+        Some(mut dev_sw) => {
+            dev_sw.sanitize();
+            (
+                (base_vol * dev_sw.volume).clamp(MIN_GAIN, MAX_BOOST_GAIN),
+                app_muted || dev_sw.muted,
+            )
+        }
+        None => (base_vol, app_muted),
+    }
 }
 
 /// Pure decision function for per-app Process Tap activation.
@@ -1096,7 +1393,10 @@ pub fn should_tap_app(input: TapDecisionInput<'_>) -> bool {
     if input.auto_bypass_calls && input.is_active_voice_call {
         return false;
     }
-    if input.rule.muted || input.rule.output_uid.is_some() {
+    if input.rule.muted
+        || input.rule.output_uid.is_some()
+        || (input.target_device_has_active_sw_volume && input.is_user_app)
+    {
         return true;
     }
     if !input.is_playing_output {
@@ -1116,6 +1416,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn au_slot_ids_never_reuse_deleted_id_and_stay_toml_serializable() {
+        let lowpass = sound_mix_hal::AuComponentId {
+            component_type: u32::from_be_bytes(*b"aufx"),
+            component_subtype: u32::from_be_bytes(*b"lpas"),
+            component_manufacturer: u32::from_be_bytes(*b"appl"),
+        };
+        let mut rule = AppRule::default();
+        let id1 = rule.next_au_instance_id();
+        rule.au_effects.push(AuEffectSlot {
+            instance_id: id1,
+            id: lowpass,
+            name: "AULowpass".into(),
+            enabled: true,
+            params: BTreeMap::new(),
+        });
+        rule.au_effects.clear();
+        let id2 = rule.next_au_instance_id();
+        assert_ne!(
+            id1, id2,
+            "deleting and re-adding a slot must never reuse its instance_id"
+        );
+
+        // Loading a slot at i64::MAX and adding another must stay within TOML's signed i64 range.
+        let mut cfg = SoundMixConfig::default();
+        let mut edge_rule = AppRule::default();
+        edge_rule.au_effects.push(AuEffectSlot {
+            instance_id: i64::MAX as u64,
+            id: lowpass,
+            name: "AULowpass".into(),
+            enabled: true,
+            params: BTreeMap::new(),
+        });
+        edge_rule.sanitize();
+        let extra_id = edge_rule.next_au_instance_id();
+        assert!(extra_id > 0 && i64::try_from(extra_id).is_ok());
+        assert_ne!(extra_id, edge_rule.au_effects[0].instance_id);
+        edge_rule.au_effects.push(AuEffectSlot {
+            instance_id: extra_id,
+            id: lowpass,
+            name: "AULowpass 2".into(),
+            enabled: true,
+            params: BTreeMap::new(),
+        });
+        cfg.apps.insert("com.example.edge".into(), edge_rule);
+        let serialized = toml::to_string_pretty(&cfg).expect("TOML serialization must succeed");
+        let parsed: SoundMixConfig = toml::from_str(&serialized).expect("TOML round-trip");
+        assert_eq!(parsed.apps["com.example.edge"].au_effects.len(), 2);
+    }
+
+    #[test]
     fn lazy_tap_rules_protect_calls_and_activate_for_non_flat_eq() {
         let default_rule = AppRule::default();
 
@@ -1129,6 +1479,105 @@ mod tests {
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
             target_device_has_active_eq: false,
+            target_device_has_active_sw_volume: false,
+        }));
+
+        // User app on a software-volume HDMI/DAC device with active attenuation/mute:
+        // pre-arms even while idle (like `rule.muted`) to prevent full-level onset bursts;
+        // background daemons and ignored apps never tap.
+        assert!(should_tap_app(TapDecisionInput {
+            rule: &default_rule,
+            is_user_app: true,
+            is_playing_output: true,
+            is_active_voice_call: false,
+            any_active_call_on_mac: false,
+            keep_volume_during_calls: false,
+            auto_bypass_calls: true,
+            target_device_has_active_eq: false,
+            target_device_has_active_sw_volume: true,
+        }));
+        assert!(should_tap_app(TapDecisionInput {
+            rule: &default_rule,
+            is_user_app: true,
+            is_playing_output: false,
+            is_active_voice_call: false,
+            any_active_call_on_mac: false,
+            keep_volume_during_calls: false,
+            auto_bypass_calls: true,
+            target_device_has_active_eq: false,
+            target_device_has_active_sw_volume: true,
+        }));
+        assert!(!should_tap_app(TapDecisionInput {
+            rule: &default_rule,
+            is_user_app: false,
+            is_playing_output: true,
+            is_active_voice_call: false,
+            any_active_call_on_mac: false,
+            keep_volume_during_calls: false,
+            auto_bypass_calls: false,
+            target_device_has_active_eq: false,
+            target_device_has_active_sw_volume: true,
+        }));
+
+        // Pure software-volume gain & mute composition (boost clamp + mute OR).
+        let (g1, m1) = compose_effective_gain_and_mute(
+            1.5,
+            false,
+            Some(DeviceSoftwareVolume {
+                volume: 0.5,
+                muted: false,
+            }),
+        );
+        assert!((g1 - 0.75).abs() < 1e-6 && !m1);
+        let (g2, m2) = compose_effective_gain_and_mute(
+            0.8,
+            false,
+            Some(DeviceSoftwareVolume {
+                volume: 0.5,
+                muted: true,
+            }),
+        );
+        assert!((g2 - 0.4).abs() < 1e-6 && m2);
+        let (g3, m3) = compose_effective_gain_and_mute(2.0, true, None);
+        assert!((g3 - 2.0).abs() < 1e-6 && m3);
+
+        // Enabled AU effect on app activates lazily when playing; bypassed AU does NOT tap.
+        let au_active = AppRule {
+            au_effects: vec![AuEffectSlot {
+                instance_id: 1,
+                id: AuComponentId {
+                    component_type: u32::from_be_bytes(*b"aufx"),
+                    component_subtype: u32::from_be_bytes(*b"lpas"),
+                    component_manufacturer: u32::from_be_bytes(*b"appl"),
+                },
+                name: "AULowpass".into(),
+                enabled: true,
+                params: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+        assert!(au_active.is_modified());
+        assert!(should_tap_app(TapDecisionInput {
+            rule: &au_active,
+            is_user_app: true,
+            is_playing_output: true,
+            is_active_voice_call: false,
+            any_active_call_on_mac: false,
+            keep_volume_during_calls: false,
+            auto_bypass_calls: true,
+            target_device_has_active_eq: false,
+            target_device_has_active_sw_volume: false,
+        }));
+        assert!(!should_tap_app(TapDecisionInput {
+            rule: &au_active,
+            is_user_app: true,
+            is_playing_output: false,
+            is_active_voice_call: false,
+            any_active_call_on_mac: false,
+            keep_volume_during_calls: false,
+            auto_bypass_calls: true,
+            target_device_has_active_eq: false,
+            target_device_has_active_sw_volume: false,
         }));
 
         // Playing user app on a device with active Per-Device EQ: DO tap; silent app or background daemon: do NOT tap.
@@ -1141,6 +1590,7 @@ mod tests {
             keep_volume_during_calls: false,
             auto_bypass_calls: true,
             target_device_has_active_eq: true,
+            target_device_has_active_sw_volume: false,
         }));
         assert!(!should_tap_app(TapDecisionInput {
             rule: &default_rule,
@@ -1151,6 +1601,7 @@ mod tests {
             keep_volume_during_calls: false,
             auto_bypass_calls: false,
             target_device_has_active_eq: true,
+            target_device_has_active_sw_volume: false,
         }));
         assert!(!should_tap_app(TapDecisionInput {
             rule: &default_rule,
@@ -1161,6 +1612,7 @@ mod tests {
             keep_volume_during_calls: false,
             auto_bypass_calls: true,
             target_device_has_active_eq: true,
+            target_device_has_active_sw_volume: false,
         }));
 
         // Normal playback at 100%, active call elsewhere: DO tap user app so it stays un-ducked.
@@ -1173,6 +1625,7 @@ mod tests {
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
             target_device_has_active_eq: false,
+            target_device_has_active_sw_volume: false,
         }));
 
         // Background daemon during a call: do NOT tap via un-duck rule.
@@ -1185,6 +1638,7 @@ mod tests {
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
             target_device_has_active_eq: false,
+            target_device_has_active_sw_volume: false,
         }));
 
         // Call app itself with untouched rule and auto_bypass_calls OFF: still do NOT tap via un-duck rule.
@@ -1197,6 +1651,7 @@ mod tests {
             keep_volume_during_calls: true,
             auto_bypass_calls: false,
             target_device_has_active_eq: false,
+            target_device_has_active_sw_volume: false,
         }));
 
         // Modified gain-only rule: bypassed on active call, lazy when idle, active when playing.
@@ -1213,6 +1668,7 @@ mod tests {
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
             target_device_has_active_eq: false,
+            target_device_has_active_sw_volume: false,
         }));
         assert!(!should_tap_app(TapDecisionInput {
             rule: &modified,
@@ -1223,6 +1679,7 @@ mod tests {
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
             target_device_has_active_eq: false,
+            target_device_has_active_sw_volume: false,
         }));
         assert!(should_tap_app(TapDecisionInput {
             rule: &modified,
@@ -1233,6 +1690,7 @@ mod tests {
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
             target_device_has_active_eq: false,
+            target_device_has_active_sw_volume: false,
         }));
 
         // Explicit mute or explicit output route pre-arms even while idle.
@@ -1249,6 +1707,7 @@ mod tests {
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
             target_device_has_active_eq: false,
+            target_device_has_active_sw_volume: false,
         }));
         let routed_rule = AppRule {
             output_uid: Some("BuiltInSpeakerDevice".into()),
@@ -1263,6 +1722,7 @@ mod tests {
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
             target_device_has_active_eq: false,
+            target_device_has_active_sw_volume: false,
         }));
 
         // Ignored app: NEVER tap even with custom output, EQ, device EQ, or active call.
@@ -1283,6 +1743,7 @@ mod tests {
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
             target_device_has_active_eq: true,
+            target_device_has_active_sw_volume: true,
         }));
 
         // EQ enabled but flat (0 dB): untouched, do NOT tap.
@@ -1301,6 +1762,7 @@ mod tests {
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
             target_device_has_active_eq: false,
+            target_device_has_active_sw_volume: false,
         }));
 
         // Balance or mono downmix activates lazily when playing and respects call bypass.
@@ -1318,6 +1780,7 @@ mod tests {
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
             target_device_has_active_eq: false,
+            target_device_has_active_sw_volume: false,
         }));
         assert!(!should_tap_app(TapDecisionInput {
             rule: &panned,
@@ -1328,6 +1791,7 @@ mod tests {
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
             target_device_has_active_eq: false,
+            target_device_has_active_sw_volume: false,
         }));
         let mono_only = AppRule {
             mono_downmix: true,
@@ -1343,6 +1807,7 @@ mod tests {
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
             target_device_has_active_eq: false,
+            target_device_has_active_sw_volume: false,
         }));
 
         // Non-flat EQ activates lazily when playing and respects call bypass.
@@ -1362,6 +1827,7 @@ mod tests {
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
             target_device_has_active_eq: false,
+            target_device_has_active_sw_volume: false,
         }));
         assert!(!should_tap_app(TapDecisionInput {
             rule: &bass_eq,
@@ -1372,6 +1838,7 @@ mod tests {
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
             target_device_has_active_eq: false,
+            target_device_has_active_sw_volume: false,
         }));
         assert!(!should_tap_app(TapDecisionInput {
             rule: &bass_eq,
@@ -1382,6 +1849,7 @@ mod tests {
             keep_volume_during_calls: true,
             auto_bypass_calls: true,
             target_device_has_active_eq: false,
+            target_device_has_active_sw_volume: false,
         }));
     }
 
@@ -1509,8 +1977,27 @@ ignored = false
                 eq_enabled: true,
                 eq_preset: Some("bass_boost".into()),
                 eq_bands_db: [5.5, 4.5, 3.0, 1.5, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0],
+                au_effects: vec![AuEffectSlot {
+                    instance_id: 1,
+                    id: AuComponentId {
+                        component_type: u32::from_be_bytes(*b"aufx"),
+                        component_subtype: u32::from_be_bytes(*b"lpas"),
+                        component_manufacturer: u32::from_be_bytes(*b"appl"),
+                    },
+                    name: "AULowpass".into(),
+                    enabled: true,
+                    params: BTreeMap::from([("0".into(), 1200.0)]),
+                }],
             },
         );
+        cfg.device_software_volume.insert(
+            "hdmi-monitor".into(),
+            DeviceSoftwareVolume {
+                volume: 0.65,
+                muted: false,
+            },
+        );
+        cfg.super_volume_keys_enabled = true;
         cfg.custom_eq_presets.push(CustomEqPreset {
             id: "my-warm".into(),
             name: "My Warm".into(),
@@ -1684,7 +2171,20 @@ shift = false
         assert_eq!(hk_loaded.popover_hotkey.format_display(), "⌘S");
         assert_eq!(hk_loaded.mute_hotkey, HotkeyBinding::default_mute());
         assert_eq!(hk_loaded.mic_mute_hotkey, HotkeyBinding::default_mic_mute());
+        assert_eq!(
+            hk_loaded.volume_up_hotkey,
+            HotkeyBinding::default_volume_up()
+        );
+        assert_eq!(
+            hk_loaded.volume_down_hotkey,
+            HotkeyBinding::default_volume_down()
+        );
         assert_eq!(HotkeyBinding::default_mic_mute().format_display(), "⌃⌥⌘I");
+        assert_eq!(HotkeyBinding::default_volume_up().format_display(), "⌃⌥⌘↑");
+        assert_eq!(
+            HotkeyBinding::default_volume_down().format_display(),
+            "⌃⌥⌘↓"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

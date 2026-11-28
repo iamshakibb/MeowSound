@@ -1,0 +1,1735 @@
+//! Native macOS AudioToolbox Audio Unit (`aufx` / `aumf`) discovery and lock-free real-time hosting.
+//!
+//! Real-time safety invariants:
+//! - All `AudioUnit` instances and stereo planar scratch buffers (`MAX_AU_FRAMES = 4096`) are
+//!   allocated and initialized on the control thread BEFORE `AudioDeviceStart`.
+//! - Each hosted slot owns its `AuPullBuffer` through a raw pointer (`Box::into_raw`), preserving
+//!   valid Rust borrow provenance across moves into `IoProcContext`, and reclaims it only in
+//!   `Drop` AFTER `AudioUnitUninitialize` and `AudioComponentInstanceDispose` return.
+//! - Live bypass and parameter updates cross from control/UI to the RT thread strictly via lock-free
+//!   atomics (`AuSlotHandle`) and are applied exclusively on the RT thread right before
+//!   `AudioUnitRender` (excluding `kAudioUnitParameterFlag_NonRealTime` parameters).
+//! - Fail-open safety: any `AudioUnitRender` error, short/null output buffer, or non-finite output
+//!   sample immediately falls back to the clean pre-slot dry buffer and records a fault state.
+
+use std::collections::HashSet;
+use std::ffi::{c_char, c_void};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+use cidre::{cf, os};
+use serde::{Deserialize, Serialize};
+use tracing::{debug, warn};
+
+use crate::error::{HalError, Result};
+
+/// Maximum frames rendered in a single `AudioUnitRender` slice (larger callbacks are chunked).
+pub const MAX_AU_FRAMES: usize = 4096;
+
+/// Maximum scalar parameters exposed per hosted Audio Unit for live UI control.
+pub const MAX_AU_EXPOSED_PARAMS: usize = 8;
+
+/// Maximum Audio Unit effect slots permitted per application chain.
+pub const MAX_AU_SLOTS: usize = 4;
+
+/// Short click-free linear wet/dry crossfade (~5 ms at 48 kHz) when re-enabling a bypassed AU.
+const BYPASS_FADE_FRAMES: usize = 256;
+
+const K_AUDIO_UNIT_TYPE_EFFECT: u32 = u32::from_be_bytes(*b"aufx");
+const K_AUDIO_UNIT_TYPE_MUSIC_EFFECT: u32 = u32::from_be_bytes(*b"aumf");
+
+/// `kAudioComponentFlag_RequiresAsyncInstantiation` (requires `AudioComponentInstantiate`).
+const K_AUDIO_COMPONENT_FLAG_REQUIRES_ASYNC_INSTANTIATION: u32 = 1 << 3;
+
+const K_AUDIO_UNIT_SCOPE_GLOBAL: u32 = 0;
+const K_AUDIO_UNIT_SCOPE_INPUT: u32 = 1;
+const K_AUDIO_UNIT_SCOPE_OUTPUT: u32 = 2;
+
+const K_AUDIO_UNIT_PROPERTY_PARAMETER_LIST: u32 = 3;
+const K_AUDIO_UNIT_PROPERTY_PARAMETER_INFO: u32 = 4;
+const K_AUDIO_UNIT_PROPERTY_STREAM_FORMAT: u32 = 8;
+const K_AUDIO_UNIT_PROPERTY_MAXIMUM_FRAMES_PER_SLICE: u32 = 14;
+const K_AUDIO_UNIT_PROPERTY_SET_RENDER_CALLBACK: u32 = 23;
+
+const K_AUDIO_FORMAT_LINEAR_PCM: u32 = u32::from_be_bytes(*b"lpcm");
+const K_AUDIO_FORMAT_FLAG_IS_FLOAT: u32 = 1 << 0;
+const K_AUDIO_FORMAT_FLAG_IS_PACKED: u32 = 1 << 3;
+const K_AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED: u32 = 1 << 5;
+
+const K_AUDIO_TIMESTAMP_SAMPLE_TIME_VALID: u32 = 1 << 0;
+const K_AUDIO_UNIT_RENDER_ACTION_OUTPUT_IS_SILENCE: u32 = 1 << 4;
+const K_AUDIO_PARAM_ERR: i32 = -50;
+
+const K_AUDIO_UNIT_PARAM_FLAG_CF_NAME_RELEASE: u32 = 1 << 4;
+const K_AUDIO_UNIT_PARAM_FLAG_NON_REAL_TIME: u32 = 1 << 24;
+const K_AUDIO_UNIT_PARAM_FLAG_HAS_CF_NAME_STRING: u32 = 1 << 27;
+const K_AUDIO_UNIT_PARAM_FLAG_IS_READABLE: u32 = 1 << 30;
+const K_AUDIO_UNIT_PARAM_FLAG_IS_WRITABLE: u32 = 1 << 31;
+const K_AUDIO_UNIT_PARAM_UNIT_CUSTOM_UNIT: u32 = 26;
+
+/// Stable 3-tuple Audio Unit component identifier (`type`, `subtype`, `manufacturer`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct AuComponentId {
+    pub component_type: u32,
+    pub component_subtype: u32,
+    pub component_manufacturer: u32,
+}
+
+impl AuComponentId {
+    /// True iff this ID names a concrete effect (`aufx`/`aumf`) with no AudioToolbox `0` wildcards.
+    #[must_use]
+    pub const fn is_valid_effect(self) -> bool {
+        (self.component_type == K_AUDIO_UNIT_TYPE_EFFECT
+            || self.component_type == K_AUDIO_UNIT_TYPE_MUSIC_EFFECT)
+            && self.component_subtype != 0
+            && self.component_manufacturer != 0
+    }
+
+    /// Formats a 32-bit FourCC into printable ASCII (or `0xXXXXXXXX` if non-ASCII).
+    #[must_use]
+    pub fn format_fourcc(code: u32) -> String {
+        let bytes = code.to_be_bytes();
+        if bytes.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
+            String::from_utf8_lossy(&bytes).into_owned()
+        } else {
+            format!("0x{code:08x}")
+        }
+    }
+
+    /// Compact `type/subtype/manufacturer` diagnostic code (e.g. `aufx/lpas/appl`).
+    #[must_use]
+    pub fn display_code(self) -> String {
+        format!(
+            "{}/{}/{}",
+            Self::format_fourcc(self.component_type),
+            Self::format_fourcc(self.component_subtype),
+            Self::format_fourcc(self.component_manufacturer)
+        )
+    }
+
+    fn to_raw_desc(self) -> RawAudioComponentDescription {
+        RawAudioComponentDescription {
+            component_type: self.component_type,
+            component_subtype: self.component_subtype,
+            component_manufacturer: self.component_manufacturer,
+            component_flags: 0,
+            component_flags_mask: 0,
+        }
+    }
+}
+
+/// Metadata for a single exposed real-time writable scalar parameter on an Audio Unit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuParamInfo {
+    pub id: u32,
+    pub name: String,
+    pub min: f32,
+    pub max: f32,
+    pub default: f32,
+    pub unit_label: String,
+}
+
+/// Installed macOS Audio Unit effect descriptor returned by `list_audio_unit_effects()`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioUnitInfo {
+    pub id: AuComponentId,
+    pub name: String,
+    pub manufacturer: String,
+}
+
+/// Live health status of one hosted Audio Unit slot inside an active tap session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuSlotStatus {
+    /// Initialized and processing audio normally.
+    Active,
+    /// Initialized cleanly and currently bypassed.
+    Bypassed,
+    /// Failed to instantiate or initialize (fail-open dry passthrough).
+    FailedInit,
+    /// Encountered a runtime render or parameter fault (fail-open dry passthrough).
+    Faulted(u32),
+}
+
+/// Configuration for one Audio Unit slot passed into `ProcessTapSession`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuSlotSpec {
+    /// Stable per-slot instance ID persisted in `AuEffectSlot`.
+    pub instance_id: u64,
+    pub id: AuComponentId,
+    pub enabled: bool,
+    pub params: Vec<(u32, f32)>,
+}
+
+/// Lock-free atomic bridge controlling one live hosted Audio Unit slot from the engine thread.
+#[derive(Debug)]
+pub struct AuSlotHandle {
+    pub instance_id: u64,
+    pub id: AuComponentId,
+    pub param_infos: Vec<AuParamInfo>,
+    enabled: AtomicBool,
+    faulted: AtomicBool,
+    fault_count: AtomicU32,
+    param_count: usize,
+    param_ids: [u32; MAX_AU_EXPOSED_PARAMS],
+    param_values_bits: [AtomicU32; MAX_AU_EXPOSED_PARAMS],
+    param_dirty: AtomicU32,
+}
+
+impl AuSlotHandle {
+    fn new(
+        instance_id: u64,
+        id: AuComponentId,
+        enabled: bool,
+        param_infos: Vec<AuParamInfo>,
+        initial: &[(u32, f32)],
+    ) -> Self {
+        let mut param_ids = [0u32; MAX_AU_EXPOSED_PARAMS];
+        let param_values_bits: [AtomicU32; MAX_AU_EXPOSED_PARAMS] =
+            std::array::from_fn(|_| AtomicU32::new(0));
+        let count = param_infos.len().min(MAX_AU_EXPOSED_PARAMS);
+        for (idx, info) in param_infos.iter().take(count).enumerate() {
+            param_ids[idx] = info.id;
+            let val = initial
+                .iter()
+                .find(|(pid, _)| *pid == info.id)
+                .map_or(info.default, |(_, v)| *v)
+                .clamp(info.min, info.max);
+            param_values_bits[idx].store(val.to_bits(), Ordering::Relaxed);
+        }
+        Self {
+            instance_id,
+            id,
+            param_infos,
+            enabled: AtomicBool::new(enabled),
+            faulted: AtomicBool::new(false),
+            fault_count: AtomicU32::new(0),
+            param_count: count,
+            param_ids,
+            param_values_bits,
+            param_dirty: AtomicU32::new(0),
+        }
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    pub fn set_param(&self, param_id: u32, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
+        for idx in 0..self.param_count {
+            if self.param_ids[idx] == param_id {
+                let clamped = self
+                    .param_infos
+                    .get(idx)
+                    .map_or(value, |info| value.clamp(info.min, info.max));
+                self.param_values_bits[idx].store(clamped.to_bits(), Ordering::Relaxed);
+                self.param_dirty.fetch_or(1u32 << idx, Ordering::Release);
+                return;
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn fault_count(&self) -> u32 {
+        self.fault_count.load(Ordering::Relaxed)
+    }
+
+    #[must_use]
+    pub fn status(&self) -> AuSlotStatus {
+        let faults = self.fault_count.load(Ordering::Relaxed);
+        if self.faulted.load(Ordering::Acquire) || faults > 0 {
+            AuSlotStatus::Faulted(faults.max(1))
+        } else if self.enabled.load(Ordering::Acquire) {
+            AuSlotStatus::Active
+        } else {
+            AuSlotStatus::Bypassed
+        }
+    }
+}
+
+// --- Raw AudioToolbox C ABI definitions (verified against macOS 26.6.2 arm64 headers) ---
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+#[allow(clippy::struct_field_names)]
+struct RawAudioComponentDescription {
+    component_type: u32,
+    component_subtype: u32,
+    component_manufacturer: u32,
+    component_flags: u32,
+    component_flags_mask: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RawAudioStreamBasicDescription {
+    sample_rate: f64,
+    format_id: u32,
+    format_flags: u32,
+    bytes_per_packet: u32,
+    frames_per_packet: u32,
+    bytes_per_frame: u32,
+    channels_per_frame: u32,
+    bits_per_channel: u32,
+    reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawAuBuffer {
+    number_channels: u32,
+    data_byte_size: u32,
+    data: *mut c_void,
+}
+
+/// Fixed 2-buffer planar stereo `AudioBufferList` matching Core Audio's C layout.
+#[repr(C)]
+struct RawStereoBufferList {
+    number_buffers: u32,
+    buffers: [RawAuBuffer; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RawSmpteTime {
+    subframes: i16,
+    subframe_divisor: i16,
+    counter: u32,
+    time_type: u32,
+    flags: u32,
+    hours: i16,
+    minutes: i16,
+    seconds: i16,
+    frames: i16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RawAudioTimeStamp {
+    sample_time: f64,
+    host_time: u64,
+    rate_scalar: f64,
+    word_clock_time: u64,
+    smpte_time: RawSmpteTime,
+    flags: u32,
+    reserved: u32,
+}
+
+type RawAuRenderCallback = unsafe extern "C" fn(
+    in_ref_con: *mut c_void,
+    io_action_flags: *mut u32,
+    in_time_stamp: *const RawAudioTimeStamp,
+    in_bus_number: u32,
+    in_number_frames: u32,
+    io_data: *mut c_void,
+) -> i32;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawAuRenderCallbackStruct {
+    input_proc: Option<RawAuRenderCallback>,
+    input_proc_ref_con: *mut c_void,
+}
+
+#[repr(C)]
+struct RawAudioUnitParameterInfo {
+    name: [c_char; 52],
+    unit_name: *const c_void,
+    clump_id: u32,
+    cf_name_string: *const c_void,
+    unit: u32,
+    min_value: f32,
+    max_value: f32,
+    default_value: f32,
+    flags: u32,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<RawAudioComponentDescription>() == 20);
+    assert!(std::mem::size_of::<RawAudioStreamBasicDescription>() == 40);
+    assert!(std::mem::size_of::<RawAuRenderCallbackStruct>() == 16);
+    assert!(std::mem::size_of::<RawAudioUnitParameterInfo>() == 104);
+    assert!(std::mem::size_of::<RawAudioTimeStamp>() == 64);
+};
+
+#[link(name = "AudioToolbox", kind = "framework")]
+unsafe extern "C" {
+    fn AudioComponentFindNext(
+        in_component: *mut c_void,
+        in_desc: *const RawAudioComponentDescription,
+    ) -> *mut c_void;
+    fn AudioComponentGetDescription(
+        in_component: *mut c_void,
+        out_desc: *mut RawAudioComponentDescription,
+    ) -> i32;
+    fn AudioComponentCopyName(in_component: *mut c_void, out_name: *mut *const c_void) -> i32;
+    fn AudioComponentInstanceNew(in_component: *mut c_void, out_instance: *mut *mut c_void) -> i32;
+    fn AudioComponentInstanceDispose(in_instance: *mut c_void) -> i32;
+    fn AudioUnitSetProperty(
+        in_unit: *mut c_void,
+        in_id: u32,
+        in_scope: u32,
+        in_element: u32,
+        in_data: *const c_void,
+        in_data_size: u32,
+    ) -> i32;
+    fn AudioUnitGetPropertyInfo(
+        in_unit: *mut c_void,
+        in_id: u32,
+        in_scope: u32,
+        in_element: u32,
+        out_data_size: *mut u32,
+        out_writable: *mut u8,
+    ) -> i32;
+    fn AudioUnitGetProperty(
+        in_unit: *mut c_void,
+        in_id: u32,
+        in_scope: u32,
+        in_element: u32,
+        out_data: *mut c_void,
+        io_data_size: *mut u32,
+    ) -> i32;
+    fn AudioUnitInitialize(in_unit: *mut c_void) -> i32;
+    fn AudioUnitUninitialize(in_unit: *mut c_void) -> i32;
+    fn AudioUnitReset(in_unit: *mut c_void, in_scope: u32, in_element: u32) -> i32;
+    fn AudioUnitSetParameter(
+        in_unit: *mut c_void,
+        in_id: u32,
+        in_scope: u32,
+        in_element: u32,
+        in_value: f32,
+        in_buffer_offset_in_frames: u32,
+    ) -> i32;
+    fn AudioUnitRender(
+        in_unit: *mut c_void,
+        io_action_flags: *mut u32,
+        in_time_stamp: *const RawAudioTimeStamp,
+        in_output_bus_number: u32,
+        in_number_frames: u32,
+        io_data: *mut RawStereoBufferList,
+    ) -> i32;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFRelease(cf: *const c_void);
+}
+
+/// Converts a retained `CFStringRef` into a Rust `String` and releases it.
+unsafe fn cf_string_to_rust_and_release(cf_ptr: *const c_void) -> Option<String> {
+    if cf_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `cf_ptr` is a valid non-null `CFStringRef` returned by Core Audio / AudioToolbox.
+    let s = unsafe { &*cf_ptr.cast::<cf::String>() }.to_string();
+    // SAFETY: Matches the Copy/Create retain rule for the caller-owned `CFStringRef`.
+    unsafe { CFRelease(cf_ptr) };
+    Some(s)
+}
+
+fn split_manufacturer_and_name(full: &str) -> (String, String) {
+    if let Some((mfr, name)) = full.split_once(": ") {
+        let mfr = mfr.trim();
+        let name = name.trim();
+        if !mfr.is_empty() && !name.is_empty() {
+            return (mfr.to_owned(), name.to_owned());
+        }
+    }
+    ("Audio Unit".to_owned(), full.trim().to_owned())
+}
+
+/// Maps Apple `AudioUnitParameterUnit` enum values (verified against macOS 26.6.2 AudioToolbox SDK).
+fn unit_label_for_au_unit(unit: u32) -> &'static str {
+    match unit {
+        3 | 16 => "%",     // Percent, EqualPowerCrossfade (0..100%)
+        4 => "s",          // Seconds
+        5 => "samples",    // SampleFrames
+        6 | 15 => "°",     // Phase, Degrees
+        7 => "×",          // Rate
+        8 => "Hz",         // Hertz
+        9 | 20 => "cents", // Cents, AbsoluteCents
+        10 => "st",        // RelativeSemiTones
+        11 => "MIDI",      // MIDINoteNumber
+        13 => "dB",        // Decibels
+        14 => "gain",      // LinearGain
+        18 => "pan",       // Pan
+        19 => "m",         // Meters
+        21 => "oct",       // Octaves
+        22 => "BPM",       // BPM
+        23 => "beats",     // Beats
+        24 => "ms",        // Milliseconds
+        25 => "ratio",     // Ratio
+        _ => "",           // Generic, Indexed, Boolean, MIDIController, MixerFaderCurve1, Custom
+    }
+}
+
+/// Enumerates all installed synchronous-instantiation macOS Audio Unit effects (`aufx` and `aumf`)
+/// without loading any plugin binaries into memory.
+#[must_use]
+pub fn list_audio_unit_effects() -> Vec<AudioUnitInfo> {
+    let mut out = Vec::new();
+    for comp_type in [K_AUDIO_UNIT_TYPE_EFFECT, K_AUDIO_UNIT_TYPE_MUSIC_EFFECT] {
+        let search_desc = RawAudioComponentDescription {
+            component_type: comp_type,
+            component_subtype: 0,
+            component_manufacturer: 0,
+            component_flags: 0,
+            component_flags_mask: 0,
+        };
+        let mut comp: *mut c_void = std::ptr::null_mut();
+        loop {
+            // SAFETY: `AudioComponentFindNext` iterates the system component registry safely.
+            comp = unsafe { AudioComponentFindNext(comp, std::ptr::addr_of!(search_desc)) };
+            if comp.is_null() {
+                break;
+            }
+            let mut actual = RawAudioComponentDescription::default();
+            // SAFETY: `comp` is a valid non-null `AudioComponent` returned by `AudioComponentFindNext`.
+            if unsafe { AudioComponentGetDescription(comp, std::ptr::addr_of_mut!(actual)) } != 0 {
+                continue;
+            }
+            if (actual.component_flags & K_AUDIO_COMPONENT_FLAG_REQUIRES_ASYNC_INSTANTIATION) != 0 {
+                continue;
+            }
+            let id = AuComponentId {
+                component_type: actual.component_type,
+                component_subtype: actual.component_subtype,
+                component_manufacturer: actual.component_manufacturer,
+            };
+            if !id.is_valid_effect() {
+                continue;
+            }
+            let mut cf_name: *const c_void = std::ptr::null();
+            // SAFETY: `AudioComponentCopyName` writes a retained `CFStringRef` into `cf_name`.
+            let full_name =
+                if unsafe { AudioComponentCopyName(comp, std::ptr::addr_of_mut!(cf_name)) } == 0 {
+                    // SAFETY: `cf_name` follows the Copy rule and is released inside the helper.
+                    unsafe { cf_string_to_rust_and_release(cf_name) }
+                } else {
+                    None
+                };
+            let (manufacturer, name) = full_name.as_deref().map_or_else(
+                || ("Audio Unit".to_owned(), id.display_code()),
+                split_manufacturer_and_name,
+            );
+            out.push(AudioUnitInfo {
+                id,
+                name,
+                manufacturer,
+            });
+        }
+    }
+    out.sort_by(|a, b| {
+        a.manufacturer
+            .to_lowercase()
+            .cmp(&b.manufacturer.to_lowercase())
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    out.dedup_by(|a, b| a.id == b.id);
+    out
+}
+
+/// Queries up to `MAX_AU_EXPOSED_PARAMS` real-time-writable scalar parameters for an `AudioUnit`.
+unsafe fn query_unit_params(au: *mut c_void) -> Vec<AuParamInfo> {
+    let mut size: u32 = 0;
+    // SAFETY: Caller supplies a live `AudioUnit` instance.
+    let st_info = unsafe {
+        AudioUnitGetPropertyInfo(
+            au,
+            K_AUDIO_UNIT_PROPERTY_PARAMETER_LIST,
+            K_AUDIO_UNIT_SCOPE_GLOBAL,
+            0,
+            std::ptr::addr_of_mut!(size),
+            std::ptr::null_mut(),
+        )
+    };
+    if st_info != 0 || size == 0 || !(size as usize).is_multiple_of(std::mem::size_of::<u32>()) {
+        return Vec::new();
+    }
+    let cap_count = (size as usize) / std::mem::size_of::<u32>();
+    let mut ids = vec![0u32; cap_count];
+    // SAFETY: `ids` has exact byte capacity `size` for the parameter ID array.
+    let st_get = unsafe {
+        AudioUnitGetProperty(
+            au,
+            K_AUDIO_UNIT_PROPERTY_PARAMETER_LIST,
+            K_AUDIO_UNIT_SCOPE_GLOBAL,
+            0,
+            ids.as_mut_ptr().cast(),
+            std::ptr::addr_of_mut!(size),
+        )
+    };
+    if st_get != 0 {
+        return Vec::new();
+    }
+    let actual_count = ((size as usize) / std::mem::size_of::<u32>()).min(ids.len());
+    ids.truncate(actual_count);
+
+    let mut seen_ids = HashSet::with_capacity(actual_count);
+    let mut params = Vec::new();
+    for pid in ids {
+        if params.len() >= MAX_AU_EXPOSED_PARAMS {
+            break;
+        }
+        if !seen_ids.insert(pid) {
+            continue;
+        }
+        let mut raw = RawAudioUnitParameterInfo {
+            name: [0; 52],
+            unit_name: std::ptr::null(),
+            clump_id: 0,
+            cf_name_string: std::ptr::null(),
+            unit: 0,
+            min_value: 0.0,
+            max_value: 0.0,
+            default_value: 0.0,
+            flags: 0,
+        };
+        let expected_size = std::mem::size_of::<RawAudioUnitParameterInfo>() as u32;
+        let mut raw_size = expected_size;
+        // SAFETY: `raw` matches Apple's 104-byte `AudioUnitParameterInfo` ABI.
+        let st_p = unsafe {
+            AudioUnitGetProperty(
+                au,
+                K_AUDIO_UNIT_PROPERTY_PARAMETER_INFO,
+                K_AUDIO_UNIT_SCOPE_GLOBAL,
+                pid,
+                std::ptr::addr_of_mut!(raw).cast(),
+                std::ptr::addr_of_mut!(raw_size),
+            )
+        };
+        if st_p != 0 || raw_size < expected_size {
+            continue;
+        }
+
+        let has_cf_name = (raw.flags & K_AUDIO_UNIT_PARAM_FLAG_HAS_CF_NAME_STRING) != 0;
+        let cf_release = (raw.flags & K_AUDIO_UNIT_PARAM_FLAG_CF_NAME_RELEASE) != 0;
+
+        let name = if has_cf_name && !raw.cf_name_string.is_null() {
+            // SAFETY: SDK contract guarantees `cf_name_string` is a valid `CFStringRef` when
+            // `kAudioUnitParameterFlag_HasCFNameString` is set and non-null.
+            let s = unsafe { &*raw.cf_name_string.cast::<cf::String>() }.to_string();
+            if cf_release {
+                // SAFETY: `kAudioUnitParameterFlag_CFNameRelease` obligates caller release.
+                unsafe { CFRelease(raw.cf_name_string) };
+            }
+            s
+        } else {
+            // SAFETY: Fixed C char buffer; find NUL or bounded length.
+            let c_bytes: &[u8] = unsafe {
+                std::slice::from_raw_parts(raw.name.as_ptr().cast::<u8>(), raw.name.len())
+            };
+            let nul = c_bytes
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(c_bytes.len());
+            String::from_utf8_lossy(&c_bytes[..nul]).trim().to_owned()
+        };
+
+        let unit_str =
+            if raw.unit == K_AUDIO_UNIT_PARAM_UNIT_CUSTOM_UNIT && !raw.unit_name.is_null() {
+                // SAFETY: SDK contract guarantees `unit_name` is a valid `CFStringRef` only when
+                // `unit == kAudioUnitParameterUnit_CustomUnit` (26) and non-null.
+                let s = unsafe { &*raw.unit_name.cast::<cf::String>() }.to_string();
+                if cf_release {
+                    // SAFETY: Matches Apple's `AudioUnitParameterInfo` release rule for custom units.
+                    unsafe { CFRelease(raw.unit_name) };
+                }
+                s
+            } else {
+                unit_label_for_au_unit(raw.unit).to_owned()
+            };
+
+        let readable = (raw.flags & K_AUDIO_UNIT_PARAM_FLAG_IS_READABLE) != 0;
+        let writable = (raw.flags & K_AUDIO_UNIT_PARAM_FLAG_IS_WRITABLE) != 0;
+        let non_real_time = (raw.flags & K_AUDIO_UNIT_PARAM_FLAG_NON_REAL_TIME) != 0;
+        if !readable
+            || !writable
+            || non_real_time
+            || !raw.min_value.is_finite()
+            || !raw.max_value.is_finite()
+            || raw.max_value <= raw.min_value
+        {
+            continue;
+        }
+        let default = if raw.default_value.is_finite() {
+            raw.default_value.clamp(raw.min_value, raw.max_value)
+        } else {
+            raw.min_value
+        };
+        let label = if name.trim().is_empty() {
+            format!("Param {pid}")
+        } else {
+            name.trim().to_owned()
+        };
+        params.push(AuParamInfo {
+            id: pid,
+            name: label,
+            min: raw.min_value,
+            max: raw.max_value,
+            default,
+            unit_label: unit_str,
+        });
+    }
+    params
+}
+
+/// Finds a concrete, synchronous-instantiation Audio Unit effect component matching `id`.
+unsafe fn find_sync_effect_component(id: AuComponentId) -> Option<*mut c_void> {
+    if !id.is_valid_effect() {
+        return None;
+    }
+    let desc = id.to_raw_desc();
+    // SAFETY: Component lookup is safe on any non-RT thread; `id.is_valid_effect()` prevents wildcards.
+    let comp = unsafe { AudioComponentFindNext(std::ptr::null_mut(), std::ptr::addr_of!(desc)) };
+    if comp.is_null() {
+        return None;
+    }
+    let mut actual = RawAudioComponentDescription::default();
+    // SAFETY: `comp` is a valid non-null `AudioComponent`.
+    if unsafe { AudioComponentGetDescription(comp, std::ptr::addr_of_mut!(actual)) } != 0 {
+        return None;
+    }
+    if (actual.component_flags & K_AUDIO_COMPONENT_FLAG_REQUIRES_ASYNC_INSTANTIATION) != 0 {
+        return None;
+    }
+    Some(comp)
+}
+
+/// Inspects exposed real-time writable parameters for a single Audio Unit component by temporarily
+/// instantiating and disposing it (never initializes DSP or opens audio devices).
+#[must_use]
+pub fn inspect_audio_unit_params(id: AuComponentId) -> Vec<AuParamInfo> {
+    // SAFETY: Validated non-wildcard synchronous component lookup on control thread.
+    let Some(comp) = (unsafe { find_sync_effect_component(id) }) else {
+        return Vec::new();
+    };
+    let mut au: *mut c_void = std::ptr::null_mut();
+    // SAFETY: Instantiates the matched Audio Unit component.
+    let st = unsafe { AudioComponentInstanceNew(comp, std::ptr::addr_of_mut!(au)) };
+    if st != 0 || au.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: `au` is a valid newly instantiated Audio Unit; disposed immediately below.
+    let params = unsafe { query_unit_params(au) };
+    // SAFETY: Balanced dispose for `AudioComponentInstanceNew`.
+    unsafe {
+        let _ = AudioComponentInstanceDispose(au);
+    }
+    params
+}
+
+/// Heap-allocated writable pull source accessed strictly through raw pointers so moving `HostedAu`
+/// never retags or invalidates `AURenderCallbackStruct::inputProcRefCon` under Stacked Borrows,
+/// and plugins that pull into null descriptors and process in-place never mutate dry `&[f32]` slices.
+struct AuPullBuffer {
+    left_buf: Box<[f32]>,
+    right_buf: Box<[f32]>,
+    frames: usize,
+    read_offset: usize,
+    chunk_start_time: f64,
+}
+
+unsafe extern "C" fn au_pull_input_callback(
+    in_ref_con: *mut c_void,
+    io_action_flags: *mut u32,
+    in_time_stamp: *const RawAudioTimeStamp,
+    in_bus_number: u32,
+    in_number_frames: u32,
+    io_data: *mut c_void,
+) -> i32 {
+    if in_ref_con.is_null() || io_data.is_null() {
+        return K_AUDIO_PARAM_ERR;
+    }
+    // SAFETY: Read flexible `AudioBufferList` header via raw pointer + `offset_of!` so we never
+    // materialize an oversized Rust reference over a 1-buffer C allocation.
+    let n_bufs = unsafe { io_data.cast::<u32>().read() } as usize;
+    if n_bufs == 0 {
+        return K_AUDIO_PARAM_ERR;
+    }
+    // SAFETY: Core Audio guarantees `io_data` is 8-byte aligned to `AudioBufferList` with
+    // `n_bufs` contiguous `RawAuBuffer` entries starting at `offset_of!(RawStereoBufferList, buffers)`.
+    let bufs_ptr = unsafe {
+        io_data
+            .cast::<RawStereoBufferList>()
+            .byte_add(std::mem::offset_of!(RawStereoBufferList, buffers))
+            .cast::<RawAuBuffer>()
+    };
+    // SAFETY: Core Audio guarantees `n_bufs` contiguous `RawAuBuffer` entries starting at `buffers`.
+    let bufs = unsafe { std::slice::from_raw_parts_mut(bufs_ptr, n_bufs) };
+    let req_frames = in_number_frames as usize;
+    let Some(req_bytes_usize) = req_frames.checked_mul(std::mem::size_of::<f32>()) else {
+        return K_AUDIO_PARAM_ERR;
+    };
+    let Ok(required_bytes) = u32::try_from(req_bytes_usize) else {
+        return K_AUDIO_PARAM_ERR;
+    };
+
+    // Non-zero bus (e.g. sidechain input): validate descriptors, supply silence, and flag `OutputIsSilence`.
+    if in_bus_number != 0 {
+        for buf in bufs.iter_mut() {
+            if buf.data.is_null() || buf.data_byte_size < required_bytes {
+                return K_AUDIO_PARAM_ERR;
+            }
+            // SAFETY: Validated non-null with `data_byte_size >= req_frames * 4`.
+            unsafe {
+                std::ptr::write_bytes(buf.data.cast::<f32>(), 0, req_frames);
+            }
+            buf.data_byte_size = required_bytes;
+        }
+        if !io_action_flags.is_null() {
+            // SAFETY: Valid `AudioUnitRenderActionFlags` out-pointer from `AudioUnitRender`.
+            unsafe {
+                *io_action_flags |= K_AUDIO_UNIT_RENDER_ACTION_OUTPUT_IS_SILENCE;
+            }
+        }
+        return os::Status::NO_ERR.0;
+    }
+
+    // Bus 0 must match our negotiated non-interleaved stereo (2 mono buffers) format.
+    if n_bufs != 2 || bufs.iter().any(|b| b.number_channels != 1) {
+        return K_AUDIO_PARAM_ERR;
+    }
+
+    // SAFETY: `in_ref_con` is the raw `Box::into_raw` pointer owned by `HostedAu`, exclusively
+    // accessed on Core Audio's single serialized RT thread during synchronous `AudioUnitRender`.
+    let src = unsafe { &mut *in_ref_con.cast::<AuPullBuffer>() };
+
+    // Determine starting offset within the staged chunk: honor valid timestamps for sub-pulls,
+    // otherwise advance sequentially via `read_offset`.
+    let start_off = if in_time_stamp.is_null() {
+        src.read_offset
+    } else {
+        // SAFETY: Valid `AudioTimeStamp` pointer provided by `AudioUnitRender`.
+        let ts = unsafe { &*in_time_stamp };
+        if (ts.flags & K_AUDIO_TIMESTAMP_SAMPLE_TIME_VALID) != 0
+            && ts.sample_time.is_finite()
+            && ts.sample_time >= src.chunk_start_time
+        {
+            let rel = (ts.sample_time - src.chunk_start_time).round() as usize;
+            rel.min(src.frames)
+        } else {
+            src.read_offset
+        }
+    };
+    let avail = src.frames.saturating_sub(start_off);
+    let copy_frames = req_frames.min(avail);
+    let left_ptr = src.left_buf.as_mut_ptr();
+    let right_ptr = src.right_buf.as_mut_ptr();
+    let buf_cap = src.left_buf.len().min(src.right_buf.len());
+
+    for (ch, buf) in bufs.iter_mut().enumerate() {
+        let src_ptr = if ch == 0 { left_ptr } else { right_ptr };
+        if buf.data.is_null() {
+            // Host-supplied buffer contract: hand out our dedicated mutable pull storage when the
+            // entire requested range is available contiguously; otherwise reject cleanly.
+            if copy_frames == req_frames && start_off.saturating_add(req_frames) <= buf_cap {
+                // SAFETY: `start_off + req_frames <= buf_cap`; `left_buf`/`right_buf` are dedicated
+                // writable heap buffers live for the entire synchronous `AudioUnitRender` call.
+                buf.data = unsafe { src_ptr.add(start_off) }.cast();
+                buf.data_byte_size = required_bytes;
+                buf.number_channels = 1;
+            } else {
+                return K_AUDIO_PARAM_ERR;
+            }
+        } else {
+            let cap_frames = (buf.data_byte_size as usize) / std::mem::size_of::<f32>();
+            if cap_frames < req_frames {
+                return K_AUDIO_PARAM_ERR;
+            }
+            // SAFETY: `req_frames <= cap_frames`; `start_off + copy_frames <= src.frames <= buf_cap`.
+            unsafe {
+                let dst = buf.data.cast::<f32>();
+                if copy_frames > 0 {
+                    std::ptr::copy_nonoverlapping(src_ptr.add(start_off), dst, copy_frames);
+                }
+                if req_frames > copy_frames {
+                    std::ptr::write_bytes(dst.add(copy_frames), 0, req_frames - copy_frames);
+                }
+            }
+            buf.data_byte_size = required_bytes;
+        }
+    }
+    src.read_offset = (start_off + req_frames).min(src.frames);
+    os::Status::NO_ERR.0
+}
+
+struct HostedAu {
+    au: *mut c_void,
+    /// Raw heap-allocated pull source (`Box::into_raw`); reclaimed in `Drop` AFTER AU disposal.
+    pull_ptr: *mut AuPullBuffer,
+    handle: Arc<AuSlotHandle>,
+    initialized: bool,
+    faulted: bool,
+    was_enabled: bool,
+    fade_in_remaining: usize,
+    fade_out_remaining: usize,
+}
+
+impl HostedAu {
+    fn create(spec: &AuSlotSpec, sample_rate: f64) -> Result<Self> {
+        // SAFETY: Validated non-wildcard synchronous component lookup.
+        let Some(comp) = (unsafe { find_sync_effect_component(spec.id) }) else {
+            return Err(HalError::DeviceNotFound(format!(
+                "Audio Unit {} not installed or requires async instantiation",
+                spec.id.display_code()
+            )));
+        };
+
+        let mut au: *mut c_void = std::ptr::null_mut();
+        // SAFETY: Instantiates matched Audio Unit component.
+        let st_new = unsafe { AudioComponentInstanceNew(comp, std::ptr::addr_of_mut!(au)) };
+        if st_new != 0 || au.is_null() {
+            return Err(HalError::from_status(st_new, "AudioComponentInstanceNew"));
+        }
+
+        let pull_ptr = Box::into_raw(Box::new(AuPullBuffer {
+            left_buf: vec![0.0_f32; MAX_AU_FRAMES].into_boxed_slice(),
+            right_buf: vec![0.0_f32; MAX_AU_FRAMES].into_boxed_slice(),
+            frames: 0,
+            read_offset: 0,
+            chunk_start_time: 0.0,
+        }));
+        // SAFETY: `au` is live; query exposed real-time scalar parameters before initializing.
+        let param_infos = unsafe { query_unit_params(au) };
+        let handle = Arc::new(AuSlotHandle::new(
+            spec.instance_id,
+            spec.id,
+            spec.enabled,
+            param_infos,
+            &spec.params,
+        ));
+
+        let mut hosted = Self {
+            au,
+            pull_ptr,
+            handle,
+            initialized: false,
+            faulted: false,
+            was_enabled: spec.enabled,
+            fade_in_remaining: 0,
+            fade_out_remaining: 0,
+        };
+
+        let asbd = RawAudioStreamBasicDescription {
+            sample_rate: sample_rate.max(8_000.0),
+            format_id: K_AUDIO_FORMAT_LINEAR_PCM,
+            format_flags: K_AUDIO_FORMAT_FLAG_IS_FLOAT
+                | K_AUDIO_FORMAT_FLAG_IS_PACKED
+                | K_AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED,
+            bytes_per_packet: 4,
+            frames_per_packet: 1,
+            bytes_per_frame: 4,
+            channels_per_frame: 2,
+            bits_per_channel: 32,
+            reserved: 0,
+        };
+
+        // Configure canonical non-interleaved stereo float32 on both input and output buses.
+        // SAFETY: `hosted.au` is a valid uninitialized Audio Unit; `hosted.pull_ptr` is a raw
+        // `Box::into_raw` pointer freed only in `Drop` after `AudioComponentInstanceDispose`.
+        unsafe {
+            let st_in = AudioUnitSetProperty(
+                hosted.au,
+                K_AUDIO_UNIT_PROPERTY_STREAM_FORMAT,
+                K_AUDIO_UNIT_SCOPE_INPUT,
+                0,
+                std::ptr::addr_of!(asbd).cast(),
+                std::mem::size_of::<RawAudioStreamBasicDescription>() as u32,
+            );
+            if st_in != 0 {
+                return Err(HalError::from_status(
+                    st_in,
+                    "AudioUnitSetProperty(StreamFormat/Input)",
+                ));
+            }
+            let st_out = AudioUnitSetProperty(
+                hosted.au,
+                K_AUDIO_UNIT_PROPERTY_STREAM_FORMAT,
+                K_AUDIO_UNIT_SCOPE_OUTPUT,
+                0,
+                std::ptr::addr_of!(asbd).cast(),
+                std::mem::size_of::<RawAudioStreamBasicDescription>() as u32,
+            );
+            if st_out != 0 {
+                return Err(HalError::from_status(
+                    st_out,
+                    "AudioUnitSetProperty(StreamFormat/Output)",
+                ));
+            }
+            let max_frames = MAX_AU_FRAMES as u32;
+            let st_max = AudioUnitSetProperty(
+                hosted.au,
+                K_AUDIO_UNIT_PROPERTY_MAXIMUM_FRAMES_PER_SLICE,
+                K_AUDIO_UNIT_SCOPE_GLOBAL,
+                0,
+                std::ptr::addr_of!(max_frames).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            if st_max != 0 {
+                return Err(HalError::from_status(
+                    st_max,
+                    "AudioUnitSetProperty(MaximumFramesPerSlice)",
+                ));
+            }
+            let cb = RawAuRenderCallbackStruct {
+                input_proc: Some(au_pull_input_callback),
+                input_proc_ref_con: hosted.pull_ptr.cast(),
+            };
+            let st_cb = AudioUnitSetProperty(
+                hosted.au,
+                K_AUDIO_UNIT_PROPERTY_SET_RENDER_CALLBACK,
+                K_AUDIO_UNIT_SCOPE_INPUT,
+                0,
+                std::ptr::addr_of!(cb).cast(),
+                std::mem::size_of::<RawAuRenderCallbackStruct>() as u32,
+            );
+            if st_cb != 0 {
+                return Err(HalError::from_status(
+                    st_cb,
+                    "AudioUnitSetProperty(SetRenderCallback)",
+                ));
+            }
+
+            // Apply saved overrides ONLY for parameters explicitly saved by the user.
+            for idx in 0..hosted.handle.param_count {
+                let pid = hosted.handle.param_ids[idx];
+                if spec.params.iter().any(|(saved_id, _)| *saved_id == pid) {
+                    let val = f32::from_bits(
+                        hosted.handle.param_values_bits[idx].load(Ordering::Relaxed),
+                    );
+                    let st_p =
+                        AudioUnitSetParameter(hosted.au, pid, K_AUDIO_UNIT_SCOPE_GLOBAL, 0, val, 0);
+                    if st_p != 0 {
+                        warn!(au = %spec.id.display_code(), pid, status = st_p, "Initial AudioUnitSetParameter failed");
+                        hosted.handle.fault_count.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+
+            let st_init = AudioUnitInitialize(hosted.au);
+            if st_init != 0 {
+                return Err(HalError::from_status(st_init, "AudioUnitInitialize"));
+            }
+        }
+        hosted.initialized = true;
+        debug!(au = %spec.id.display_code(), sample_rate, "Initialized Audio Unit slot");
+        Ok(hosted)
+    }
+
+    fn record_fault(&mut self) {
+        self.faulted = true;
+        self.handle.faulted.store(true, Ordering::Release);
+        self.handle.fault_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Applies any pending lock-free parameter updates on the RT thread right before rendering.
+    fn sync_params_rt(&mut self) {
+        let dirty = self.handle.param_dirty.swap(0, Ordering::Acquire);
+        if dirty == 0 {
+            return;
+        }
+        for idx in 0..self.handle.param_count {
+            if (dirty & (1u32 << idx)) != 0 {
+                let pid = self.handle.param_ids[idx];
+                let val =
+                    f32::from_bits(self.handle.param_values_bits[idx].load(Ordering::Relaxed));
+                // SAFETY: Called exclusively on the RT thread that owns `self.au`.
+                let st = unsafe {
+                    AudioUnitSetParameter(self.au, pid, K_AUDIO_UNIT_SCOPE_GLOBAL, 0, val, 0)
+                };
+                if st != 0 {
+                    self.handle.fault_count.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    /// Renders `frames` (`<= MAX_AU_FRAMES`) from `(in_l, in_r)` into `(out_l, out_r)`.
+    /// Returns `true` if valid finite wet audio was written to `(out_l, out_r)`, or `false` on
+    /// bypass/fault (fail-open dry passthrough).
+    fn render_chunk(
+        &mut self,
+        in_l: &[f32],
+        in_r: &[f32],
+        out_l: &mut [f32],
+        out_r: &mut [f32],
+        frames: usize,
+        sample_time: f64,
+    ) -> bool {
+        let enabled = self.handle.is_enabled();
+        if self.faulted {
+            self.was_enabled = false;
+            self.fade_in_remaining = 0;
+            self.fade_out_remaining = 0;
+            return false;
+        }
+        let mut fading_out = false;
+        if enabled {
+            self.fade_out_remaining = 0;
+            // Rising edge from bypassed -> enabled: reset internal delay/reverb state so stale
+            // audio from before bypass never replays, and start a short click-free fade-in.
+            if !self.was_enabled {
+                // SAFETY: Single RT thread owns `self.au`; clears stale plugin delay lines.
+                let reset_st = unsafe { AudioUnitReset(self.au, K_AUDIO_UNIT_SCOPE_GLOBAL, 0) };
+                if reset_st != 0 {
+                    self.record_fault();
+                    return false;
+                }
+                self.was_enabled = true;
+                self.fade_in_remaining = BYPASS_FADE_FRAMES;
+            }
+        } else {
+            if self.was_enabled {
+                self.was_enabled = false;
+                self.fade_in_remaining = 0;
+                self.fade_out_remaining = BYPASS_FADE_FRAMES;
+            }
+            if self.fade_out_remaining == 0 {
+                return false;
+            }
+            fading_out = true;
+        }
+
+        self.sync_params_rt();
+
+        // Copy dry input into dedicated writable pull storage so plugins that pull into null
+        // descriptors and process in-place never write through `&[f32]` or corrupt dry fallback.
+        // SAFETY: `self.pull_ptr` is exclusively accessed on this single RT thread; `frames <= MAX_AU_FRAMES`.
+        unsafe {
+            let pull = &mut *self.pull_ptr;
+            pull.left_buf[..frames].copy_from_slice(&in_l[..frames]);
+            pull.right_buf[..frames].copy_from_slice(&in_r[..frames]);
+            pull.frames = frames;
+            pull.read_offset = 0;
+            pull.chunk_start_time = sample_time;
+        }
+
+        let mut action_flags: u32 = 0;
+        let ts = RawAudioTimeStamp {
+            sample_time,
+            flags: K_AUDIO_TIMESTAMP_SAMPLE_TIME_VALID,
+            ..Default::default()
+        };
+        let byte_size = (frames * std::mem::size_of::<f32>()) as u32;
+        let left_out_ptr = out_l.as_mut_ptr().cast::<c_void>();
+        let right_out_ptr = out_r.as_mut_ptr().cast::<c_void>();
+        let mut abl = RawStereoBufferList {
+            number_buffers: 2,
+            buffers: [
+                RawAuBuffer {
+                    number_channels: 1,
+                    data_byte_size: byte_size,
+                    data: left_out_ptr,
+                },
+                RawAuBuffer {
+                    number_channels: 1,
+                    data_byte_size: byte_size,
+                    data: right_out_ptr,
+                },
+            ],
+        };
+
+        // SAFETY: `self.au` is initialized for non-interleaved stereo f32; `self.pull_ptr` owns
+        // live writable staging buffers of length `MAX_AU_FRAMES >= frames`; `abl` points to
+        // live `out_l`/`out_r` slices of length >= `frames`.
+        let status = unsafe {
+            AudioUnitRender(
+                self.au,
+                std::ptr::addr_of_mut!(action_flags),
+                std::ptr::addr_of!(ts),
+                0,
+                frames as u32,
+                std::ptr::addr_of_mut!(abl),
+            )
+        };
+
+        // SAFETY: Clear staging frame count immediately after synchronous `AudioUnitRender`.
+        unsafe {
+            (*self.pull_ptr).frames = 0;
+            (*self.pull_ptr).read_offset = 0;
+        }
+
+        if status != 0 {
+            self.record_fault();
+            return false;
+        }
+
+        if (action_flags & K_AUDIO_UNIT_RENDER_ACTION_OUTPUT_IS_SILENCE) != 0 {
+            out_l[..frames].fill(0.0);
+            out_r[..frames].fill(0.0);
+        } else {
+            if abl.number_buffers != 2 {
+                self.record_fault();
+                return false;
+            }
+            // Verify returned descriptors against negotiated stereo layout; copy out if the AU
+            // replaced `mData` with an internal buffer, or fail-open on null/short/malformed buffers.
+            for (ch, (dst, orig_ptr)) in [(&mut *out_l, left_out_ptr), (&mut *out_r, right_out_ptr)]
+                .into_iter()
+                .enumerate()
+            {
+                let b = abl.buffers[ch];
+                if b.number_channels != 1 || b.data.is_null() || b.data_byte_size < byte_size {
+                    self.record_fault();
+                    return false;
+                }
+                if b.data != orig_ptr {
+                    // SAFETY: Verified non-null with `data_byte_size >= frames * 4`.
+                    let src_slice =
+                        unsafe { std::slice::from_raw_parts(b.data.cast::<f32>(), frames) };
+                    dst[..frames].copy_from_slice(src_slice);
+                }
+            }
+        }
+
+        // Scrub for non-finite output; fail-open immediately if a plugin emits NaN/Inf.
+        if out_l[..frames].iter().any(|s| !s.is_finite())
+            || out_r[..frames].iter().any(|s| !s.is_finite())
+        {
+            self.record_fault();
+            return false;
+        }
+
+        // Apply short click-free linear crossfade on both bypass edges (enable and disable).
+        if fading_out {
+            let fade_n = self.fade_out_remaining.min(frames);
+            for i in 0..fade_n {
+                let wet = (self.fade_out_remaining as f32) / (BYPASS_FADE_FRAMES as f32);
+                let dry = 1.0 - wet;
+                out_l[i] = in_l[i] * dry + out_l[i] * wet;
+                out_r[i] = in_r[i] * dry + out_r[i] * wet;
+                self.fade_out_remaining -= 1;
+            }
+            if fade_n < frames {
+                out_l[fade_n..frames].copy_from_slice(&in_l[fade_n..frames]);
+                out_r[fade_n..frames].copy_from_slice(&in_r[fade_n..frames]);
+            }
+        } else if self.fade_in_remaining > 0 {
+            let fade_n = self.fade_in_remaining.min(frames);
+            for i in 0..fade_n {
+                let done = BYPASS_FADE_FRAMES - self.fade_in_remaining;
+                let wet = (done as f32) / (BYPASS_FADE_FRAMES as f32);
+                let dry = 1.0 - wet;
+                out_l[i] = in_l[i] * dry + out_l[i] * wet;
+                out_r[i] = in_r[i] * dry + out_r[i] * wet;
+                self.fade_in_remaining -= 1;
+            }
+        }
+
+        true
+    }
+}
+
+impl Drop for HostedAu {
+    fn drop(&mut self) {
+        // SAFETY: Called only after `AudioDeviceStop` + `AudioDeviceDestroyIOProcID` confirm
+        // detachment, guaranteeing no RT callback can enter `AudioUnitRender` or
+        // `au_pull_input_callback`. Dispose the AU BEFORE reclaiming `pull_ptr`.
+        unsafe {
+            if !self.au.is_null() {
+                if self.initialized {
+                    let _ = AudioUnitUninitialize(self.au);
+                    self.initialized = false;
+                }
+                let _ = AudioComponentInstanceDispose(self.au);
+                self.au = std::ptr::null_mut();
+            }
+            if !self.pull_ptr.is_null() {
+                drop(Box::from_raw(self.pull_ptr));
+                self.pull_ptr = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+/// Real-time stereo Audio Unit effect chain with pre-allocated scratch buffers (zero RT allocations).
+pub struct AuEffectChain {
+    slots: Vec<HostedAu>,
+    scratch_a_l: Vec<f32>,
+    scratch_a_r: Vec<f32>,
+    scratch_b_l: Vec<f32>,
+    scratch_b_r: Vec<f32>,
+    sample_time: f64,
+}
+
+impl std::fmt::Debug for AuEffectChain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuEffectChain")
+            .field("slot_count", &self.slots.len())
+            .field("sample_time", &self.sample_time)
+            .finish_non_exhaustive()
+    }
+}
+
+// SAFETY: `AuEffectChain` is constructed on the control thread, moved once into `IoProcContext`
+// before `AudioDeviceStart`, accessed exclusively on Core Audio's single serialized RT thread
+// while running, and dropped only after `AudioDeviceStop` + `AudioDeviceDestroyIOProcID`.
+unsafe impl Send for AuEffectChain {}
+
+impl AuEffectChain {
+    /// Builds and initializes an Audio Unit effect chain on the control thread.
+    ///
+    /// Individual slots that fail to instantiate or initialize are skipped cleanly (fail-open)
+    /// while returning handles in 1:1 alignment with `specs` (failed slots return `None`).
+    #[must_use]
+    pub fn build(
+        specs: &[AuSlotSpec],
+        sample_rate: f64,
+    ) -> (Option<Self>, Vec<Option<Arc<AuSlotHandle>>>) {
+        if specs.is_empty() {
+            return (None, Vec::new());
+        }
+        let mut slots = Vec::new();
+        let mut handles = Vec::with_capacity(specs.len().min(MAX_AU_SLOTS));
+        for spec in specs.iter().take(MAX_AU_SLOTS) {
+            match HostedAu::create(spec, sample_rate) {
+                Ok(hosted) => {
+                    handles.push(Some(Arc::clone(&hosted.handle)));
+                    slots.push(hosted);
+                }
+                Err(err) => {
+                    warn!(
+                        au = %spec.id.display_code(),
+                        error = %err,
+                        "Failed to initialize Audio Unit effect slot; skipping fail-open"
+                    );
+                    handles.push(None);
+                }
+            }
+        }
+        if slots.is_empty() {
+            return (None, handles);
+        }
+        let chain = Self {
+            slots,
+            scratch_a_l: vec![0.0_f32; MAX_AU_FRAMES],
+            scratch_a_r: vec![0.0_f32; MAX_AU_FRAMES],
+            scratch_b_l: vec![0.0_f32; MAX_AU_FRAMES],
+            scratch_b_r: vec![0.0_f32; MAX_AU_FRAMES],
+            sample_time: 0.0,
+        };
+        (Some(chain), handles)
+    }
+
+    /// True if at least one non-faulted slot is currently enabled.
+    #[must_use]
+    pub fn has_any_enabled(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|s| !s.faulted && s.handle.is_enabled())
+    }
+
+    /// Advances the chain's monotonic sample clock while all slots are bypassed and marks each
+    /// slot as bypassed so the next re-enable triggers `AudioUnitReset` + smooth fade-in.
+    pub fn note_bypassed_frames(&mut self, frames: usize) {
+        self.sample_time += frames as f64;
+        for slot in &mut self.slots {
+            slot.was_enabled = false;
+        }
+    }
+
+    /// Borrows the internal stereo planar working buffers (`len == MAX_AU_FRAMES`) so callers
+    /// can stage extracted input frames with zero extra allocations.
+    pub fn staging_buffers_mut(&mut self) -> (&mut [f32], &mut [f32]) {
+        (&mut self.scratch_a_l, &mut self.scratch_a_r)
+    }
+
+    /// Processes `frames` (`<= MAX_AU_FRAMES`) already staged in `scratch_a_l`/`scratch_a_r`
+    /// in-place through every enabled non-faulted Audio Unit slot, leaving the final stereo
+    /// output in `scratch_a_l[..frames]` and `scratch_a_r[..frames]`.
+    pub fn process_staged_in_place(&mut self, frames: usize) {
+        let n = frames.min(MAX_AU_FRAMES);
+        if n == 0 {
+            return;
+        }
+        let ts = self.sample_time;
+        self.sample_time += n as f64;
+
+        for slot in &mut self.slots {
+            let ok = slot.render_chunk(
+                &self.scratch_a_l[..n],
+                &self.scratch_a_r[..n],
+                &mut self.scratch_b_l[..n],
+                &mut self.scratch_b_r[..n],
+                n,
+                ts,
+            );
+            if ok {
+                self.scratch_a_l[..n].copy_from_slice(&self.scratch_b_l[..n]);
+                self.scratch_a_r[..n].copy_from_slice(&self.scratch_b_r[..n]);
+            }
+        }
+    }
+
+    /// Convenience helper for processing arbitrary-length stereo planar slices in-place
+    /// (chunked to `<= MAX_AU_FRAMES`).
+    pub fn process_stereo_planar(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let total = left.len().min(right.len());
+        let mut offset = 0;
+        while offset < total {
+            let chunk = (total - offset).min(MAX_AU_FRAMES);
+            self.scratch_a_l[..chunk].copy_from_slice(&left[offset..offset + chunk]);
+            self.scratch_a_r[..chunk].copy_from_slice(&right[offset..offset + chunk]);
+            self.process_staged_in_place(chunk);
+            left[offset..offset + chunk].copy_from_slice(&self.scratch_a_l[..chunk]);
+            right[offset..offset + chunk].copy_from_slice(&self.scratch_a_r[..chunk]);
+            offset += chunk;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const APPLE_LOWPASS: AuComponentId = AuComponentId {
+        component_type: K_AUDIO_UNIT_TYPE_EFFECT,
+        component_subtype: u32::from_be_bytes(*b"lpas"),
+        component_manufacturer: u32::from_be_bytes(*b"appl"),
+    };
+
+    const APPLE_PEAK_LIMITER: AuComponentId = AuComponentId {
+        component_type: K_AUDIO_UNIT_TYPE_EFFECT,
+        component_subtype: u32::from_be_bytes(*b"lmtr"),
+        component_manufacturer: u32::from_be_bytes(*b"appl"),
+    };
+
+    const APPLE_DELAY: AuComponentId = AuComponentId {
+        component_type: K_AUDIO_UNIT_TYPE_EFFECT,
+        component_subtype: u32::from_be_bytes(*b"dely"),
+        component_manufacturer: u32::from_be_bytes(*b"appl"),
+    };
+
+    #[test]
+    fn wildcard_and_non_effect_component_ids_are_rejected() {
+        let wildcard = AuComponentId {
+            component_type: K_AUDIO_UNIT_TYPE_EFFECT,
+            component_subtype: 0,
+            component_manufacturer: u32::from_be_bytes(*b"appl"),
+        };
+        let output_unit = AuComponentId {
+            component_type: u32::from_be_bytes(*b"auou"),
+            component_subtype: u32::from_be_bytes(*b"def "),
+            component_manufacturer: u32::from_be_bytes(*b"appl"),
+        };
+        assert!(!wildcard.is_valid_effect());
+        assert!(!output_unit.is_valid_effect());
+        assert_eq!(inspect_audio_unit_params(wildcard), Vec::new());
+        assert_eq!(inspect_audio_unit_params(output_unit), Vec::new());
+        let (chain, handles) = AuEffectChain::build(
+            &[AuSlotSpec {
+                instance_id: 1,
+                id: wildcard,
+                enabled: true,
+                params: Vec::new(),
+            }],
+            48_000.0,
+        );
+        assert!(chain.is_none());
+        assert_eq!(handles.len(), 1);
+        assert!(handles[0].is_none());
+    }
+
+    #[test]
+    fn discovers_builtin_apple_audio_units_and_accurate_unit_labels() {
+        let effects = list_audio_unit_effects();
+        assert!(
+            effects.iter().any(|e| e.id == APPLE_LOWPASS),
+            "expected built-in Apple AULowpass in {effects:?}"
+        );
+        assert!(
+            effects.iter().any(|e| e.id == APPLE_PEAK_LIMITER),
+            "expected built-in Apple AUPeakLimiter in {effects:?}"
+        );
+        let lp_params = inspect_audio_unit_params(APPLE_LOWPASS);
+        assert!(
+            !lp_params.is_empty(),
+            "expected AULowpass to expose Cutoff Frequency parameter"
+        );
+        assert_eq!(lp_params[0].id, 0);
+        assert_eq!(lp_params[0].unit_label, "Hz");
+
+        // Verify exact SDK AudioUnitParameterUnit mapping and NonRealTime filtering:
+        // AUDelay: id=0 Dry/Wet Mix -> "%", id=1 Delay Time -> excluded (NonRealTime),
+        //          id=2 Feedback -> "%", id=3 Lowpass Cutoff -> "Hz".
+        let delay_params = inspect_audio_unit_params(APPLE_DELAY);
+        let delay_unit = |pid: u32| -> Option<&str> {
+            delay_params
+                .iter()
+                .find(|p| p.id == pid)
+                .map(|p| p.unit_label.as_str())
+        };
+        assert_eq!(delay_unit(0), Some("%"), "delay_params={delay_params:?}");
+        assert_eq!(
+            delay_unit(1),
+            None,
+            "NonRealTime Delay Time param must be excluded: {delay_params:?}"
+        );
+        assert_eq!(delay_unit(2), Some("%"), "delay_params={delay_params:?}");
+        assert_eq!(delay_unit(3), Some("Hz"), "delay_params={delay_params:?}");
+
+        // AUPeakLimiter: id=0 Attack Time -> excluded (NonRealTime),
+        //                id=1 Decay Time -> "s", id=2 PreGain -> "dB".
+        let lim_params = inspect_audio_unit_params(APPLE_PEAK_LIMITER);
+        let lim_unit = |pid: u32| -> Option<&str> {
+            lim_params
+                .iter()
+                .find(|p| p.id == pid)
+                .map(|p| p.unit_label.as_str())
+        };
+        assert_eq!(lim_unit(0), None, "lim_params={lim_params:?}");
+        assert_eq!(lim_unit(1), Some("s"), "lim_params={lim_params:?}");
+        assert_eq!(lim_unit(2), Some("dB"), "lim_params={lim_params:?}");
+    }
+
+    #[test]
+    fn hosted_aulowpass_filters_high_freq_and_supports_live_bypass_and_params() {
+        let spec = AuSlotSpec {
+            instance_id: 1,
+            id: APPLE_LOWPASS,
+            enabled: true,
+            params: vec![(0, 500.0)], // Cutoff = 500 Hz
+        };
+        let (chain_opt, handles) = AuEffectChain::build(&[spec], 48_000.0);
+        let mut chain = chain_opt.expect("AULowpass should initialize cleanly");
+        let handle = handles[0].as_ref().expect("slot handle present");
+
+        // 10 kHz stereo sine wave at amplitude 0.6.
+        let frames = 2048;
+        let dry: Vec<f32> = (0..frames)
+            .map(|i| (2.0 * std::f32::consts::PI * 10_000.0 * (i as f32) / 48_000.0).sin() * 0.6)
+            .collect();
+        let mut l = dry.clone();
+        let mut r = dry.clone();
+        chain.process_stereo_planar(&mut l, &mut r);
+
+        let tail_peak = l[512..].iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+        assert!(
+            tail_peak < 0.05,
+            "10 kHz tone should be attenuated by 500 Hz lowpass, got peak={tail_peak}"
+        );
+        assert_eq!(handle.status(), AuSlotStatus::Active);
+
+        // Lock-free bypass crossfades wet -> dry over `BYPASS_FADE_FRAMES`, then passes dry audio bit-exact.
+        handle.set_enabled(false);
+        assert_eq!(handle.status(), AuSlotStatus::Bypassed);
+        let mut l_byp = dry.clone();
+        let mut r_byp = dry.clone();
+        chain.process_stereo_planar(&mut l_byp, &mut r_byp);
+        assert_eq!(l_byp[BYPASS_FADE_FRAMES..], dry[BYPASS_FADE_FRAMES..]);
+        assert_eq!(r_byp[BYPASS_FADE_FRAMES..], dry[BYPASS_FADE_FRAMES..]);
+        let mut l_byp2 = dry.clone();
+        let mut r_byp2 = dry.clone();
+        chain.process_stereo_planar(&mut l_byp2, &mut r_byp2);
+        assert_eq!(l_byp2, dry);
+        assert_eq!(r_byp2, dry);
+
+        // Re-enable and raise cutoff to 20 kHz via lock-free atomic parameter update.
+        handle.set_enabled(true);
+        handle.set_param(0, 20_000.0);
+        let mut l_open = dry.clone();
+        let mut r_open = dry.clone();
+        chain.process_stereo_planar(&mut l_open, &mut r_open);
+        let open_peak = l_open[512..]
+            .iter()
+            .fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+        assert!(
+            open_peak > 0.45,
+            "20 kHz cutoff should pass 10 kHz tone cleanly, got peak={open_peak}"
+        );
+    }
+
+    #[test]
+    fn bypassed_audelay_resets_tail_on_reenable_without_replaying_stale_impulse() {
+        let make_chain = || {
+            let spec = AuSlotSpec {
+                instance_id: 7,
+                id: APPLE_DELAY,
+                enabled: true,
+                params: vec![(0, 100.0), (2, 0.0)], // 100% wet, 0% feedback, default 1.0s delay
+            };
+            let (chain_opt, handles) = AuEffectChain::build(&[spec], 48_000.0);
+            let chain = chain_opt.expect("AUDelay should initialize cleanly");
+            let handle = handles[0].clone().expect("slot handle present");
+            (chain, handle)
+        };
+
+        // Control check: without bypass, an impulse at t=0 echoes around t=1.0s (48,000 frames).
+        {
+            let (mut chain, _h) = make_chain();
+            let mut l = vec![0.0_f32; 512];
+            let mut r = vec![0.0_f32; 512];
+            l[0] = 0.8;
+            r[0] = 0.8;
+            chain.process_stereo_planar(&mut l, &mut r);
+
+            let mut max_echo = 0.0_f32;
+            for _ in 0..104 {
+                l.fill(0.0);
+                r.fill(0.0);
+                chain.process_stereo_planar(&mut l, &mut r);
+                max_echo = max_echo.max(l.iter().fold(0.0_f32, |a, &s| a.max(s.abs())));
+            }
+            assert!(
+                max_echo > 0.2,
+                "control check: AUDelay should emit delayed echo without bypass, got {max_echo}"
+            );
+        }
+
+        // Bypass + re-enable check: AudioUnitReset must clear the pre-bypass impulse completely!
+        let (mut chain, handle) = make_chain();
+        let mut l = vec![0.0_f32; 512];
+        let mut r = vec![0.0_f32; 512];
+        l[0] = 0.8;
+        r[0] = 0.8;
+        chain.process_stereo_planar(&mut l, &mut r);
+
+        // Bypass for 1 second of silence.
+        handle.set_enabled(false);
+        chain.note_bypassed_frames(48_000);
+
+        // Re-enable into >1.1s of silence: no stale echo may replay.
+        handle.set_enabled(true);
+        let mut replay_peak = 0.0_f32;
+        for _ in 0..104 {
+            l.fill(0.0);
+            r.fill(0.0);
+            chain.process_stereo_planar(&mut l, &mut r);
+            replay_peak = replay_peak.max(l.iter().fold(0.0_f32, |a, &s| a.max(s.abs())));
+        }
+        assert!(
+            replay_peak < 1e-4,
+            "re-enabled AUDelay replayed stale pre-bypass tail: peak={replay_peak}"
+        );
+    }
+
+    #[test]
+    fn hosted_aupeaklimiter_bounds_hot_signal_without_faults() {
+        let spec = AuSlotSpec {
+            instance_id: 2,
+            id: APPLE_PEAK_LIMITER,
+            enabled: true,
+            params: Vec::new(),
+        };
+        let (chain_opt, handles) = AuEffectChain::build(&[spec], 48_000.0);
+        let mut chain = chain_opt.expect("AUPeakLimiter should initialize cleanly");
+        let handle = handles[0].as_ref().expect("slot handle present");
+
+        // Test uneven >4096-frame chunking (4096 + 904 = 5000 frames).
+        let frames = 5000;
+        let mut l: Vec<f32> = (0..frames)
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 48_000.0).sin() * 1.8)
+            .collect();
+        let mut r = l.clone();
+        chain.process_stereo_planar(&mut l, &mut r);
+
+        assert_eq!(handle.fault_count(), 0);
+        assert!(l.iter().all(|s| s.is_finite()));
+        let peak = l[1024..].iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+        assert!(
+            peak <= 1.05,
+            "AUPeakLimiter should control hot 1.8 amplitude signal, got peak={peak}"
+        );
+    }
+
+    #[test]
+    fn null_pull_uses_mutable_storage_and_rejects_malformed_descriptors() {
+        let mut pull = AuPullBuffer {
+            left_buf: vec![0.25_f32; MAX_AU_FRAMES].into_boxed_slice(),
+            right_buf: vec![-0.25_f32; MAX_AU_FRAMES].into_boxed_slice(),
+            frames: 64,
+            read_offset: 0,
+            chunk_start_time: 0.0,
+        };
+        let pull_ptr = std::ptr::from_mut(&mut pull).cast::<c_void>();
+        let mut flags: u32 = 0;
+
+        // Valid null-pull on bus 0 returns writable host-owned storage pointers.
+        let mut abl = RawStereoBufferList {
+            number_buffers: 2,
+            buffers: [
+                RawAuBuffer {
+                    number_channels: 1,
+                    data_byte_size: 0,
+                    data: std::ptr::null_mut(),
+                },
+                RawAuBuffer {
+                    number_channels: 1,
+                    data_byte_size: 0,
+                    data: std::ptr::null_mut(),
+                },
+            ],
+        };
+        // SAFETY: Valid pointers for test callback invocation.
+        let st = unsafe {
+            au_pull_input_callback(
+                pull_ptr,
+                std::ptr::addr_of_mut!(flags),
+                std::ptr::null(),
+                0,
+                64,
+                std::ptr::addr_of_mut!(abl).cast(),
+            )
+        };
+        assert_eq!(st, 0);
+        assert!(!abl.buffers[0].data.is_null());
+        // Simulate an AU writing in-place to the returned host pull buffer (must be legal mutable memory).
+        // SAFETY: Callback guaranteed 64 writable f32 samples.
+        unsafe {
+            *abl.buffers[0].data.cast::<f32>() = 0.99;
+        }
+        assert!((pull.left_buf[0] - 0.99).abs() < 1e-6);
+
+        // Empty AudioBufferList and non-stereo bus 0 must be rejected with kAudio_ParamError.
+        let mut empty_abl = RawStereoBufferList {
+            number_buffers: 0,
+            buffers: abl.buffers,
+        };
+        // SAFETY: Valid pointer with `number_buffers == 0`.
+        let st_empty = unsafe {
+            au_pull_input_callback(
+                pull_ptr,
+                std::ptr::addr_of_mut!(flags),
+                std::ptr::null(),
+                0,
+                64,
+                std::ptr::addr_of_mut!(empty_abl).cast(),
+            )
+        };
+        assert_eq!(st_empty, K_AUDIO_PARAM_ERR);
+
+        // Secondary bus with null buffer must be rejected.
+        let mut bad_bus1 = RawStereoBufferList {
+            number_buffers: 1,
+            buffers: [
+                RawAuBuffer {
+                    number_channels: 1,
+                    data_byte_size: 256,
+                    data: std::ptr::null_mut(),
+                },
+                abl.buffers[1],
+            ],
+        };
+        // SAFETY: Valid pointer with 1 buffer.
+        let st_bus1 = unsafe {
+            au_pull_input_callback(
+                pull_ptr,
+                std::ptr::addr_of_mut!(flags),
+                std::ptr::null(),
+                1,
+                64,
+                std::ptr::addr_of_mut!(bad_bus1).cast(),
+            )
+        };
+        assert_eq!(st_bus1, K_AUDIO_PARAM_ERR);
+    }
+}

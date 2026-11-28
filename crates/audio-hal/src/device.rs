@@ -114,6 +114,14 @@ impl AudioDeviceInfo {
             && (self.is_soundmix_group()
                 || (self.transport != TransportKind::Aggregate && self.output_channels <= 2))
     }
+
+    /// True when this output device lacks native hardware volume control (e.g. HDMI/DisplayPort
+    /// monitor, fixed-output USB DAC, or SoundMix Output Group) and can safely use SoundMix
+    /// software volume and Super Volume Keys via lazy process tapping.
+    #[must_use]
+    pub fn supports_software_volume(&self) -> bool {
+        !self.supports_output_volume && self.supports_device_eq()
+    }
 }
 
 // Modern Core Audio property selectors (using PropElement::MAIN = 0).
@@ -168,16 +176,20 @@ fn count_channels(dev: ca::Device, scope: ca::PropScope) -> u32 {
     total
 }
 
+fn is_writable_prop(dev: ca::Device, a: &ca::PropAddr) -> bool {
+    dev.has_prop(a) && dev.is_prop_settable(a).unwrap_or(false)
+}
+
 fn device_supports_volume(dev: ca::Device, scope: ca::PropScope) -> bool {
-    if dev.has_prop(&addr(SEL_VIRTUAL_MAIN_VOLUME, scope, 0)) {
+    if is_writable_prop(dev, &addr(SEL_VIRTUAL_MAIN_VOLUME, scope, 0)) {
         return true;
     }
-    if dev.has_prop(&addr(SEL_VOLUME_SCALAR, scope, 0)) {
+    if is_writable_prop(dev, &addr(SEL_VOLUME_SCALAR, scope, 0)) {
         return true;
     }
     let (c0, c1) = preferred_stereo_channels(dev, scope);
-    dev.has_prop(&addr(SEL_VOLUME_SCALAR, scope, c0))
-        || dev.has_prop(&addr(SEL_VOLUME_SCALAR, scope, c1))
+    is_writable_prop(dev, &addr(SEL_VOLUME_SCALAR, scope, c0))
+        || is_writable_prop(dev, &addr(SEL_VOLUME_SCALAR, scope, c1))
 }
 
 fn preferred_stereo_channels(dev: ca::Device, scope: ca::PropScope) -> (u32, u32) {

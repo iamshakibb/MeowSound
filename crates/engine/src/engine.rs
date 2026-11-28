@@ -11,20 +11,23 @@ use sound_mix_dsp::{
     EQ_BAND_COUNT, VuReading, combine_eq_bands, sanitize_balance, sanitize_band_db,
 };
 use sound_mix_hal::{
-    AudioAppInfo, AudioDeviceInfo, CallDuckingGuard, DeviceKind, GROUP_UID_PREFIX, GroupOwnerLock,
-    HalEvent, HalListenerGuard, OutputGroupSession, ProcessTapSession, TapInitialDsp,
+    AuComponentId, AuEffectChain, AuParamInfo, AuSlotSpec, AuSlotStatus, AudioAppInfo,
+    AudioDeviceInfo, AudioUnitInfo, CallDuckingGuard, DeviceKind, GROUP_UID_PREFIX, GroupOwnerLock,
+    HalEvent, HalListenerGuard, MAX_AU_SLOTS, OutputGroupSession, ProcessTapSession, TapInitialDsp,
     TransportKind, default_device_uid, destroy_orphan_output_groups, get_alert_volume,
-    get_device_mute, get_device_volume, group_uid_for_id, is_soundmix_group_uid, list_audio_apps,
-    list_devices, list_running_gui_bundle_ids, select_group_members, set_alert_volume,
-    set_default_device_by_uid, set_device_mute, set_device_volume,
+    get_device_mute, get_device_volume, group_uid_for_id, inspect_audio_unit_params,
+    is_soundmix_group_uid, list_audio_apps, list_audio_unit_effects, list_devices,
+    list_running_gui_bundle_ids, select_group_members, set_alert_volume, set_default_device_by_uid,
+    set_device_mute, set_device_volume,
 };
 use tracing::{debug, info, warn};
 
 use crate::config::{
-    AppRule, CustomEqPreset, HotkeyBinding, HotkeySlot, MAX_PINNED_APPS, OutputGroupConfig,
-    PinnedAppConfig, SoundMixConfig, TapDecisionInput, allocate_unique_group_id,
+    AppRule, AuEffectSlot, CustomEqPreset, HotkeyBinding, HotkeySlot, MAX_PINNED_APPS,
+    OutputGroupConfig, PinnedAppConfig, SoundMixConfig, TapDecisionInput, allocate_unique_group_id,
     allocate_unique_preset_id, app_keys_match, canonical_app_key, clean_display_label,
-    is_unpinnable_app_key, is_valid_app_bundle_path, pick_auto_switch_target, should_tap_app,
+    compose_effective_gain_and_mute, is_unpinnable_app_key, is_valid_app_bundle_path,
+    pick_auto_switch_target, should_tap_app,
 };
 
 /// Number of consecutive all-zero buffers (~2s at 48 kHz / 512 frames) across active
@@ -47,6 +50,8 @@ pub struct AppMixerRow {
     /// in `NSWorkspace.runningApplications`), preventing running-but-silent apps from showing `OFFLINE`.
     pub is_running: bool,
     pub vu: VuReading,
+    /// Per-slot Audio Unit runtime health aligned 1:1 with `rule.au_effects` when tapped.
+    pub au_slot_statuses: Vec<AuSlotStatus>,
 }
 
 /// Live status of a user-defined Multi-Device Output Group.
@@ -74,10 +79,17 @@ pub struct MixerSnapshot {
     pub default_system_uid: Option<String>,
     pub output_volume: Option<f32>,
     pub output_muted: Option<bool>,
+    /// True when the active default output lacks native hardware volume (e.g. HDMI / USB DAC /
+    /// Output Group) and SoundMix is providing software volume & Super Volume Keys.
+    pub output_volume_is_software: bool,
     pub input_volume: Option<f32>,
     pub input_muted: Option<bool>,
     pub alert_volume: f32,
     pub apps: Vec<AppMixerRow>,
+    /// Installed macOS Audio Unit (`aufx` / `aumf`) effects available to host per app.
+    pub available_au_effects: Arc<Vec<AudioUnitInfo>>,
+    /// Cached scalar parameter metadata for Audio Units referenced by configured apps.
+    pub au_param_cache: Arc<HashMap<AuComponentId, Vec<AuParamInfo>>>,
     pub active_call_detected: bool,
     /// True only when a call is active, un-ducking is enabled, and Core Audio actually holds
     /// an active `AudioDeviceDuck` exemption on an output device.
@@ -122,6 +134,25 @@ pub enum EngineCommand {
     ToggleDefaultInputMute,
     /// Hotkey-triggered microphone mute toggle gated on `config.global_hotkeys_enabled`.
     ToggleDefaultInputMuteIfHotkeysEnabled,
+    /// Steps default output volume by `delta` (e.g. `±1/16`), supporting both hardware and software volume.
+    StepDefaultOutputVolume {
+        delta: f32,
+    },
+    /// Hotkey-triggered output volume step gated on `config.global_hotkeys_enabled`.
+    StepDefaultOutputVolumeIfHotkeysEnabled {
+        delta: f32,
+    },
+    /// Media-key-triggered software volume step (strictly scoped to `expected_uid` when software volume is active).
+    StepSoftwareOutputVolume {
+        expected_uid: String,
+        delta: f32,
+    },
+    /// Media-key-triggered software mute toggle (strictly scoped to `expected_uid` when software volume is active).
+    ToggleSoftwareOutputMute {
+        expected_uid: String,
+    },
+    /// Enables or disables opt-in `CGEventTap` interception of F10/F11/F12 media keys on HDMI/DAC outputs.
+    SetSuperVolumeKeysEnabled(bool),
     SetAlertVolume(f32),
     SetDeviceEqEnabled {
         uid: String,
@@ -190,6 +221,31 @@ pub enum EngineCommand {
     ApplyAppEqPreset {
         app_key: String,
         preset_id: String,
+    },
+    AddAppAuEffect {
+        app_key: String,
+        id: AuComponentId,
+        name: String,
+    },
+    RemoveAppAuEffect {
+        app_key: String,
+        instance_id: u64,
+    },
+    SetAppAuEffectEnabled {
+        app_key: String,
+        instance_id: u64,
+        enabled: bool,
+    },
+    SetAppAuEffectParam {
+        app_key: String,
+        instance_id: u64,
+        param_id: u32,
+        value: f32,
+    },
+    MoveAppAuEffect {
+        app_key: String,
+        instance_id: u64,
+        up: bool,
     },
     SaveCustomEqPreset {
         name: String,
@@ -349,30 +405,40 @@ impl std::fmt::Debug for EngineClient {
     }
 }
 
-/// Lightweight snapshot slice for the menu bar icon and global hotkey manager.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Lightweight snapshot slice for the menu bar icon, global hotkeys, and media key tap.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayHotkeyState {
     pub revision: u64,
+    pub default_output_uid: Option<String>,
     pub output_muted: Option<bool>,
     pub input_muted: Option<bool>,
+    pub output_volume_is_software: bool,
     pub call_unduck_active: bool,
     pub global_hotkeys_enabled: bool,
+    pub super_volume_keys_enabled: bool,
     pub popover_hotkey: HotkeyBinding,
     pub mute_hotkey: HotkeyBinding,
     pub mic_mute_hotkey: HotkeyBinding,
+    pub volume_up_hotkey: HotkeyBinding,
+    pub volume_down_hotkey: HotkeyBinding,
 }
 
 impl Default for TrayHotkeyState {
     fn default() -> Self {
         Self {
             revision: 0,
+            default_output_uid: None,
             output_muted: None,
             input_muted: None,
+            output_volume_is_software: false,
             call_unduck_active: false,
             global_hotkeys_enabled: true,
+            super_volume_keys_enabled: false,
             popover_hotkey: HotkeyBinding::default_popover(),
             mute_hotkey: HotkeyBinding::default_mute(),
             mic_mute_hotkey: HotkeyBinding::default_mic_mute(),
+            volume_up_hotkey: HotkeyBinding::default_volume_up(),
+            volume_down_hotkey: HotkeyBinding::default_volume_down(),
         }
     }
 }
@@ -400,13 +466,18 @@ impl EngineClient {
             |_| TrayHotkeyState::default(),
             |g| TrayHotkeyState {
                 revision: g.revision,
+                default_output_uid: g.default_output_uid.clone(),
                 output_muted: g.output_muted,
                 input_muted: g.input_muted,
+                output_volume_is_software: g.output_volume_is_software,
                 call_unduck_active: g.call_unduck_active,
                 global_hotkeys_enabled: g.config.global_hotkeys_enabled,
+                super_volume_keys_enabled: g.config.super_volume_keys_enabled,
                 popover_hotkey: g.config.popover_hotkey,
                 mute_hotkey: g.config.mute_hotkey,
                 mic_mute_hotkey: g.config.mic_mute_hotkey,
+                volume_up_hotkey: g.config.volume_up_hotkey,
+                volume_down_hotkey: g.config.volume_down_hotkey,
             },
         )
     }
@@ -414,6 +485,9 @@ impl EngineClient {
 
 struct ActiveTapEntry {
     session: ProcessTapSession,
+    /// True only when this tap's route was verified against a single target device (explicit route
+    /// or single observed output), gating software volume/mute composition across all update paths.
+    verified_sw_route: bool,
     last_heartbeat: u64,
     stalled_ticks: u8,
     healthy_ticks: u8,
@@ -452,12 +526,17 @@ struct EngineRunner {
     stall_rebuilds: HashMap<String, u8>,
     failed_open: HashSet<String>,
     last_vu: HashMap<String, VuReading>,
+    last_au_statuses: HashMap<String, Vec<AuSlotStatus>>,
     devices: Vec<AudioDeviceInfo>,
     /// Fingerprints strictly for non-SoundMix hardware/virtual devices (prevents self-loops).
     device_fingerprints: HashMap<String, DeviceFingerprint>,
     apps: Vec<AudioAppInfo>,
     /// Currently running macOS GUI bundle IDs (tracks liveness for pinned apps not yet in Core Audio).
     running_bundle_ids: HashSet<String>,
+    /// Installed macOS Audio Unit (`aufx` / `aumf`) effects discovered via AudioToolbox.
+    available_au_effects: Arc<Vec<AudioUnitInfo>>,
+    /// Cached exposed scalar parameters for Audio Units referenced in `config.apps`.
+    au_param_cache: Arc<HashMap<AuComponentId, Vec<AuParamInfo>>>,
     revision: u64,
     permission_suspected_denied: bool,
     /// Once ANY tap has delivered a non-zero audio sample in this process lifetime,
@@ -526,6 +605,20 @@ impl EngineRunner {
 
         let duck_guard = CallDuckingGuard::new(config.keep_volume_during_calls);
         let (listener_guard, hal_rx) = Self::try_register_listeners();
+        let available_au_effects = Arc::new(list_audio_unit_effects());
+        let mut au_param_cache = HashMap::new();
+        for rule in config.apps.values() {
+            for slot in &rule.au_effects {
+                if let std::collections::hash_map::Entry::Vacant(e) = au_param_cache.entry(slot.id)
+                {
+                    let params = inspect_audio_unit_params(slot.id);
+                    if !params.is_empty() {
+                        e.insert(params);
+                    }
+                }
+            }
+        }
+        let au_param_cache = Arc::new(au_param_cache);
 
         Self {
             config_path,
@@ -545,10 +638,13 @@ impl EngineRunner {
             stall_rebuilds: HashMap::new(),
             failed_open: HashSet::new(),
             last_vu: HashMap::new(),
+            last_au_statuses: HashMap::new(),
             devices: Vec::new(),
             device_fingerprints: HashMap::new(),
             apps: Vec::new(),
             running_bundle_ids: HashSet::new(),
+            available_au_effects,
+            au_param_cache,
             revision: 0,
             permission_suspected_denied: false,
             ever_heard_nonzero_audio: false,
@@ -595,6 +691,12 @@ impl EngineRunner {
             } else {
                 crossbeam_channel::never()
             };
+            let keepalive_rx =
+                if let Some(deadline) = self.tap_keepalive_until.values().min().copied() {
+                    crossbeam_channel::after(deadline.saturating_duration_since(Instant::now()))
+                } else {
+                    crossbeam_channel::never()
+                };
 
             let hal_rx = self.hal_rx.clone();
             select! {
@@ -622,6 +724,11 @@ impl EngineRunner {
                 }
                 recv(save_rx) -> _ => {
                     self.flush_config();
+                }
+                recv(keepalive_rx) -> _ => {
+                    if self.reconcile_taps(&HashSet::new()) {
+                        self.publish_snapshot();
+                    }
                 }
                 recv(watchdog_tick) -> _ => {
                     self.watchdog_step();
@@ -674,6 +781,26 @@ impl EngineRunner {
                 is_input,
                 volume,
             } => {
+                if !is_input && self.device_uses_software_volume(&uid) {
+                    let was_active = self.config.device_software_volume_for(&uid).is_active();
+                    let now_active = {
+                        let entry = self
+                            .config
+                            .device_software_volume
+                            .entry(uid.clone())
+                            .or_default();
+                        entry.volume = if volume.is_finite() {
+                            volume.clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                        entry.is_active()
+                    };
+                    self.mark_config_dirty();
+                    self.apply_software_volume_transition(&uid, was_active, now_active);
+                    self.publish_snapshot();
+                    return;
+                }
                 if let Err(err) = set_device_volume(&uid, is_input, volume) {
                     warn!(%uid, is_input, error = %err, "Failed to set device volume");
                 }
@@ -684,31 +811,35 @@ impl EngineRunner {
                 is_input,
                 muted,
             } => {
+                if !is_input && self.device_uses_software_volume(&uid) {
+                    let was_active = self.config.device_software_volume_for(&uid).is_active();
+                    let now_active = {
+                        let entry = self
+                            .config
+                            .device_software_volume
+                            .entry(uid.clone())
+                            .or_default();
+                        entry.muted = muted;
+                        entry.is_active()
+                    };
+                    self.save_config_now();
+                    self.apply_software_volume_transition(&uid, was_active, now_active);
+                    self.publish_snapshot();
+                    return;
+                }
                 if let Err(err) = set_device_mute(&uid, is_input, muted) {
                     warn!(%uid, is_input, error = %err, "Failed to set device mute");
                 }
                 self.publish_snapshot();
             }
             EngineCommand::ToggleDefaultOutputMute => {
-                if let Ok(uid) = default_device_uid(DeviceKind::Output) {
-                    let cur = get_device_mute(&uid, false).unwrap_or(false);
-                    if let Err(err) = set_device_mute(&uid, false, !cur) {
-                        warn!(%uid, error = %err, "Failed to toggle default output mute");
-                    }
-                    self.publish_snapshot();
-                }
+                self.toggle_default_output_mute();
             }
             EngineCommand::ToggleDefaultOutputMuteIfHotkeysEnabled => {
                 if !self.config.global_hotkeys_enabled {
                     return;
                 }
-                if let Ok(uid) = default_device_uid(DeviceKind::Output) {
-                    let cur = get_device_mute(&uid, false).unwrap_or(false);
-                    if let Err(err) = set_device_mute(&uid, false, !cur) {
-                        warn!(%uid, error = %err, "Failed to toggle default output mute");
-                    }
-                    self.publish_snapshot();
-                }
+                self.toggle_default_output_mute();
             }
             EngineCommand::ToggleDefaultInputMute => {
                 self.toggle_default_input_mute();
@@ -718,6 +849,47 @@ impl EngineRunner {
                     return;
                 }
                 self.toggle_default_input_mute();
+            }
+            EngineCommand::StepDefaultOutputVolume { delta } => {
+                self.step_default_output_volume(delta);
+            }
+            EngineCommand::StepDefaultOutputVolumeIfHotkeysEnabled { delta } => {
+                if !self.config.global_hotkeys_enabled {
+                    return;
+                }
+                self.step_default_output_volume(delta);
+            }
+            EngineCommand::StepSoftwareOutputVolume {
+                expected_uid,
+                delta,
+            } => {
+                if !self.config.super_volume_keys_enabled || !delta.is_finite() {
+                    return;
+                }
+                let Ok(cur_uid) = default_device_uid(DeviceKind::Output) else {
+                    return;
+                };
+                if cur_uid != expected_uid || !self.device_uses_software_volume(&cur_uid) {
+                    return;
+                }
+                self.step_software_output_volume_for(&cur_uid, delta);
+            }
+            EngineCommand::ToggleSoftwareOutputMute { expected_uid } => {
+                if !self.config.super_volume_keys_enabled {
+                    return;
+                }
+                let Ok(cur_uid) = default_device_uid(DeviceKind::Output) else {
+                    return;
+                };
+                if cur_uid != expected_uid || !self.device_uses_software_volume(&cur_uid) {
+                    return;
+                }
+                self.toggle_software_output_mute_for(&cur_uid);
+            }
+            EngineCommand::SetSuperVolumeKeysEnabled(enabled) => {
+                self.config.super_volume_keys_enabled = enabled;
+                self.save_config_now();
+                self.publish_snapshot();
             }
             EngineCommand::SetAlertVolume(vol) => {
                 if let Err(err) = set_alert_volume(vol) {
@@ -887,12 +1059,19 @@ impl EngineRunner {
                 self.failed_open.remove(&app_key);
                 self.stall_rebuilds.remove(&app_key);
                 self.permission_suspected_denied = false;
-                let rule = self.config.apps.entry(app_key.clone()).or_default();
-                rule.volume = volume;
-                rule.sanitize();
-                let (vol, muted) = (rule.volume, rule.muted);
+                let rule_clone = {
+                    let rule = self.config.rule_mut_or_insert(&app_key);
+                    rule.volume = volume;
+                    rule.sanitize();
+                    rule.clone()
+                };
                 if let Some(entry) = self.taps.get(&app_key) {
-                    entry.session.set_gain_and_mute(vol, muted);
+                    let (eff_vol, eff_muted) = if entry.verified_sw_route {
+                        self.effective_gain_and_mute(&rule_clone, entry.session.output_uid())
+                    } else {
+                        (rule_clone.volume, rule_clone.muted)
+                    };
+                    entry.session.set_gain_and_mute(eff_vol, eff_muted);
                 }
                 self.mark_config_dirty();
                 self.reconcile_taps(&HashSet::new());
@@ -902,11 +1081,18 @@ impl EngineRunner {
                 self.failed_open.remove(&app_key);
                 self.stall_rebuilds.remove(&app_key);
                 self.permission_suspected_denied = false;
-                let rule = self.config.apps.entry(app_key.clone()).or_default();
-                rule.muted = muted;
-                let (vol, m) = (rule.volume, rule.muted);
+                let rule_clone = {
+                    let rule = self.config.rule_mut_or_insert(&app_key);
+                    rule.muted = muted;
+                    rule.clone()
+                };
                 if let Some(entry) = self.taps.get(&app_key) {
-                    entry.session.set_gain_and_mute(vol, m);
+                    let (eff_vol, eff_muted) = if entry.verified_sw_route {
+                        self.effective_gain_and_mute(&rule_clone, entry.session.output_uid())
+                    } else {
+                        (rule_clone.volume, rule_clone.muted)
+                    };
+                    entry.session.set_gain_and_mute(eff_vol, eff_muted);
                 }
                 self.save_config_now();
                 self.reconcile_taps(&HashSet::new());
@@ -919,7 +1105,7 @@ impl EngineRunner {
                 self.failed_open.remove(&app_key);
                 self.stall_rebuilds.remove(&app_key);
                 self.permission_suspected_denied = false;
-                let rule = self.config.apps.entry(app_key.clone()).or_default();
+                let rule = self.config.rule_mut_or_insert(&app_key);
                 rule.output_uid = output_uid;
                 self.save_config_now();
                 self.taps.remove(&app_key);
@@ -929,7 +1115,7 @@ impl EngineRunner {
             EngineCommand::SetAppIgnored { app_key, ignored } => {
                 self.failed_open.remove(&app_key);
                 self.stall_rebuilds.remove(&app_key);
-                let rule = self.config.apps.entry(app_key.clone()).or_default();
+                let rule = self.config.rule_mut_or_insert(&app_key);
                 rule.ignored = ignored;
                 if ignored {
                     self.taps.remove(&app_key);
@@ -947,7 +1133,7 @@ impl EngineRunner {
                 self.stall_rebuilds.remove(&app_key);
                 self.permission_suspected_denied = false;
                 let clean = sanitize_balance(balance);
-                let rule = self.config.apps.entry(app_key.clone()).or_default();
+                let rule = self.config.rule_mut_or_insert(&app_key);
                 rule.balance = clean;
                 let (bal, mono) = (rule.balance, rule.mono_downmix);
                 if let Some(entry) = self.taps.get(&app_key) {
@@ -975,7 +1161,7 @@ impl EngineRunner {
                 self.failed_open.remove(&app_key);
                 self.stall_rebuilds.remove(&app_key);
                 self.permission_suspected_denied = false;
-                let rule = self.config.apps.entry(app_key.clone()).or_default();
+                let rule = self.config.rule_mut_or_insert(&app_key);
                 rule.mono_downmix = mono;
                 let (bal, m) = (rule.balance, rule.mono_downmix);
                 if let Some(entry) = self.taps.get(&app_key) {
@@ -997,7 +1183,7 @@ impl EngineRunner {
                 self.failed_open.remove(&app_key);
                 self.stall_rebuilds.remove(&app_key);
                 self.permission_suspected_denied = false;
-                let rule = self.config.apps.entry(app_key.clone()).or_default();
+                let rule = self.config.rule_mut_or_insert(&app_key);
                 rule.eq_enabled = enabled;
                 let rule_snapshot = rule.clone();
                 if let Some(entry) = self.taps.get(&app_key) {
@@ -1021,7 +1207,7 @@ impl EngineRunner {
                 self.stall_rebuilds.remove(&app_key);
                 self.permission_suspected_denied = false;
                 let clean = sanitize_band_db(gain_db);
-                let rule = self.config.apps.entry(app_key.clone()).or_default();
+                let rule = self.config.rule_mut_or_insert(&app_key);
                 rule.eq_bands_db[band] = clean;
                 rule.eq_preset = None;
                 // Adjusting a band automatically enables EQ so users hear changes immediately.
@@ -1047,7 +1233,7 @@ impl EngineRunner {
                 self.failed_open.remove(&app_key);
                 self.stall_rebuilds.remove(&app_key);
                 self.permission_suspected_denied = false;
-                let rule = self.config.apps.entry(app_key.clone()).or_default();
+                let rule = self.config.rule_mut_or_insert(&app_key);
                 rule.eq_bands_db = gains_db;
                 rule.eq_preset = Some(resolved_id);
                 rule.eq_enabled = !is_flat;
@@ -1061,6 +1247,156 @@ impl EngineRunner {
                 self.reconcile_taps(&HashSet::new());
                 self.publish_snapshot();
             }
+            EngineCommand::AddAppAuEffect { app_key, id, name } => {
+                if !id.is_valid_effect() {
+                    return;
+                }
+                self.failed_open.remove(&app_key);
+                self.stall_rebuilds.remove(&app_key);
+                self.permission_suspected_denied = false;
+                let rule = self.config.rule_mut_or_insert(&app_key);
+                if rule.au_effects.len() >= MAX_AU_SLOTS {
+                    return;
+                }
+                let instance_id = rule.next_au_instance_id();
+                let mut slot = AuEffectSlot {
+                    instance_id,
+                    id,
+                    name,
+                    enabled: true,
+                    params: std::collections::BTreeMap::new(),
+                };
+                slot.sanitize();
+                rule.au_effects.push(slot);
+                self.ensure_au_params_cached(id);
+                self.save_config_now();
+                self.reconcile_taps(&HashSet::new());
+                self.publish_snapshot();
+            }
+            EngineCommand::RemoveAppAuEffect {
+                app_key,
+                instance_id,
+            } => {
+                if let Some(rule) = self.config.rule_mut_existing(&app_key) {
+                    let before = rule.au_effects.len();
+                    rule.au_effects.retain(|s| s.instance_id != instance_id);
+                    if rule.au_effects.len() != before {
+                        self.save_config_now();
+                        self.reconcile_taps(&HashSet::new());
+                        self.publish_snapshot();
+                    }
+                }
+            }
+            EngineCommand::SetAppAuEffectEnabled {
+                app_key,
+                instance_id,
+                enabled,
+            } => {
+                self.failed_open.remove(&app_key);
+                self.stall_rebuilds.remove(&app_key);
+                self.permission_suspected_denied = false;
+                let updated = self
+                    .config
+                    .rule_mut_existing(&app_key)
+                    .and_then(|rule| {
+                        rule.au_effects
+                            .iter_mut()
+                            .find(|s| s.instance_id == instance_id)
+                    })
+                    .map(|slot| {
+                        slot.enabled = enabled;
+                    })
+                    .is_some();
+                if updated {
+                    if let Some(entry) = self.taps.get(&app_key) {
+                        entry
+                            .session
+                            .set_au_slot_enabled_by_id(instance_id, enabled);
+                        if !enabled {
+                            // Retain the live tap briefly (~60 ms >> 256-sample fade-out) so
+                            // disabling the sole AU slot crossfades smoothly to dry before teardown.
+                            self.tap_keepalive_until.insert(
+                                app_key.clone(),
+                                Instant::now() + Duration::from_millis(60),
+                            );
+                        }
+                    }
+                    self.save_config_now();
+                    self.reconcile_taps(&HashSet::new());
+                    self.publish_snapshot();
+                }
+            }
+            EngineCommand::SetAppAuEffectParam {
+                app_key,
+                instance_id,
+                param_id,
+                value,
+            } => {
+                if !value.is_finite() {
+                    return;
+                }
+                let slot_comp_id = self.config.rule_mut_existing(&app_key).and_then(|rule| {
+                    rule.au_effects
+                        .iter()
+                        .find(|s| s.instance_id == instance_id)
+                        .map(|s| s.id)
+                });
+                let Some(comp_id) = slot_comp_id else {
+                    return;
+                };
+                self.ensure_au_params_cached(comp_id);
+                let Some(param_meta) = self
+                    .au_param_cache
+                    .get(&comp_id)
+                    .and_then(|list| list.iter().find(|p| p.id == param_id))
+                    .cloned()
+                else {
+                    return;
+                };
+                let clamped = value.clamp(param_meta.min, param_meta.max);
+                if let Some(rule) = self.config.rule_mut_existing(&app_key)
+                    && let Some(slot) = rule
+                        .au_effects
+                        .iter_mut()
+                        .find(|s| s.instance_id == instance_id)
+                {
+                    slot.set_param(param_id, clamped);
+                    if let Some(entry) = self.taps.get(&app_key) {
+                        entry
+                            .session
+                            .set_au_slot_param_by_id(instance_id, param_id, clamped);
+                    }
+                    self.mark_config_dirty();
+                    self.publish_snapshot();
+                }
+            }
+            EngineCommand::MoveAppAuEffect {
+                app_key,
+                instance_id,
+                up,
+            } => {
+                if let Some(rule) = self.config.rule_mut_existing(&app_key)
+                    && let Some(pos) = rule
+                        .au_effects
+                        .iter()
+                        .position(|s| s.instance_id == instance_id)
+                {
+                    let swapped = if up && pos > 0 {
+                        rule.au_effects.swap(pos - 1, pos);
+                        true
+                    } else if !up && pos + 1 < rule.au_effects.len() {
+                        rule.au_effects.swap(pos, pos + 1);
+                        true
+                    } else {
+                        false
+                    };
+                    if swapped {
+                        self.save_config_now();
+                        self.reconcile_taps(&HashSet::new());
+                        self.publish_snapshot();
+                    }
+                }
+            }
             EngineCommand::SaveCustomEqPreset {
                 name,
                 gains_db,
@@ -1070,7 +1406,8 @@ impl EngineRunner {
                 // an app drawer so an in-flight band edit is never overwritten by a stale render.
                 let effective_gains = apply_to_app
                     .as_deref()
-                    .and_then(|k| self.config.apps.get(k))
+                    .and_then(|k| self.config.resolve_rule_key(k))
+                    .and_then(|k| self.config.apps.get(&k))
                     .map_or(gains_db, |r| r.eq_bands_db);
                 let trimmed = name.trim();
                 let final_name = if trimmed.is_empty() {
@@ -1088,7 +1425,7 @@ impl EngineRunner {
                 let sanitized_gains = preset.gains_db;
                 self.config.custom_eq_presets.push(preset);
                 if let Some(app_key) = apply_to_app {
-                    let rule = self.config.apps.entry(app_key).or_default();
+                    let rule = self.config.rule_mut_or_insert(&app_key);
                     rule.eq_bands_db = sanitized_gains;
                     rule.eq_preset = Some(id);
                 }
@@ -1210,25 +1547,24 @@ impl EngineRunner {
                 if !binding.is_valid() {
                     return;
                 }
-                let conflicts_other = match slot {
-                    HotkeySlot::Popover => {
-                        self.config.mute_hotkey == binding || self.config.mic_mute_hotkey == binding
-                    }
-                    HotkeySlot::Mute => {
-                        self.config.popover_hotkey == binding
-                            || self.config.mic_mute_hotkey == binding
-                    }
-                    HotkeySlot::MicMute => {
-                        self.config.popover_hotkey == binding || self.config.mute_hotkey == binding
-                    }
-                };
-                if conflicts_other {
+                let all_slots = [
+                    (HotkeySlot::Popover, self.config.popover_hotkey),
+                    (HotkeySlot::Mute, self.config.mute_hotkey),
+                    (HotkeySlot::MicMute, self.config.mic_mute_hotkey),
+                    (HotkeySlot::VolumeUp, self.config.volume_up_hotkey),
+                    (HotkeySlot::VolumeDown, self.config.volume_down_hotkey),
+                ];
+                if all_slots.iter().any(|(other_slot, other_binding)| {
+                    *other_slot != slot && *other_binding == binding
+                }) {
                     return;
                 }
                 match slot {
                     HotkeySlot::Popover => self.config.popover_hotkey = binding,
                     HotkeySlot::Mute => self.config.mute_hotkey = binding,
                     HotkeySlot::MicMute => self.config.mic_mute_hotkey = binding,
+                    HotkeySlot::VolumeUp => self.config.volume_up_hotkey = binding,
+                    HotkeySlot::VolumeDown => self.config.volume_down_hotkey = binding,
                 }
                 self.save_config_now();
                 self.publish_snapshot();
@@ -1237,13 +1573,15 @@ impl EngineRunner {
                 self.config.popover_hotkey = HotkeyBinding::default_popover();
                 self.config.mute_hotkey = HotkeyBinding::default_mute();
                 self.config.mic_mute_hotkey = HotkeyBinding::default_mic_mute();
+                self.config.volume_up_hotkey = HotkeyBinding::default_volume_up();
+                self.config.volume_down_hotkey = HotkeyBinding::default_volume_down();
                 self.save_config_now();
                 self.publish_snapshot();
             }
             EngineCommand::ResetApp { app_key } => {
                 self.failed_open.remove(&app_key);
                 self.stall_rebuilds.remove(&app_key);
-                self.config.apps.remove(&app_key);
+                self.config.remove_rules_matching(&app_key);
                 self.taps.remove(&app_key);
                 self.save_config_now();
                 self.reconcile_taps(&HashSet::new());
@@ -1295,6 +1633,7 @@ impl EngineRunner {
                     }
                 }
                 self.config.device_eq.remove(&deleted_uid);
+                self.config.device_software_volume.remove(&deleted_uid);
                 self.config
                     .device_priority
                     .output_priority_uids
@@ -1323,6 +1662,16 @@ impl EngineRunner {
                 self.flush_config();
             }
             EngineCommand::RefreshNow => {
+                self.available_au_effects = Arc::new(list_audio_unit_effects());
+                let ref_ids: Vec<AuComponentId> = self
+                    .config
+                    .apps
+                    .values()
+                    .flat_map(|r| r.au_effects.iter().map(|s| s.id))
+                    .collect();
+                for id in ref_ids {
+                    self.ensure_au_params_cached(id);
+                }
                 self.reconcile_all(true);
             }
             EngineCommand::RetryFailedTaps => {
@@ -1340,6 +1689,11 @@ impl EngineRunner {
                         if prev != Some(telem.vu) {
                             any_change = true;
                         }
+                        let statuses = entry.session.au_slot_statuses();
+                        if self.last_au_statuses.get(key) != Some(&statuses) {
+                            self.last_au_statuses.insert(key.clone(), statuses);
+                            any_change = true;
+                        }
                     }
                     if any_change {
                         self.publish_snapshot();
@@ -1355,6 +1709,137 @@ impl EngineRunner {
             .iter()
             .find(|d| d.uid == uid)
             .is_some_and(AudioDeviceInfo::supports_device_eq)
+    }
+
+    fn device_uses_software_volume(&self, uid: &str) -> bool {
+        self.devices
+            .iter()
+            .find(|d| d.uid == uid)
+            .is_some_and(AudioDeviceInfo::supports_software_volume)
+    }
+
+    fn ensure_au_params_cached(&mut self, id: AuComponentId) {
+        if self.au_param_cache.contains_key(&id) {
+            return;
+        }
+        let params = inspect_audio_unit_params(id);
+        if !params.is_empty() {
+            Arc::make_mut(&mut self.au_param_cache).insert(id, params);
+        }
+    }
+
+    fn effective_gain_and_mute(&self, rule: &AppRule, target_output_uid: &str) -> (f32, bool) {
+        let sw = self
+            .device_uses_software_volume(target_output_uid)
+            .then(|| self.config.device_software_volume_for(target_output_uid));
+        compose_effective_gain_and_mute(rule.volume, rule.muted, sw)
+    }
+
+    /// Pushes updated software volume/mute lock-free ONLY to active taps whose route was verified
+    /// against `uid`, never mutating ambiguous-route taps.
+    fn push_software_volume_to_live_taps(&self, uid: &str) {
+        for (app_key, entry) in &self.taps {
+            if entry.verified_sw_route && entry.session.output_uid() == uid {
+                let rule = self.config.rule_for(app_key);
+                let (eff_vol, eff_muted) = self.effective_gain_and_mute(&rule, uid);
+                entry.session.set_gain_and_mute(eff_vol, eff_muted);
+            }
+        }
+    }
+
+    /// Handles software volume/mute transitions smoothly: when returning to unity (`was_active && !now_active`),
+    /// pushes unity gain and retains currently-tapped streams for 60 ms so `GainSmoother` ramps
+    /// back to `1.0` click-free before releasing software-only taps.
+    fn apply_software_volume_transition(&mut self, uid: &str, was_active: bool, now_active: bool) {
+        if was_active && !now_active {
+            self.push_software_volume_to_live_taps(uid);
+            let deadline = Instant::now() + Duration::from_millis(60);
+            for (app_key, entry) in &self.taps {
+                if entry.verified_sw_route && entry.session.output_uid() == uid {
+                    self.tap_keepalive_until.insert(app_key.clone(), deadline);
+                }
+            }
+        } else if was_active == now_active {
+            self.push_software_volume_to_live_taps(uid);
+        } else {
+            self.reconcile_taps(&HashSet::new());
+        }
+    }
+
+    fn toggle_software_output_mute_for(&mut self, uid: &str) {
+        let was_active = self.config.device_software_volume_for(uid).is_active();
+        let now_active = {
+            let entry = self
+                .config
+                .device_software_volume
+                .entry(uid.to_owned())
+                .or_default();
+            entry.muted = !entry.muted;
+            entry.is_active()
+        };
+        self.save_config_now();
+        self.apply_software_volume_transition(uid, was_active, now_active);
+        self.publish_snapshot();
+    }
+
+    fn step_software_output_volume_for(&mut self, uid: &str, delta: f32) {
+        let was_active = self.config.device_software_volume_for(uid).is_active();
+        let now_active = {
+            let entry = self
+                .config
+                .device_software_volume
+                .entry(uid.to_owned())
+                .or_default();
+            let next = (entry.volume + delta).clamp(0.0, 1.0);
+            entry.volume = if next <= 0.005 { 0.0 } else { next };
+            if delta > 0.0 && entry.volume > 0.005 {
+                entry.muted = false;
+            }
+            entry.is_active()
+        };
+        self.mark_config_dirty();
+        self.apply_software_volume_transition(uid, was_active, now_active);
+        self.publish_snapshot();
+    }
+
+    fn toggle_default_output_mute(&mut self) {
+        let Ok(uid) = default_device_uid(DeviceKind::Output) else {
+            return;
+        };
+        if self.device_uses_software_volume(&uid) {
+            self.toggle_software_output_mute_for(&uid);
+        } else {
+            let cur = get_device_mute(&uid, false).unwrap_or(false);
+            if let Err(err) = set_device_mute(&uid, false, !cur) {
+                warn!(%uid, error = %err, "Failed to toggle default output mute");
+            }
+            self.publish_snapshot();
+        }
+    }
+
+    fn step_default_output_volume(&mut self, delta: f32) {
+        if !delta.is_finite() {
+            return;
+        }
+        let Ok(uid) = default_device_uid(DeviceKind::Output) else {
+            return;
+        };
+        if self.device_uses_software_volume(&uid) {
+            self.step_software_output_volume_for(&uid, delta);
+        } else {
+            let Ok(cur) = get_device_volume(&uid, false) else {
+                return;
+            };
+            let next = (cur + delta).clamp(0.0, 1.0);
+            if let Err(err) = set_device_volume(&uid, false, next) {
+                warn!(%uid, error = %err, "Failed to step default output hardware volume");
+                return;
+            }
+            if delta > 0.0 && next > 0.005 {
+                let _ = set_device_mute(&uid, false, false);
+            }
+            self.publish_snapshot();
+        }
     }
 
     fn effective_eq_for_output(
@@ -1996,32 +2481,55 @@ impl EngineRunner {
                     .is_empty()
             });
             let mut unique_observed: Vec<&str> = Vec::new();
+            let mut all_observed_resolved = true;
             for &obj_id in &app.output_device_ids {
-                if let Some(uid) = self
-                    .devices
-                    .iter()
-                    .find(|d| d.object_id == obj_id && !d.is_soundmix_private())
-                    .map(|d| d.uid.as_str())
-                    && !unique_observed.contains(&uid)
-                {
-                    unique_observed.push(uid);
+                if let Some(dev) = self.devices.iter().find(|d| d.object_id == obj_id) {
+                    if !dev.is_soundmix_private() && !unique_observed.contains(&dev.uid.as_str()) {
+                        unique_observed.push(dev.uid.as_str());
+                    }
+                } else {
+                    all_observed_resolved = false;
                 }
             }
 
-            let (target_uid, device_eq_target) = if let Some(explicit) = explicit_target {
-                (Some(explicit), Some(explicit))
-            } else if app.output_devices_complete && unique_observed.len() == 1 {
-                let actual = unique_observed[0];
-                (Some(actual), Some(actual))
-            } else {
-                // Incomplete discovery or multi-output app (e.g. DAW outputting to multiple
-                // interfaces): never start a Device-EQ-only tap that could reroute the app.
-                (default_out_uid.as_deref(), None)
-            };
+            let (target_uid, device_control_target, is_ambiguous_multi_output) =
+                if let Some(explicit) = explicit_target {
+                    (Some(explicit), Some(explicit), false)
+                } else if app.output_devices_complete
+                    && all_observed_resolved
+                    && unique_observed.len() == 1
+                {
+                    let actual = unique_observed[0];
+                    (Some(actual), Some(actual), false)
+                } else if !app.is_playing_output && app.output_device_ids.is_empty() {
+                    // Idle user app with no explicit route follows default output (used strictly to
+                    // pre-arm software volume/mute before playback onset so no unattenuated burst leaks).
+                    (
+                        default_out_uid.as_deref(),
+                        default_out_uid.as_deref(),
+                        false,
+                    )
+                } else {
+                    // Incomplete discovery or multi-output app (e.g. DAW outputting to multiple
+                    // interfaces): never start a device-level or AU-only tap that could collapse
+                    // multi-interface streams onto a single stereo output.
+                    (default_out_uid.as_deref(), None, unique_observed.len() > 1)
+                };
 
-            let target_device_has_active_eq = device_eq_target.is_some_and(|uid| {
+            let target_device_has_active_eq = device_control_target.is_some_and(|uid| {
                 self.device_supports_eq(uid) && self.config.device_eq_for(uid).has_active_eq()
             });
+            let target_device_has_active_sw_volume = device_control_target.is_some_and(|uid| {
+                self.device_uses_software_volume(uid)
+                    && self.config.device_software_volume_for(uid).is_active()
+            });
+
+            // Never let an AU-only rule fold a multi-output DAW onto a single stereo output without
+            // an explicit SoundMix route.
+            let mut tap_rule = rule.clone();
+            if is_ambiguous_multi_output && rule.output_uid.is_none() {
+                tap_rule.au_effects.clear();
+            }
 
             let call_bypassed = self.config.auto_bypass_calls && app.is_active_voice_call();
             let hold_existing_tap = self.taps.contains_key(&app.app_key)
@@ -2034,7 +2542,7 @@ impl EngineRunner {
             let want_tap = hold_existing_tap
                 || (!self.failed_open.contains(&app.app_key)
                     && should_tap_app(TapDecisionInput {
-                        rule: &rule,
+                        rule: &tap_rule,
                         is_user_app: app.is_user_app,
                         is_playing_output: app.is_playing_output,
                         is_active_voice_call: app.is_active_voice_call(),
@@ -2042,12 +2550,14 @@ impl EngineRunner {
                         keep_volume_during_calls: self.config.keep_volume_during_calls,
                         auto_bypass_calls: self.config.auto_bypass_calls,
                         target_device_has_active_eq,
+                        target_device_has_active_sw_volume,
                     }));
 
             if !want_tap {
                 if self.taps.remove(&app.app_key).is_some() {
                     debug!(app = %app.app_key, "Tore down lazy tap (idle / unmodified / bypassed)");
                     self.last_vu.remove(&app.app_key);
+                    self.last_au_statuses.remove(&app.app_key);
                 }
                 continue;
             }
@@ -2062,13 +2572,33 @@ impl EngineRunner {
                 continue;
             }
 
+            // Compose software gain/mute only when the app's route is verified against `target_uid`.
+            let verified_sw_route = device_control_target == Some(target_uid);
+            let (eff_gain, eff_muted) = if verified_sw_route {
+                self.effective_gain_and_mute(&rule, target_uid)
+            } else {
+                (rule.volume, rule.muted)
+            };
             let (eff_eq_enabled, eff_eq_bands) = self.effective_eq_for_output(&rule, target_uid);
+            let au_specs: Vec<AuSlotSpec> = tap_rule
+                .au_effects
+                .iter()
+                .map(|slot| AuSlotSpec {
+                    instance_id: slot.instance_id,
+                    id: slot.id,
+                    enabled: slot.enabled,
+                    params: slot.param_pairs(),
+                })
+                .collect();
+            let desired_au_identities: Vec<(u64, AuComponentId)> =
+                au_specs.iter().map(|s| (s.instance_id, s.id)).collect();
 
             let needs_rebuild = match self.taps.get(&app.app_key) {
                 None => true,
                 Some(entry) => {
                     entry.session.output_uid() != target_uid
                         || entry.session.hw_output_uids() != hw_uids.as_slice()
+                        || entry.session.au_slot_identities() != desired_au_identities.as_slice()
                         || entry.session.hw_output_uids().iter().any(|u| {
                             !live_output_uids.contains(u.as_str()) || changed_hw_uids.contains(u)
                         })
@@ -2076,15 +2606,31 @@ impl EngineRunner {
             };
 
             if needs_rebuild {
+                // Pre-initialize the Audio Unit chain BEFORE tearing down any existing tap so slow
+                // AU instantiation never creates a direct-audio gap on an already-attenuated stream.
+                let prebuilt_au = if au_specs.is_empty() {
+                    None
+                } else {
+                    let expected_sr = hw_uids
+                        .first()
+                        .and_then(|u| self.devices.iter().find(|d| &d.uid == u))
+                        .map_or(48_000.0, |d| d.sample_rate.max(8_000.0));
+                    let (chain, handles) = AuEffectChain::build(&au_specs, expected_sr);
+                    Some((expected_sr, chain, handles))
+                };
                 let was_existing_tap = self.taps.remove(&app.app_key).is_some();
-                match ProcessTapSession::start_with_dsp(
+                let ramp_gain_from_unity = app.is_playing_output
+                    && !was_existing_tap
+                    && (eff_muted || (eff_gain - 1.0).abs() > 0.01);
+                match ProcessTapSession::start_with_dsp_and_au(
                     app.app_key.clone(),
                     app.process_obj_ids.clone(),
                     target_uid.to_owned(),
                     hw_uids,
-                    TapInitialDsp {
-                        gain: rule.volume,
-                        muted: rule.muted,
+                    &TapInitialDsp {
+                        gain: eff_gain,
+                        muted: eff_muted,
+                        ramp_gain_from_unity,
                         balance: rule.balance,
                         mono_downmix: rule.mono_downmix,
                         ramp_mono_from_stereo: rule.mono_downmix
@@ -2092,13 +2638,18 @@ impl EngineRunner {
                             && !was_existing_tap,
                         eq_enabled: eff_eq_enabled,
                         eq_bands_db: eff_eq_bands,
+                        au_effects: au_specs,
                     },
+                    prebuilt_au,
                 ) {
                     Ok(session) => {
+                        let statuses = session.au_slot_statuses();
+                        self.last_au_statuses.insert(app.app_key.clone(), statuses);
                         self.taps.insert(
                             app.app_key.clone(),
                             ActiveTapEntry {
                                 session,
+                                verified_sw_route,
                                 last_heartbeat: 0,
                                 stalled_ticks: 0,
                                 healthy_ticks: 0,
@@ -2110,11 +2661,17 @@ impl EngineRunner {
                     }
                 }
             } else if let Some(entry) = self.taps.get_mut(&app.app_key) {
-                entry.session.set_gain_and_mute(rule.volume, rule.muted);
+                entry.verified_sw_route = verified_sw_route;
+                entry.session.set_gain_and_mute(eff_gain, eff_muted);
                 entry
                     .session
                     .set_balance_and_mono(rule.balance, rule.mono_downmix);
                 entry.session.set_eq(eff_eq_enabled, &eff_eq_bands);
+                for slot in &rule.au_effects {
+                    entry
+                        .session
+                        .set_au_slot_enabled_by_id(slot.instance_id, slot.enabled);
+                }
                 if entry.session.process_obj_ids() != app.process_obj_ids.as_slice()
                     && let Err(err) = entry.session.update_processes(app.process_obj_ids.clone())
                 {
@@ -2163,27 +2720,46 @@ impl EngineRunner {
             .collect();
 
         let mut active_audible_taps = 0usize;
-        let mut sustained_zero_taps: Vec<String> = Vec::new();
+        let mut sustained_zero_taps: Vec<(String, bool)> = Vec::new();
         let mut to_rebuild: Vec<String> = Vec::new();
         let mut to_fail_open: Vec<String> = Vec::new();
+        let mut au_status_changed = false;
 
         for (app_key, entry) in &mut self.taps {
-            let (hb, zeros, unsupported) = entry.session.watchdog_counters();
+            let (hb, zeros, unsupported, saw_nonzero) = entry.session.watchdog_counters();
+            let statuses = entry.session.au_slot_statuses();
+            if self.last_au_statuses.get(app_key) != Some(&statuses) {
+                self.last_au_statuses.insert(app_key.clone(), statuses);
+                au_status_changed = true;
+            }
+            // Positive raw-input evidence is valid regardless of effective mute/gain.
+            if saw_nonzero {
+                self.ever_heard_nonzero_audio = true;
+                self.permission_suspected_denied = false;
+            }
             let is_playing = playing_map.get(app_key.as_str()).copied().unwrap_or(false);
             let rule = self.config.rule_for(app_key);
+            let target_out = entry.session.output_uid();
+            let sw = (entry.verified_sw_route
+                && self
+                    .devices
+                    .iter()
+                    .find(|d| d.uid == target_out)
+                    .is_some_and(AudioDeviceInfo::supports_software_volume))
+            .then(|| self.config.device_software_volume_for(target_out));
+            let sw_volume_active = sw.is_some_and(|s| s.is_active());
+            let (eff_gain, eff_muted) =
+                compose_effective_gain_and_mute(rule.volume, rule.muted, sw);
 
             if unsupported {
                 to_fail_open.push(app_key.clone());
                 continue;
             }
 
-            if is_playing && !rule.muted && rule.volume > 0.05 {
+            if is_playing && !eff_muted && eff_gain > 0.05 {
                 active_audible_taps += 1;
                 if zeros >= ZERO_BUFFERS_TCC_THRESHOLD {
-                    sustained_zero_taps.push(app_key.clone());
-                } else if hb > 0 {
-                    self.ever_heard_nonzero_audio = true;
-                    self.permission_suspected_denied = false;
+                    sustained_zero_taps.push((app_key.clone(), sw_volume_active));
                 }
             }
 
@@ -2211,8 +2787,12 @@ impl EngineRunner {
             }
         }
 
-        let mut state_changed =
-            devices_changed || groups_changed || auto_switched || apps_changed || running_changed;
+        let mut state_changed = devices_changed
+            || groups_changed
+            || auto_switched
+            || apps_changed
+            || running_changed
+            || au_status_changed;
         if !self.ever_heard_nonzero_audio
             && active_audible_taps > 0
             && sustained_zero_taps.len() == active_audible_taps
@@ -2220,13 +2800,17 @@ impl EngineRunner {
             if !self.permission_suspected_denied {
                 warn!(
                     count = active_audible_taps,
-                    "All active taps receiving pure zeroes before any audible buffer; failing open and flagging System Audio Recording permission"
+                    "All active taps receiving pure zeroes before any audible buffer; flagging System Audio Recording permission"
                 );
                 self.permission_suspected_denied = true;
                 state_changed = true;
             }
-            for key in sustained_zero_taps {
-                to_fail_open.push(key);
+            for (key, sw_active) in sustained_zero_taps {
+                // Never strip active software volume attenuation solely because a legitimately
+                // silent running stream hasn't produced its first non-zero sample yet.
+                if !sw_active {
+                    to_fail_open.push(key);
+                }
             }
         }
 
@@ -2319,15 +2903,18 @@ impl EngineRunner {
     }
 
     fn flush_config(&mut self) {
-        if self.config_dirty_since.take().is_some() {
+        if self.config_dirty_since.is_some() {
             self.save_config_now();
         }
     }
 
     fn save_config_now(&mut self) {
-        self.config_dirty_since = None;
         if let Err(err) = self.config.save_to(&self.config_path) {
-            warn!(path = %self.config_path.display(), error = %err, "Failed to persist config");
+            warn!(path = %self.config_path.display(), error = %err, "Failed to persist config; will retry");
+            // Keep dirty state armed for bounded retry instead of dropping the pending change.
+            self.config_dirty_since = Some(Instant::now() + Duration::from_secs(2));
+        } else {
+            self.config_dirty_since = None;
         }
     }
 
@@ -2336,12 +2923,22 @@ impl EngineRunner {
         let default_input_uid = default_device_uid(DeviceKind::Input).ok();
         let default_system_uid = default_device_uid(DeviceKind::SystemAlert).ok();
 
-        let output_volume = default_output_uid
+        let hw_out_vol = default_output_uid
             .as_deref()
             .and_then(|u| get_device_volume(u, false).ok());
-        let output_muted = default_output_uid
+        let hw_out_muted = default_output_uid
             .as_deref()
             .and_then(|u| get_device_mute(u, false).ok());
+        let output_volume_is_software = default_output_uid
+            .as_deref()
+            .is_some_and(|u| self.device_uses_software_volume(u));
+        let (output_volume, output_muted) =
+            if output_volume_is_software && let Some(ref uid) = default_output_uid {
+                let sw = self.config.device_software_volume_for(uid);
+                (Some(sw.volume), Some(sw.muted))
+            } else {
+                (hw_out_vol, hw_out_muted)
+            };
         let input_volume = default_input_uid
             .as_deref()
             .and_then(|u| get_device_volume(u, true).ok());
@@ -2353,8 +2950,8 @@ impl EngineRunner {
             default_output_uid: default_output_uid.clone(),
             default_input_uid: default_input_uid.clone(),
             default_system_uid: default_system_uid.clone(),
-            output_volume_pct: output_volume.map(|v| (v * 1000.0).round() as i32),
-            output_muted,
+            output_volume_pct: hw_out_vol.map(|v| (v * 1000.0).round() as i32),
+            output_muted: hw_out_muted,
             input_volume_pct: input_volume.map(|v| (v * 1000.0).round() as i32),
             input_muted,
             alert_volume_pct: (alert_volume * 1000.0).round() as i32,
@@ -2365,6 +2962,11 @@ impl EngineRunner {
         self.last_call_unduck_active = call_unduck_active;
 
         let tapped_keys: HashSet<&str> = self.taps.keys().map(String::as_str).collect();
+        let au_statuses: HashMap<&str, Vec<AuSlotStatus>> = self
+            .taps
+            .iter()
+            .map(|(k, entry)| (k.as_str(), entry.session.au_slot_statuses()))
+            .collect();
         let rows = merge_and_sort_app_rows(
             &self.apps,
             &self.config,
@@ -2372,6 +2974,7 @@ impl EngineRunner {
             &tapped_keys,
             &self.failed_open,
             &self.last_vu,
+            &au_statuses,
         );
 
         self.revision = self.revision.wrapping_add(1);
@@ -2384,10 +2987,13 @@ impl EngineRunner {
             default_system_uid,
             output_volume,
             output_muted,
+            output_volume_is_software,
             input_volume,
             input_muted,
             alert_volume,
             apps: rows,
+            available_au_effects: Arc::clone(&self.available_au_effects),
+            au_param_cache: Arc::clone(&self.au_param_cache),
             active_call_detected,
             call_unduck_active,
             permission_suspected_denied: self.permission_suspected_denied,
@@ -2412,6 +3018,7 @@ fn merge_and_sort_app_rows(
     tapped_keys: &HashSet<&str>,
     failed_open: &HashSet<String>,
     last_vu: &HashMap<String, VuReading>,
+    au_statuses: &HashMap<&str, Vec<AuSlotStatus>>,
 ) -> Vec<AppMixerRow> {
     let mut live_canonical: HashSet<String> = HashSet::with_capacity(live_apps.len());
     let mut rows: Vec<AppMixerRow> = live_apps
@@ -2436,6 +3043,10 @@ fn merge_and_sort_app_rows(
                 merged_info.bundle_path.clone_from(&p.bundle_path);
             }
             let vu = last_vu.get(&info.app_key).copied().unwrap_or_default();
+            let au_slot_statuses = au_statuses
+                .get(info.app_key.as_str())
+                .cloned()
+                .unwrap_or_default();
             AppMixerRow {
                 info: merged_info,
                 rule,
@@ -2446,6 +3057,7 @@ fn merge_and_sort_app_rows(
                 is_live: true,
                 is_running: true,
                 vu,
+                au_slot_statuses,
             }
         })
         .collect();
@@ -2482,6 +3094,7 @@ fn merge_and_sort_app_rows(
             is_live: false,
             is_running,
             vu: VuReading::default(),
+            au_slot_statuses: Vec::new(),
         });
     }
 
@@ -2569,6 +3182,7 @@ mod tests {
             &HashSet::new(),
             &HashSet::new(),
             &HashMap::new(),
+            &HashMap::new(),
         );
 
         let keys: Vec<&str> = rows.iter().map(|r| r.info.app_key.as_str()).collect();
@@ -2617,6 +3231,7 @@ mod tests {
             &HashSet::new(),
             &HashSet::new(),
             &HashSet::new(),
+            &HashMap::new(),
             &HashMap::new(),
         );
         assert_eq!(
