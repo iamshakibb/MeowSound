@@ -23,7 +23,9 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, img, px,
 };
-use sound_mix_dsp::{EQ_BAND_COUNT, EQ_LABELS, EQ_MAX_DB, EQ_MIN_DB, EQ_PRESETS};
+use sound_mix_dsp::{
+    EQ_BAND_COUNT, EQ_LABELS, EQ_MAX_DB, EQ_MIN_DB, EQ_PRESETS, denoise_strength_is_active,
+};
 use sound_mix_engine::{
     AppMixerRow, DevicePriorityEdit, EngineClient, EngineCommand, HotkeyBinding, HotkeySlot,
     MixerSnapshot, OutputGroupConfig, OutputGroupStatus, canonical_app_key,
@@ -106,7 +108,11 @@ struct AuParamSliderEntry {
 
 struct AuDrawerState {
     app_key: String,
+    denoise_drag_tag: String,
     adding: bool,
+    denoise_slider: Entity<SliderState>,
+    _denoise_sub: Subscription,
+    last_synced_denoise_pct: f32,
     param_sliders: HashMap<(u64, AuComponentId, u32), AuParamSliderEntry>,
 }
 
@@ -154,6 +160,9 @@ pub struct SoundMixView {
     preset_name_input: Entity<InputState>,
     /// Tracks which slider is actively being dragged so lagging engine snapshots never jitter the thumb.
     dragging_slider: Option<String>,
+    /// Suppresses surviving `Change` / `Release` events from a cancelled slider gesture until released
+    /// or the popover/window reactivates.
+    cancelled_drag_key: Option<String>,
     /// Tracks the starting device UID of an output slider gesture and suppresses remaining events
     /// if the default output route or volume mode changes mid-drag.
     out_drag_start_uid: Option<String>,
@@ -304,6 +313,7 @@ impl SoundMixView {
         // trust status when returning focus from System Settings.
         subs.push(cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
+                this.cancelled_drag_key = None;
                 let uid = this.snapshot.default_output_uid.clone();
                 crate::apply_media_keys_now(
                     cx,
@@ -357,6 +367,7 @@ impl SoundMixView {
             saving_preset: false,
             preset_name_input,
             dragging_slider: None,
+            cancelled_drag_key: None,
             out_drag_start_uid: None,
             out_drag_invalidated: false,
             app_icons: HashMap::new(),
@@ -389,17 +400,29 @@ impl SoundMixView {
     }
 
     /// Ends any in-progress slider drag cleanly using the gesture's recorded owner key so
-    /// switching screens, replacing an EQ drawer, or hiding never leaves a stale engine hold.
+    /// switching screens, replacing a drawer, or hiding never leaves a stale engine hold.
     fn cancel_active_drag(&mut self) -> bool {
         let Some(drag_key) = self.dragging_slider.take() else {
             return false;
         };
+        self.cancelled_drag_key = Some(drag_key.clone());
         if let Some(owner_key) = drag_key.strip_prefix("__bal__") {
             self.engine.send(EngineCommand::EndAppBalanceDrag {
                 app_key: owner_key.to_owned(),
             });
-        } else {
+        } else if let Some(owner_key) = drag_key.strip_prefix("__denoise__") {
+            self.engine.send(EngineCommand::EndAppDenoiseDrag {
+                app_key: owner_key.to_owned(),
+            });
+        } else if drag_key.starts_with("__sys_")
+            || drag_key.starts_with("__eq_")
+            || drag_key.starts_with("__dev_eq_")
+            || drag_key.starts_with("__au_")
+        {
             self.engine.send(EngineCommand::FlushConfig);
+        } else {
+            self.engine
+                .send(EngineCommand::EndAppVolumeDrag { app_key: drag_key });
         }
         true
     }
@@ -485,6 +508,7 @@ impl SoundMixView {
     pub fn set_visible(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.visible = visible;
         if visible {
+            self.cancelled_drag_key = None;
             self.launch_at_login = is_launch_at_login_enabled();
             self.engine.send(EngineCommand::RefreshNow);
             self.sync_from_engine(window, cx);
@@ -615,6 +639,7 @@ impl SoundMixView {
             && !drag_key.starts_with("__eq_")
             && !drag_key.starts_with("__dev_eq_")
             && !drag_key.starts_with("__au_")
+            && !drag_key.starts_with("__denoise__")
             && !drag_key.starts_with("__bal__")
         {
             let still_mountable = self.snapshot.apps.iter().any(|a| {
@@ -655,6 +680,17 @@ impl SoundMixView {
                 });
                 let sub = cx.subscribe(&slider, move |this, _, ev: &SliderEvent, _| match ev {
                     SliderEvent::Change(val) => {
+                        if this.cancelled_drag_key.as_deref() == Some(app_key.as_str()) {
+                            return;
+                        }
+                        if this
+                            .dragging_slider
+                            .as_deref()
+                            .is_some_and(|cur| cur != app_key.as_str())
+                        {
+                            this.cancel_active_drag();
+                        }
+                        this.cancelled_drag_key = None;
                         this.dragging_slider = Some(app_key.clone());
                         let linear = (val.start() / 100.0).clamp(0.0, 2.0);
                         if let Some(e) = this.app_sliders.get_mut(&app_key) {
@@ -663,13 +699,27 @@ impl SoundMixView {
                         this.engine.send(EngineCommand::SetAppVolume {
                             app_key: app_key.clone(),
                             volume: linear,
+                            dragging: true,
                         });
                     }
-                    SliderEvent::Release(_) => {
-                        if this.dragging_slider.as_deref() == Some(app_key.as_str()) {
-                            this.dragging_slider = None;
+                    SliderEvent::Release(val) => {
+                        if this.cancelled_drag_key.as_deref() == Some(app_key.as_str()) {
+                            this.cancelled_drag_key = None;
+                            return;
                         }
-                        this.engine.send(EngineCommand::FlushConfig);
+                        if this.dragging_slider.as_deref() != Some(app_key.as_str()) {
+                            return;
+                        }
+                        this.dragging_slider = None;
+                        let linear = (val.start() / 100.0).clamp(0.0, 2.0);
+                        if let Some(e) = this.app_sliders.get_mut(&app_key) {
+                            e.last_synced = val.start();
+                        }
+                        this.engine.send(EngineCommand::SetAppVolume {
+                            app_key: app_key.clone(),
+                            volume: linear,
+                            dragging: false,
+                        });
                     }
                 });
                 self.app_sliders.insert(
@@ -696,9 +746,12 @@ impl SoundMixView {
 
     fn toggle_eq_drawer(&mut self, app_key: &str, cx: &mut Context<Self>) {
         self.saving_preset = false;
-        // Cancel any active EQ, AU, or balance drag before closing OR replacing the current drawer.
+        // Cancel any active EQ, AU, denoise, or balance drag before closing OR replacing the current drawer.
         if self.dragging_slider.as_deref().is_some_and(|k| {
-            k.starts_with("__eq_") || k.starts_with("__bal__") || k.starts_with("__au_")
+            k.starts_with("__eq_")
+                || k.starts_with("__bal__")
+                || k.starts_with("__au_")
+                || k.starts_with("__denoise__")
         }) {
             self.cancel_active_drag();
         }
@@ -780,6 +833,17 @@ impl SoundMixView {
             &balance_slider,
             move |this, _, ev: &SliderEvent, _| match ev {
                 SliderEvent::Change(val) => {
+                    if this.cancelled_drag_key.as_deref() == Some(bal_drag_tag.as_str()) {
+                        return;
+                    }
+                    if this
+                        .dragging_slider
+                        .as_deref()
+                        .is_some_and(|cur| cur != bal_drag_tag.as_str())
+                    {
+                        this.cancel_active_drag();
+                    }
+                    this.cancelled_drag_key = None;
                     this.dragging_slider = Some(bal_drag_tag.clone());
                     let pct = val.start().clamp(-100.0, 100.0);
                     if let Some(ref mut drawer) = this.eq_drawer
@@ -794,9 +858,14 @@ impl SoundMixView {
                     });
                 }
                 SliderEvent::Release(val) => {
-                    if this.dragging_slider.as_deref() == Some(bal_drag_tag.as_str()) {
-                        this.dragging_slider = None;
+                    if this.cancelled_drag_key.as_deref() == Some(bal_drag_tag.as_str()) {
+                        this.cancelled_drag_key = None;
+                        return;
                     }
+                    if this.dragging_slider.as_deref() != Some(bal_drag_tag.as_str()) {
+                        return;
+                    }
+                    this.dragging_slider = None;
                     let pct = val.start().clamp(-100.0, 100.0);
                     this.engine.send(EngineCommand::SetAppBalance {
                         app_key: app_k_bal.clone(),
@@ -819,7 +888,10 @@ impl SoundMixView {
 
     fn toggle_au_drawer(&mut self, app_key: &str, cx: &mut Context<Self>) {
         if self.dragging_slider.as_deref().is_some_and(|k| {
-            k.starts_with("__au_") || k.starts_with("__eq_") || k.starts_with("__bal__")
+            k.starts_with("__au_")
+                || k.starts_with("__denoise__")
+                || k.starts_with("__eq_")
+                || k.starts_with("__bal__")
         }) {
             self.cancel_active_drag();
         }
@@ -835,9 +907,82 @@ impl SoundMixView {
             return;
         }
         self.open_picker = None;
+        let initial_denoise_pct = self
+            .snapshot
+            .apps
+            .iter()
+            .find(|a| a.info.app_key == app_key)
+            .map_or(100.0_f32, |a| {
+                (a.rule.denoise_strength * 100.0).round().clamp(0.0, 100.0)
+            });
+        let denoise_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(100.0)
+                .default_value(initial_denoise_pct)
+                .step(5.0)
+        });
+        let app_k_dn = app_key.to_owned();
+        let dn_drag_tag = format!("__denoise__{app_key}");
+        let dn_drag_tag_cb = dn_drag_tag.clone();
+        let denoise_sub = cx.subscribe(
+            &denoise_slider,
+            move |this, _, ev: &SliderEvent, _| match ev {
+                SliderEvent::Change(val) => {
+                    if this.cancelled_drag_key.as_deref() == Some(dn_drag_tag_cb.as_str()) {
+                        return;
+                    }
+                    if this
+                        .dragging_slider
+                        .as_deref()
+                        .is_some_and(|cur| cur != dn_drag_tag_cb.as_str())
+                    {
+                        this.cancel_active_drag();
+                    }
+                    this.cancelled_drag_key = None;
+                    this.dragging_slider = Some(dn_drag_tag_cb.clone());
+                    let pct = val.start().clamp(0.0, 100.0);
+                    if let Some(ref mut d) = this.au_drawer
+                        && d.app_key == app_k_dn
+                    {
+                        d.last_synced_denoise_pct = pct;
+                    }
+                    this.engine.send(EngineCommand::SetAppDenoiseStrength {
+                        app_key: app_k_dn.clone(),
+                        strength: pct / 100.0,
+                        dragging: true,
+                    });
+                }
+                SliderEvent::Release(val) => {
+                    if this.cancelled_drag_key.as_deref() == Some(dn_drag_tag_cb.as_str()) {
+                        this.cancelled_drag_key = None;
+                        return;
+                    }
+                    if this.dragging_slider.as_deref() != Some(dn_drag_tag_cb.as_str()) {
+                        return;
+                    }
+                    this.dragging_slider = None;
+                    let pct = val.start().clamp(0.0, 100.0);
+                    if let Some(ref mut d) = this.au_drawer
+                        && d.app_key == app_k_dn
+                    {
+                        d.last_synced_denoise_pct = pct;
+                    }
+                    this.engine.send(EngineCommand::SetAppDenoiseStrength {
+                        app_key: app_k_dn.clone(),
+                        strength: pct / 100.0,
+                        dragging: false,
+                    });
+                }
+            },
+        );
         let mut drawer = AuDrawerState {
             app_key: app_key.to_owned(),
+            denoise_drag_tag: dn_drag_tag,
             adding: false,
+            denoise_slider,
+            _denoise_sub: denoise_sub,
+            last_synced_denoise_pct: initial_denoise_pct,
             param_sliders: HashMap::new(),
         };
         self.populate_au_sliders(&mut drawer, cx);
@@ -946,7 +1091,7 @@ impl SoundMixView {
             if self
                 .dragging_slider
                 .as_deref()
-                .is_some_and(|k| k.starts_with("__au_"))
+                .is_some_and(|k| k.starts_with("__au_") || k.starts_with("__denoise__"))
             {
                 self.cancel_active_drag();
             }
@@ -975,12 +1120,34 @@ impl SoundMixView {
                 self.cancel_active_drag();
             }
         }
+        let denoise_disabled_in_snap = self
+            .snapshot
+            .apps
+            .iter()
+            .find(|a| a.info.app_key == drawer.app_key)
+            .is_some_and(|a| !a.rule.denoise_enabled);
+        if denoise_disabled_in_snap
+            && self.dragging_slider.as_deref() == Some(drawer.denoise_drag_tag.as_str())
+        {
+            self.cancel_active_drag();
+        }
         if let Some(row) = self
             .snapshot
             .apps
             .iter()
             .find(|a| a.info.app_key == drawer.app_key)
         {
+            let next_dn_pct = (row.rule.denoise_strength * 100.0)
+                .round()
+                .clamp(0.0, 100.0);
+            if self.dragging_slider.as_deref() != Some(drawer.denoise_drag_tag.as_str())
+                && (next_dn_pct - drawer.last_synced_denoise_pct).abs() >= 1.0
+            {
+                drawer.last_synced_denoise_pct = next_dn_pct;
+                drawer
+                    .denoise_slider
+                    .update(cx, |s, cx| s.set_value(next_dn_pct, window, cx));
+            }
             for slot in &row.rule.au_effects {
                 let slot_id = slot.instance_id;
                 let comp_id = slot.id;
@@ -1013,11 +1180,9 @@ impl SoundMixView {
         if self.open_picker.as_ref() == Some(&picker) {
             self.open_picker = None;
         } else {
-            if self
-                .dragging_slider
-                .as_deref()
-                .is_some_and(|k| k.starts_with("__dev_eq_") || k.starts_with("__au_"))
-            {
+            if self.dragging_slider.as_deref().is_some_and(|k| {
+                k.starts_with("__dev_eq_") || k.starts_with("__au_") || k.starts_with("__denoise__")
+            }) {
                 self.cancel_active_drag();
             }
             self.device_eq_drawer = None;
@@ -2237,6 +2402,18 @@ impl SoundMixView {
         let muted = theme.muted_foreground;
 
         let app_key = row.info.app_key.clone();
+        let denoise_enabled = row.rule.denoise_enabled;
+        let denoise_pct = drawer.last_synced_denoise_pct.round().clamp(0.0, 100.0);
+        let denoise_is_bypassed = !denoise_strength_is_active(denoise_pct / 100.0);
+        let denoise_pct_label = if denoise_is_bypassed {
+            format!("{denoise_pct:.0}% (Bypassed)")
+        } else {
+            format!("{denoise_pct:.0}%")
+        };
+        let denoise_paused_hint =
+            row.rule.has_active_denoise() && row.info.is_playing_output && !row.denoise_live;
+        let k_dn_toggle = app_key.clone();
+        let dn_tag_toggle = drawer.denoise_drag_tag.clone();
         let slots = &row.rule.au_effects;
         let total_slots = slots.len();
         let can_add = total_slots < MAX_AU_SLOTS && !self.snapshot.available_au_effects.is_empty();
@@ -2249,6 +2426,63 @@ impl SoundMixView {
             .border_color(border)
             .bg(bg)
             .gap_1p5()
+            // Built-in Voice Denoise (RNNoise) output noise cancellation
+            .child(
+                v_flex()
+                    .pb_1p5()
+                    .border_b_1()
+                    .border_color(border)
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .child(
+                                Switch::new(SharedString::from(format!("dn-toggle-{app_key}")))
+                                    .small()
+                                    .checked(denoise_enabled)
+                                    .label("Voice Denoise (RNNoise)")
+                                    .on_change(cx.listener(move |this, checked: &bool, _, _| {
+                                        if !*checked
+                                            && this.dragging_slider.as_deref()
+                                                == Some(dn_tag_toggle.as_str())
+                                        {
+                                            this.cancel_active_drag();
+                                        }
+                                        this.engine.send(EngineCommand::SetAppDenoiseEnabled {
+                                            app_key: k_dn_toggle.clone(),
+                                            enabled: *checked,
+                                        });
+                                    })),
+                            )
+                            .when(denoise_enabled, |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(if denoise_is_bypassed { muted } else { fg })
+                                        .child(denoise_pct_label),
+                                )
+                            }),
+                    )
+                    .child(div().text_xs().text_color(muted).child(
+                        if denoise_paused_hint {
+                            "Paused on >2ch, multi-output, or unsupported rate"
+                        } else {
+                            "Cancels fan, wind, AC & background room noise on output"
+                        },
+                    ))
+                    .when(denoise_enabled, |el| {
+                        el.child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().text_xs().text_color(muted).child("Strength"))
+                                .child(div().flex_1().child(Slider::new(&drawer.denoise_slider))),
+                        )
+                    }),
+            )
             .child(
                 h_flex()
                     .items_center()
@@ -2748,7 +2982,8 @@ impl SoundMixView {
             .eq_drawer
             .as_ref()
             .is_some_and(|d| d.app_key == app_key);
-        let has_au = row.rule.has_active_au_effects();
+        let has_denoise = row.rule.has_active_denoise();
+        let has_au = row.rule.has_active_au_effects() || has_denoise;
         let au_open = self
             .au_drawer
             .as_ref()
@@ -2869,6 +3104,18 @@ impl SoundMixView {
                                         .text_xs()
                                         .text_color(if is_warn { bg } else { muted_fg })
                                         .child(txt),
+                                )
+                            })
+                            .when(row.denoise_live && !ignored && !row.bypassed_for_call, |el| {
+                                el.child(
+                                    div()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .flex_shrink_0()
+                                        .bg(success)
+                                        .text_xs()
+                                        .text_color(bg)
+                                        .child("DENOISE"),
                                 )
                             }),
                     )
@@ -2996,7 +3243,7 @@ impl SoundMixView {
                                         })),
                                 )
                             })
-                            .when(row.rule.is_modified() || ignored, |el| {
+                            .when(row.rule.has_any_customization() || ignored, |el| {
                                 let k = app_key.clone();
                                 el.child(
                                     Button::new(SharedString::from(format!("reset-app-{app_key}")))
@@ -4927,6 +5174,7 @@ mod tests {
                 },
                 rule: AppRule::default(),
                 is_tapped: tapped,
+                denoise_live: false,
                 bypassed_for_call: false,
                 failed_open: false,
                 is_pinned: pinned,

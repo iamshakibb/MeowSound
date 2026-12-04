@@ -242,8 +242,7 @@ pub fn list_devices() -> Result<Vec<AudioDeviceInfo>> {
             .map_or_else(|_| uid.clone(), |s| s.to_string());
         let manufacturer = dev
             .cf_prop::<cf::String>(&ca::PropSelector::MANUFACTURER.global_addr())
-            .map(|s| s.to_string())
-            .unwrap_or_default();
+            .map_or_default(|s| s.to_string());
         let transport = dev
             .transport_type()
             .map_or(TransportKind::Unknown, map_transport);

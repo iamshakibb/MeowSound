@@ -15,13 +15,15 @@
 //!    single multi-stream devices.
 
 use std::ffi::c_void;
+use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use cidre::{arc, cat, cf, core_audio as ca, ns, os};
 use sound_mix_dsp::{
-    AtomicEqParams, AtomicGainParams, AtomicVuMeter, EQ_BAND_COUNT, TapDspProcessor, VuReading,
-    balance_gains,
+    AtomicDenoiseParams, AtomicEqParams, AtomicGainParams, AtomicVuMeter, EQ_BAND_COUNT,
+    TapDspProcessor, VoiceDenoiser, VuReading, balance_gains, denoise_strength_is_active,
+    denoise_supports_sample_rate, sanitize_denoise_strength,
 };
 use tracing::{debug, warn};
 
@@ -70,6 +72,15 @@ pub struct TapTelemetry {
 struct RtShared {
     params: AtomicGainParams,
     eq_params: AtomicEqParams,
+    denoise_params: AtomicDenoiseParams,
+    /// Control->RT lock-free mailbox for hot-installing a pre-allocated `VoiceDenoiser`
+    /// onto an already-running tap without tearing down the Core Audio session.
+    pending_denoiser: AtomicPtr<VoiceDenoiser>,
+    /// RT->Control lock-free mailbox for retiring a disabled `VoiceDenoiser` so its memory is
+    /// reclaimed strictly off the real-time thread.
+    retired_denoiser: AtomicPtr<VoiceDenoiser>,
+    /// True when Voice Denoise is actively processing audio on the RT topology.
+    denoise_live: AtomicBool,
     meter: AtomicVuMeter,
     heartbeat: AtomicU64,
     consecutive_zeros: AtomicU32,
@@ -97,6 +108,8 @@ enum StackedOutRole {
 struct IoProcContext {
     shared: Arc<RtShared>,
     dsp: TapDspProcessor,
+    /// Optional real-time neural voice denoiser (allocated off-RT and hot-swapped lock-free).
+    denoiser: Option<Box<VoiceDenoiser>>,
     /// Optional real-time Audio Unit effect chain (pre-allocated on control thread).
     au_chain: Option<AuEffectChain>,
     /// First input buffer index belonging to our process tap (after any disabled hardware inputs).
@@ -169,6 +182,7 @@ unsafe extern "C" fn tap_io_proc(
     let out_count =
         unsafe { std::ptr::addr_of!((*out_output_data).number_buffers).read() } as usize;
     if out_count == 0 {
+        ctx.shared.denoise_live.store(false, Ordering::Relaxed);
         return os::Status::NO_ERR;
     }
     // SAFETY: Core Audio guarantees `out_count` contiguous `RawAudioBuffer` entries at `buffers`.
@@ -181,6 +195,7 @@ unsafe extern "C" fn tap_io_proc(
 
     if in_input_data.is_null() {
         zero_all_outputs(out_bufs);
+        ctx.shared.denoise_live.store(false, Ordering::Relaxed);
         return os::Status::NO_ERR;
     }
 
@@ -188,6 +203,7 @@ unsafe extern "C" fn tap_io_proc(
     let total_in = unsafe { std::ptr::addr_of!((*in_input_data).number_buffers).read() } as usize;
     if total_in == 0 || ctx.tap_input_start >= total_in {
         zero_all_outputs(out_bufs);
+        ctx.shared.denoise_live.store(false, Ordering::Relaxed);
         ctx.shared.unsupported_layout.store(true, Ordering::Relaxed);
         return os::Status::NO_ERR;
     }
@@ -204,73 +220,169 @@ unsafe extern "C" fn tap_io_proc(
     let in_count = in_bufs.len();
     if in_count == 0 {
         zero_all_outputs(out_bufs);
+        ctx.shared.denoise_live.store(false, Ordering::Relaxed);
         ctx.shared.unsupported_layout.store(true, Ordering::Relaxed);
         return os::Status::NO_ERR;
     }
 
-    // Only route through the stereo Audio Unit chain when the buffer topology does not carry
-    // >2-channel discrete buses (preserving channels 3+ on multichannel dry paths).
-    let au_topology_ok = in_count <= 2
-        && (in_count > 1 || in_bufs[0].number_channels <= 2)
-        && (ctx.is_stacked
-            || (out_count <= 2 && (out_count > 1 || out_bufs[0].number_channels <= 2)));
-    let au_active = au_topology_ok
+    // Adopt any freshly pre-allocated VoiceDenoiser posted by the control thread lock-free.
+    // Only pop `pending_denoiser` when we either have no current denoiser or `retired_denoiser`
+    // is free to accept the previous instance, guaranteeing we never drop or discard a pointer on RT.
+    if ctx.denoiser.is_none()
+        || ctx
+            .shared
+            .retired_denoiser
+            .load(Ordering::Acquire)
+            .is_null()
+    {
+        let pending_ptr = ctx
+            .shared
+            .pending_denoiser
+            .swap(ptr::null_mut(), Ordering::AcqRel);
+        if !pending_ptr.is_null() {
+            // SAFETY: `pending_ptr` was created via `Box::into_raw` on the control thread and
+            // transferred uniquely to this RT callback via `swap(null)`.
+            let new_dn = unsafe { Box::from_raw(pending_ptr) };
+            if let Some(old_dn) = ctx.denoiser.replace(new_dn) {
+                let old_raw = Box::into_raw(old_dn);
+                if ctx
+                    .shared
+                    .retired_denoiser
+                    .compare_exchange(
+                        ptr::null_mut(),
+                        old_raw,
+                        Ordering::SeqCst,
+                        Ordering::Acquire,
+                    )
+                    .is_err()
+                {
+                    // Guaranteed unreachable for single control producer, but defensively keep
+                    // ownership intact: restore `old_dn` and leave `new_dn` in `pending_denoiser`.
+                    // SAFETY: We still uniquely own `old_raw`.
+                    let restored = unsafe { Box::from_raw(old_raw) };
+                    if let Some(uninstalled) = ctx.denoiser.replace(restored) {
+                        let prev = ctx
+                            .shared
+                            .pending_denoiser
+                            .swap(Box::into_raw(uninstalled), Ordering::AcqRel);
+                        if !prev.is_null() {
+                            // Never drop on RT; replace active instance with `prev`.
+                            // SAFETY: `prev` was uniquely acquired via `swap`.
+                            let prev_dn = unsafe { Box::from_raw(prev) };
+                            let displaced = ctx.denoiser.replace(prev_dn);
+                            if let Some(d) = displaced {
+                                let _ = ctx.shared.retired_denoiser.compare_exchange(
+                                    ptr::null_mut(),
+                                    Box::into_raw(d),
+                                    Ordering::SeqCst,
+                                    Ordering::Acquire,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let est_frames = estimate_input_frames(in_bufs);
+    // Only route through the stereo effects path (Voice Denoise / Audio Unit chain) when the
+    // buffer topology is explicitly mono, stereo interleaved, or 2-plane mono (preserving
+    // discrete channels 3+ on multichannel dry paths and avoiding misinterpreting 2 interleaved
+    // streams as planar mono).
+    let in_stereo_ok = (in_count == 1 && in_bufs[0].number_channels <= 2)
+        || (in_count == 2 && in_bufs.iter().all(|b| b.number_channels <= 1));
+    let out_stereo_ok = ctx.is_stacked
+        || (out_count == 1 && out_bufs[0].number_channels <= 2)
+        || (out_count == 2
+            && (out_bufs.iter().all(|b| b.number_channels <= 1)
+                || (out_bufs[0].number_channels == 2 && out_bufs[1].number_channels <= 2)));
+    let stereo_fx_topology_ok = in_stereo_ok && out_stereo_ok;
+    let denoise_active = stereo_fx_topology_ok
+        && est_frames > 0
+        && ctx
+            .denoiser
+            .as_ref()
+            .is_some_and(|d| d.is_active_or_fading(&ctx.shared.denoise_params));
+    let au_active = stereo_fx_topology_ok
         && ctx
             .au_chain
             .as_ref()
             .is_some_and(AuEffectChain::has_any_enabled);
 
-    let stats = if au_active {
-        process_with_au_chain(ctx, in_bufs, out_bufs)
+    ctx.shared.denoise_live.store(
+        denoise_active && ctx.shared.denoise_params.effective_mix() > 0.0,
+        Ordering::Relaxed,
+    );
+
+    let stats = if denoise_active || au_active {
+        process_with_stereo_effects(ctx, in_bufs, out_bufs, denoise_active, au_active)
     } else {
-        // Keep the AU chain's sample clock advancing and mark slots bypassed while using the
-        // zero-overhead dry fast path so re-enabling later resets stale tails cleanly.
+        // Keep the AU chain's sample clock advancing and mark effects bypassed while using the
+        // zero-overhead dry fast path so re-enabling later resets stale state cleanly.
+        if let Some(ref mut d) = ctx.denoiser {
+            d.note_bypassed();
+        }
         if let Some(ref mut au) = ctx.au_chain {
-            let est_frames = estimate_input_frames(in_bufs);
             au.note_bypassed_frames(est_frames);
         }
-        if in_count == 1 && out_count == 1 {
-            process_single_to_single(ctx, &in_bufs[0], &mut out_bufs[0])
+        // Normalize mixed multi-buffer interleaved input (e.g. `[2, 1]`) to its primary stream
+        // so planar helpers never misread interleaved L/R samples as a single mono plane.
+        let eff_in_bufs = if in_count >= 2 && !in_bufs.iter().all(|b| b.number_channels <= 1) {
+            &in_bufs[..1]
+        } else {
+            in_bufs
+        };
+        let eff_in_count = eff_in_bufs.len();
+        if eff_in_count == 1 && out_count == 1 {
+            process_single_to_single(ctx, &eff_in_bufs[0], &mut out_bufs[0])
         } else if ctx.is_stacked && out_count >= 2 {
             // Stacked Multi-Device Output Group exposing per-member streams (including all-mono
             // BT HFP headsets, mixed stereo + mono, or planar stereo + mono): process stereo once
             // per frame and map each output buffer by its resolved member stream role.
-            process_stacked_multi_stream(ctx, in_bufs, out_bufs)
-        } else if in_count >= 2 && out_count >= 2 {
+            process_stacked_multi_stream(ctx, eff_in_bufs, out_bufs)
+        } else if eff_in_count >= 2 && out_count >= 2 {
             if out_bufs.iter().all(|b| b.number_channels <= 1) {
-                process_planar_to_planar(ctx, in_bufs, out_bufs)
+                process_planar_to_planar(ctx, eff_in_bufs, out_bufs)
             } else if out_bufs[0].number_channels >= 2 {
                 // Single non-stacked multi-stream output device: write stereo into stream 0, zero rest.
                 let (first, rest) = out_bufs.split_at_mut(1);
                 zero_all_outputs(rest);
-                process_planar_to_interleaved(ctx, in_bufs, &mut first[0])
+                process_planar_to_interleaved(ctx, eff_in_bufs, &mut first[0])
             } else {
                 zero_all_outputs(out_bufs);
                 ctx.shared.unsupported_layout.store(true, Ordering::Relaxed);
                 return os::Status::NO_ERR;
             }
-        } else if in_count == 1 && out_count >= 2 {
+        } else if eff_in_count == 1 && out_count >= 2 {
             if out_bufs.iter().all(|b| b.number_channels <= 1) {
-                process_interleaved_to_planar(ctx, &in_bufs[0], out_bufs)
+                process_interleaved_to_planar(ctx, &eff_in_bufs[0], out_bufs)
             } else if out_bufs[0].number_channels >= 2 {
                 // Single non-stacked multi-stream device (e.g. USB interface outs 1-2 + 3-4):
                 // write strictly to stream 0 and zero secondary streams.
                 let (first, rest) = out_bufs.split_at_mut(1);
                 zero_all_outputs(rest);
-                process_single_to_single(ctx, &in_bufs[0], &mut first[0])
+                process_single_to_single(ctx, &eff_in_bufs[0], &mut first[0])
             } else {
                 zero_all_outputs(out_bufs);
                 ctx.shared.unsupported_layout.store(true, Ordering::Relaxed);
                 return os::Status::NO_ERR;
             }
-        } else if in_count >= 2 && out_count == 1 {
-            process_planar_to_interleaved(ctx, in_bufs, &mut out_bufs[0])
+        } else if eff_in_count >= 2 && out_count == 1 {
+            process_planar_to_interleaved(ctx, eff_in_bufs, &mut out_bufs[0])
         } else {
             zero_all_outputs(out_bufs);
             ctx.shared.unsupported_layout.store(true, Ordering::Relaxed);
             return os::Status::NO_ERR;
         }
     };
+
+    // Run denoiser retirement after EITHER branch (so disabling Voice Denoise while an AU chain
+    // remains active still retires and frees RNNoise memory off-RT). Uses a SeqCst Dekker
+    // handshake with `set_denoise` so a concurrent re-enable can never leave denoise stuck off.
+    if !denoise_active && !ctx.shared.denoise_params.is_enabled() {
+        retire_idle_denoiser_rt(ctx);
+    }
 
     if !stats.input_was_silent {
         ctx.shared
@@ -281,6 +393,35 @@ unsafe extern "C" fn tap_io_proc(
         .consecutive_zeros
         .store(stats.consecutive_zero_buffers, Ordering::Relaxed);
     os::Status::NO_ERR
+}
+
+/// Retires an idle `VoiceDenoiser` from the RT callback back to the control thread for off-RT
+/// deallocation using a `SeqCst` Dekker handshake with `ProcessTapSession::set_denoise` so a
+/// concurrent re-enable can never leave the callback without a denoiser.
+fn retire_idle_denoiser_rt(ctx: &mut IoProcContext) {
+    if let Some(done) = ctx.denoiser.take() {
+        let raw = Box::into_raw(done);
+        if ctx
+            .shared
+            .retired_denoiser
+            .compare_exchange(ptr::null_mut(), raw, Ordering::SeqCst, Ordering::Acquire)
+            .is_ok()
+        {
+            if ctx.shared.denoise_params.is_enabled() {
+                let reclaimed = ctx
+                    .shared
+                    .retired_denoiser
+                    .swap(ptr::null_mut(), Ordering::SeqCst);
+                if !reclaimed.is_null() {
+                    // SAFETY: We uniquely reclaimed the pointer before the control thread took it.
+                    ctx.denoiser = Some(unsafe { Box::from_raw(reclaimed) });
+                }
+            }
+        } else {
+            // SAFETY: CAS failed so we still uniquely own `raw`; retry on a later callback.
+            ctx.denoiser = Some(unsafe { Box::from_raw(raw) });
+        }
+    }
 }
 
 fn estimate_input_frames(in_bufs: &[RawAudioBuffer]) -> usize {
@@ -295,16 +436,23 @@ fn estimate_input_frames(in_bufs: &[RawAudioBuffer]) -> usize {
     }
 }
 
-/// Unified zero-allocation RT path used whenever at least one hosted Audio Unit slot is enabled.
+/// Unified zero-allocation RT path used whenever Voice Denoise and/or at least one hosted
+/// Audio Unit slot is active.
 ///
-/// Extracts stereo planar chunks (`<= MAX_AU_FRAMES`), measures pre-AU input peak for accurate
-/// silence/TCC detection, runs the Audio Unit chain fail-open, applies 10-band EQ + mono/balance +
-/// gain + soft-limiter, and fans out to any Core Audio output topology (interleaved, planar, or
-/// stacked Multi-Device Output Groups).
-fn process_with_au_chain(
+/// Signal order:
+/// 1. Extract stereo planar chunks (`<= MAX_AU_FRAMES`) and measure raw pre-DSP input peak for
+///    accurate silence / TCC detection.
+/// 2. Optional neural Voice Denoise (`VoiceDenoiser` — runs pre-gain so volume scaling never
+///    affects VAD/noise estimation; uses single-channel processing for mono sources).
+/// 3. Optional hosted Audio Unit effect chain (`AuEffectChain`, fail-open).
+/// 4. 10-band EQ + mono/balance + perceptual gain + soft-limiter (`TapDspProcessor`) + fan-out
+///    to any Core Audio output topology (interleaved, planar, or stacked Output Groups).
+fn process_with_stereo_effects(
     ctx: &mut IoProcContext,
     in_bufs: &[RawAudioBuffer],
     out_bufs: &mut [RawAudioBuffer],
+    denoise_active: bool,
+    au_active: bool,
 ) -> sound_mix_dsp::processor::BufferStats {
     ctx.dsp.sync_eq(&ctx.shared.eq_params);
     zero_all_outputs(out_bufs);
@@ -346,10 +494,14 @@ fn process_with_au_chain(
         (None, 2, l, r, l.len().max(r.len()))
     };
 
-    let Some(au_chain) = ctx.au_chain.as_mut() else {
-        return ctx.dsp.finish_buffer(0.0, 0.0, 0.0, &ctx.shared.meter);
-    };
+    if !denoise_active && let Some(ref mut d) = ctx.denoiser {
+        d.note_bypassed();
+    }
+    if !au_active && let Some(ref mut au) = ctx.au_chain {
+        au.note_bypassed_frames(total_frames);
+    }
 
+    let mono_source = in_bufs.len() == 1 && in_ch == 1;
     let target = ctx.shared.params.effective_target();
     let (balance, mono) = ctx.shared.params.load_stereo();
     let (pan_l, pan_r) = balance_gains(balance);
@@ -360,49 +512,107 @@ fn process_with_au_chain(
     let mut offset = 0usize;
     while offset < total_frames {
         let chunk = (total_frames - offset).min(MAX_AU_FRAMES);
-        {
-            let (stage_l, stage_r) = au_chain.staging_buffers_mut();
-            for i in 0..chunk {
-                let frame = offset + i;
-                let (rl, rr) = if let Some(inter) = in_interleaved {
-                    let base = frame * in_ch;
-                    let l = inter[base];
-                    let r = if in_ch >= 2 { inter[base + 1] } else { l };
-                    (l, r)
-                } else {
-                    (
-                        in_l.get(frame).copied().unwrap_or(0.0),
-                        in_r.get(frame).copied().unwrap_or(0.0),
-                    )
-                };
-                let cl = if rl.is_finite() { rl } else { 0.0 };
-                let cr = if rr.is_finite() { rr } else { 0.0 };
-                raw_in_peak = raw_in_peak.max(cl.abs().max(cr.abs()));
-                stage_l[i] = cl;
-                stage_r[i] = cr;
+
+        // Stage directly into the active processor's owned buffers:
+        // - AU-only taps stage straight into `au_chain` (zero duplicate buffers / memcpys).
+        // - Denoise-only taps stage straight into `denoiser`.
+        // - Combined Denoise + AU stages into `denoiser`, runs RNNoise, then feeds `au_chain`.
+        if denoise_active && let Some(ref mut denoiser) = ctx.denoiser {
+            {
+                let (stage_l, stage_r) = denoiser.staging_buffers_mut();
+                for i in 0..chunk {
+                    let frame = offset + i;
+                    let (rl, rr) = if let Some(inter) = in_interleaved {
+                        let base = frame * in_ch;
+                        let l = inter[base];
+                        let r = if in_ch >= 2 { inter[base + 1] } else { l };
+                        (l, r)
+                    } else {
+                        (
+                            in_l.get(frame).copied().unwrap_or(0.0),
+                            in_r.get(frame).copied().unwrap_or(0.0),
+                        )
+                    };
+                    let cl = if rl.is_finite() { rl } else { 0.0 };
+                    let cr = if rr.is_finite() { rr } else { 0.0 };
+                    raw_in_peak = raw_in_peak.max(cl.abs().max(cr.abs()));
+                    stage_l[i] = cl;
+                    stage_r[i] = cr;
+                }
             }
+            denoiser.process_staged_in_place(chunk, mono_source, &ctx.shared.denoise_params);
+            if au_active && let Some(ref mut au_chain) = ctx.au_chain {
+                let (dn_l, dn_r) = denoiser.staging_buffers_mut();
+                let (au_l, au_r) = au_chain.staging_buffers_mut();
+                au_l[..chunk].copy_from_slice(&dn_l[..chunk]);
+                au_r[..chunk].copy_from_slice(&dn_r[..chunk]);
+                au_chain.process_staged_in_place(chunk);
+            }
+        } else if au_active && let Some(ref mut au_chain) = ctx.au_chain {
+            {
+                let (au_l, au_r) = au_chain.staging_buffers_mut();
+                for i in 0..chunk {
+                    let frame = offset + i;
+                    let (rl, rr) = if let Some(inter) = in_interleaved {
+                        let base = frame * in_ch;
+                        let l = inter[base];
+                        let r = if in_ch >= 2 { inter[base + 1] } else { l };
+                        (l, r)
+                    } else {
+                        (
+                            in_l.get(frame).copied().unwrap_or(0.0),
+                            in_r.get(frame).copied().unwrap_or(0.0),
+                        )
+                    };
+                    let cl = if rl.is_finite() { rl } else { 0.0 };
+                    let cr = if rr.is_finite() { rr } else { 0.0 };
+                    raw_in_peak = raw_in_peak.max(cl.abs().max(cr.abs()));
+                    au_l[i] = cl;
+                    au_r[i] = cr;
+                }
+            }
+            au_chain.process_staged_in_place(chunk);
+        } else {
+            return ctx
+                .dsp
+                .finish_buffer(raw_in_peak, left_peak, right_peak, &ctx.shared.meter);
         }
 
-        au_chain.process_staged_in_place(chunk);
-        let (au_l, au_r) = au_chain.staging_buffers_mut();
+        let (processed_l, processed_r): (&[f32], &[f32]) = if au_active
+            && let Some(ref mut au_chain) = ctx.au_chain
+        {
+            let (l, r) = au_chain.staging_buffers_mut();
+            (&l[..chunk], &r[..chunk])
+        } else if let Some(ref mut denoiser) = ctx.denoiser {
+            let (l, r) = denoiser.staging_buffers_mut();
+            (&l[..chunk], &r[..chunk])
+        } else {
+            return ctx
+                .dsp
+                .finish_buffer(raw_in_peak, left_peak, right_peak, &ctx.shared.meter);
+        };
 
         let matched_mono = !stacked
             && !planar_out
             && out_count == 1
-            && in_bufs.len() == 1
-            && in_ch == 1
+            && mono_source
             && out_bufs[0].number_channels <= 1;
 
         for i in 0..chunk {
             let frame = offset + i;
             let gain = ctx.dsp.next_gain(target);
             let (out_l, out_r) = if matched_mono {
-                let (_, mono_out) = ctx.dsp.process_sample(0, au_l[i], gain);
+                let (_, mono_out) = ctx.dsp.process_sample(0, processed_l[i], gain);
                 (mono_out, mono_out)
             } else {
-                let (_, l, r) = ctx
-                    .dsp
-                    .process_stereo_frame(au_l[i], au_r[i], gain, pan_l, pan_r, mono);
+                let (_, l, r) = ctx.dsp.process_stereo_frame(
+                    processed_l[i],
+                    processed_r[i],
+                    gain,
+                    pan_l,
+                    pan_r,
+                    mono,
+                );
                 (l, r)
             };
             left_peak = left_peak.max(out_l.abs());
@@ -948,6 +1158,10 @@ pub struct ProcessTapSession {
     au_slot_identities: Vec<(u64, AuComponentId)>,
     /// Lock-free atomic handles for live bypass and parameter updates (`None` if slot failed init).
     au_handles: Vec<Option<Arc<AuSlotHandle>>>,
+    /// Negotiated nominal sample rate of this tap's aggregate device (used for hot-installing denoise).
+    sample_rate_hz: f32,
+    /// True when this tap session currently owns (or has queued) an RNNoise `VoiceDenoiser`.
+    has_denoiser: bool,
     shared: Arc<RtShared>,
     ctx_ptr: *mut IoProcContext,
     io_proc_id: *mut c_void,
@@ -989,6 +1203,12 @@ pub struct TapInitialDsp {
     pub ramp_mono_from_stereo: bool,
     pub eq_enabled: bool,
     pub eq_bands_db: [f32; EQ_BAND_COUNT],
+    /// Neural voice noise cancellation enabled on this app's output.
+    pub denoise_enabled: bool,
+    /// Noise cancellation wet/dry mix strength in `[0.0, 1.0]`.
+    pub denoise_strength: f32,
+    /// When true on a newly attached live tap, fade Voice Denoise in from dry (`0.0`) over 5 ms.
+    pub ramp_denoise_from_dry: bool,
     /// Ordered Audio Unit effect chain to host inside this tap (pre-initialized off-RT).
     pub au_effects: Vec<AuSlotSpec>,
 }
@@ -1004,6 +1224,9 @@ impl Default for TapInitialDsp {
             ramp_mono_from_stereo: false,
             eq_enabled: false,
             eq_bands_db: [0.0; EQ_BAND_COUNT],
+            denoise_enabled: false,
+            denoise_strength: 1.0,
+            ramp_denoise_from_dry: false,
             au_effects: Vec::new(),
         }
     }
@@ -1207,6 +1430,13 @@ impl ProcessTapSession {
         let agg_device = ca::AggregateDevice::with_desc(&agg_dict)
             .map_err(|e| HalError::from_status(e.0.get(), "AggregateDevice::with_desc"))?;
         let agg_device_id = agg_device.0.0;
+        // Prefer the aggregate device's actual negotiated nominal sample rate when available.
+        if let Ok(agg_sr) = agg_device.nominal_sample_rate()
+            && agg_sr.is_finite()
+            && agg_sr >= 8_000.0
+        {
+            primary_sample_rate = agg_sr as f32;
+        }
 
         let total_input_streams = agg_device
             .input_stream_cfg()
@@ -1214,6 +1444,11 @@ impl ProcessTapSession {
         let hw_input_streams = summed_hw_input_streams.min(total_input_streams);
         let tap_input_start = hw_input_streams;
         let tap_input_count = total_input_streams.saturating_sub(tap_input_start).max(1);
+
+        let clean_denoise_strength = sanitize_denoise_strength(initial.denoise_strength);
+        let denoise_is_active = initial.denoise_enabled
+            && denoise_strength_is_active(clean_denoise_strength)
+            && denoise_supports_sample_rate(primary_sample_rate);
 
         let shared = Arc::new(RtShared {
             params: AtomicGainParams::with_stereo(
@@ -1223,6 +1458,13 @@ impl ProcessTapSession {
                 initial.mono_downmix,
             ),
             eq_params: AtomicEqParams::new(initial.eq_enabled, &initial.eq_bands_db),
+            denoise_params: AtomicDenoiseParams::new(
+                initial.denoise_enabled,
+                clean_denoise_strength,
+            ),
+            pending_denoiser: AtomicPtr::new(ptr::null_mut()),
+            retired_denoiser: AtomicPtr::new(ptr::null_mut()),
+            denoise_live: AtomicBool::new(false),
             meter: AtomicVuMeter::new(),
             heartbeat: AtomicU64::new(0),
             consecutive_zeros: AtomicU32::new(0),
@@ -1236,6 +1478,16 @@ impl ProcessTapSession {
             }
             _ => AuEffectChain::build(&initial.au_effects, f64::from(primary_sample_rate)),
         };
+        // Lazy RAM: allocate RNNoise state ONLY when Voice Denoise is actively enabled (>1% strength).
+        let denoiser = denoise_is_active.then(|| {
+            Box::new(VoiceDenoiser::new(
+                primary_sample_rate,
+                true,
+                clean_denoise_strength,
+                MAX_AU_FRAMES,
+            ))
+        });
+        let has_denoiser = denoiser.is_some();
         let au_slot_identities: Vec<(u64, AuComponentId)> = initial
             .au_effects
             .iter()
@@ -1256,6 +1508,7 @@ impl ProcessTapSession {
                 initial.mono_downmix && !initial.ramp_mono_from_stereo,
                 primary_sample_rate,
             ),
+            denoiser,
             au_chain,
             tap_input_start,
             tap_input_count,
@@ -1358,6 +1611,8 @@ impl ProcessTapSession {
             process_obj_ids,
             au_slot_identities,
             au_handles,
+            sample_rate_hz: primary_sample_rate,
+            has_denoiser,
             shared,
             ctx_ptr,
             io_proc_id,
@@ -1448,6 +1703,70 @@ impl ProcessTapSession {
         self.shared.eq_params.set_enabled(enabled);
     }
 
+    /// Returns true if this tap session currently owns (or has queued) an RNNoise `VoiceDenoiser`.
+    #[must_use]
+    pub fn has_denoiser(&self) -> bool {
+        self.has_denoiser
+    }
+
+    /// Returns true if Voice Denoise is actively processing audio on the RT callback topology.
+    #[must_use]
+    pub fn denoise_live(&self) -> bool {
+        self.shared.denoise_live.load(Ordering::Relaxed)
+    }
+
+    /// Reclaims any retired `VoiceDenoiser` handed back by the RT callback after fade-out,
+    /// freeing its memory strictly off the real-time thread.
+    pub fn reclaim_retired_denoiser(&mut self) -> bool {
+        let retired = self
+            .shared
+            .retired_denoiser
+            .swap(ptr::null_mut(), Ordering::SeqCst);
+        if !retired.is_null() {
+            // SAFETY: `retired` was uniquely transferred from the RT callback via `retired_denoiser`.
+            unsafe { drop(Box::from_raw(retired)) };
+            if self
+                .shared
+                .pending_denoiser
+                .load(Ordering::Acquire)
+                .is_null()
+            {
+                self.has_denoiser = false;
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Updates neural Voice Denoise enable state and wet/dry strength (`[0.0, 1.0]`) lock-free,
+    /// hot-installing a pre-allocated `VoiceDenoiser` off-RT when enabling on an already-tapped
+    /// app so the live Core Audio tap never tears down, leaks mute, or switches output route.
+    pub fn set_denoise(&mut self, enabled: bool, strength: f32) {
+        let clean = sanitize_denoise_strength(strength);
+        let active = enabled
+            && denoise_strength_is_active(clean)
+            && denoise_supports_sample_rate(self.sample_rate_hz);
+        // Publish `denoise_params` with `SeqCst` BEFORE draining `retired_denoiser` so a concurrent
+        // RT retirement either observes `enabled == true` and reclaims itself, or publishes to
+        // `retired_denoiser` before our swap below (preventing a lost enable).
+        self.shared.denoise_params.set(enabled, clean);
+        self.reclaim_retired_denoiser();
+        if active && !self.has_denoiser {
+            let fresh = Box::into_raw(Box::new(VoiceDenoiser::new(
+                self.sample_rate_hz,
+                true,
+                clean,
+                MAX_AU_FRAMES,
+            )));
+            let prev = self.shared.pending_denoiser.swap(fresh, Ordering::AcqRel);
+            if !prev.is_null() {
+                // SAFETY: `prev` was never consumed by the RT callback.
+                unsafe { drop(Box::from_raw(prev)) };
+            }
+            self.has_denoiser = true;
+        }
+    }
+
     /// Updates the tap's process list in-place when helper PIDs spawn or exit (e.g. Zen/Chrome).
     pub fn update_processes(&mut self, process_obj_ids: Vec<u32>) -> Result<()> {
         if process_obj_ids == self.process_obj_ids {
@@ -1518,9 +1837,26 @@ impl Drop for ProcessTapSession {
                     );
                 }
             }
-            if detached && !self.ctx_ptr.is_null() {
-                drop(Box::from_raw(self.ctx_ptr));
-                self.ctx_ptr = std::ptr::null_mut();
+            if detached {
+                if !self.ctx_ptr.is_null() {
+                    drop(Box::from_raw(self.ctx_ptr));
+                    self.ctx_ptr = std::ptr::null_mut();
+                }
+                // Reclaim any unconsumed or retired denoiser pointers ONLY after confirmed quiescence.
+                let pending = self
+                    .shared
+                    .pending_denoiser
+                    .swap(ptr::null_mut(), Ordering::AcqRel);
+                if !pending.is_null() {
+                    drop(Box::from_raw(pending));
+                }
+                let retired = self
+                    .shared
+                    .retired_denoiser
+                    .swap(ptr::null_mut(), Ordering::AcqRel);
+                if !retired.is_null() {
+                    drop(Box::from_raw(retired));
+                }
             }
         }
     }
@@ -1608,6 +1944,10 @@ mod tests {
         let shared = Arc::new(RtShared {
             params: AtomicGainParams::new(1.0, false),
             eq_params: AtomicEqParams::default(),
+            denoise_params: AtomicDenoiseParams::default(),
+            pending_denoiser: AtomicPtr::new(ptr::null_mut()),
+            retired_denoiser: AtomicPtr::new(ptr::null_mut()),
+            denoise_live: AtomicBool::new(false),
             meter: AtomicVuMeter::new(),
             heartbeat: AtomicU64::new(0),
             consecutive_zeros: AtomicU32::new(0),
@@ -1618,6 +1958,7 @@ mod tests {
         let mut ctx = IoProcContext {
             shared,
             dsp: TapDspProcessor::new(1.0, 48_000.0),
+            denoiser: None,
             au_chain: None,
             tap_input_start: 0,
             tap_input_count: 1,
@@ -1668,5 +2009,144 @@ mod tests {
                 StackedOutRole::MonoMix
             ]
         );
+    }
+
+    #[test]
+    fn retire_idle_denoiser_dekker_handshake_reclaims_on_concurrent_reenable() {
+        let shared = Arc::new(RtShared {
+            params: AtomicGainParams::new(1.0, false),
+            eq_params: AtomicEqParams::default(),
+            denoise_params: AtomicDenoiseParams::new(false, 1.0),
+            pending_denoiser: AtomicPtr::new(ptr::null_mut()),
+            retired_denoiser: AtomicPtr::new(ptr::null_mut()),
+            denoise_live: AtomicBool::new(false),
+            meter: AtomicVuMeter::new(),
+            heartbeat: AtomicU64::new(0),
+            consecutive_zeros: AtomicU32::new(0),
+            unsupported_layout: AtomicBool::new(false),
+            ever_saw_nonzero_input: AtomicBool::new(false),
+            disarmed: AtomicBool::new(false),
+        });
+        let mut ctx = IoProcContext {
+            shared: Arc::clone(&shared),
+            dsp: TapDspProcessor::new(1.0, 48_000.0),
+            denoiser: Some(Box::new(VoiceDenoiser::new(48_000.0, false, 1.0, 512))),
+            au_chain: None,
+            tap_input_start: 0,
+            tap_input_count: 1,
+            is_stacked: false,
+            stacked_buf_roles: [StackedOutRole::Zero; MAX_STACKED_OUT_BUFS],
+            stacked_buf_role_count: 0,
+        };
+
+        // Case 1: Disabled -> publishes to `retired_denoiser` so control thread can drop off-RT.
+        retire_idle_denoiser_rt(&mut ctx);
+        assert!(ctx.denoiser.is_none());
+        let retired = shared
+            .retired_denoiser
+            .swap(ptr::null_mut(), Ordering::SeqCst);
+        assert!(!retired.is_null());
+        // SAFETY: Exclusively reclaimed pointer from `retired_denoiser`.
+        ctx.denoiser = Some(unsafe { Box::from_raw(retired) });
+
+        // Case 2: Concurrent re-enable -> Dekker re-check reclaims pointer back onto RT context.
+        shared.denoise_params.set(true, 1.0);
+        retire_idle_denoiser_rt(&mut ctx);
+        assert!(
+            ctx.denoiser.is_some(),
+            "RT must reclaim denoiser when control thread concurrently re-enabled it"
+        );
+        assert!(
+            shared.retired_denoiser.load(Ordering::SeqCst).is_null(),
+            "retired_denoiser mailbox must be empty after Dekker reclaim"
+        );
+    }
+
+    #[test]
+    fn mixed_interleaved_and_mono_input_does_not_corrupt_stereo_output() {
+        #[repr(C)]
+        struct RawAudioBufferList2 {
+            number_buffers: u32,
+            buffers: [RawAudioBuffer; 2],
+        }
+
+        let shared = Arc::new(RtShared {
+            params: AtomicGainParams::new(1.0, false),
+            eq_params: AtomicEqParams::default(),
+            denoise_params: AtomicDenoiseParams::new(true, 1.0),
+            pending_denoiser: AtomicPtr::new(ptr::null_mut()),
+            retired_denoiser: AtomicPtr::new(ptr::null_mut()),
+            denoise_live: AtomicBool::new(true),
+            meter: AtomicVuMeter::new(),
+            heartbeat: AtomicU64::new(0),
+            consecutive_zeros: AtomicU32::new(0),
+            unsupported_layout: AtomicBool::new(false),
+            ever_saw_nonzero_input: AtomicBool::new(false),
+            disarmed: AtomicBool::new(false),
+        });
+        let mut ctx = IoProcContext {
+            shared: Arc::clone(&shared),
+            dsp: TapDspProcessor::new(1.0, 48_000.0),
+            denoiser: Some(Box::new(VoiceDenoiser::new(48_000.0, true, 1.0, 512))),
+            au_chain: None,
+            tap_input_start: 0,
+            tap_input_count: 2,
+            is_stacked: false,
+            stacked_buf_roles: [StackedOutRole::Zero; MAX_STACKED_OUT_BUFS],
+            stacked_buf_role_count: 0,
+        };
+
+        let mut primary_stereo = [0.25_f32, 0.75, 0.25, 0.75];
+        let mut aux_mono = [0.99_f32, 0.99];
+        let mut stereo_out = [0.0_f32; 4];
+
+        let in_list = RawAudioBufferList2 {
+            number_buffers: 2,
+            buffers: [
+                RawAudioBuffer {
+                    number_channels: 2,
+                    data_byte_size: (primary_stereo.len() * std::mem::size_of::<f32>()) as u32,
+                    data: primary_stereo.as_mut_ptr().cast(),
+                },
+                RawAudioBuffer {
+                    number_channels: 1,
+                    data_byte_size: (aux_mono.len() * std::mem::size_of::<f32>()) as u32,
+                    data: aux_mono.as_mut_ptr().cast(),
+                },
+            ],
+        };
+        let mut out_list = RawAudioBufferList {
+            number_buffers: 1,
+            buffers: [RawAudioBuffer {
+                number_channels: 2,
+                data_byte_size: (stereo_out.len() * std::mem::size_of::<f32>()) as u32,
+                data: stereo_out.as_mut_ptr().cast(),
+            }],
+        };
+
+        // SAFETY: All pointers reference valid stack-allocated buffer lists and `IoProcContext`
+        // for the synchronous duration of this direct unit-test invocation.
+        let status = unsafe {
+            tap_io_proc(
+                0,
+                ptr::null(),
+                std::ptr::addr_of!(in_list).cast::<RawAudioBufferList>(),
+                ptr::null(),
+                std::ptr::addr_of_mut!(out_list),
+                ptr::null(),
+                std::ptr::addr_of_mut!(ctx).cast(),
+            )
+        };
+        assert_eq!(status, os::Status::NO_ERR);
+        assert!(
+            !shared.denoise_live.load(Ordering::Relaxed),
+            "mixed [2, 1] input must bypass stereo FX and clear denoise_live"
+        );
+        for (idx, (&got, &expected)) in stereo_out.iter().zip(primary_stereo.iter()).enumerate() {
+            assert!(
+                (got - expected).abs() < 1e-5,
+                "sample {idx} corrupted: got {got}, expected {expected}, out={stereo_out:?}"
+            );
+        }
     }
 }

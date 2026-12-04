@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, select, tick};
 use sound_mix_dsp::{
-    EQ_BAND_COUNT, VuReading, combine_eq_bands, sanitize_balance, sanitize_band_db,
+    EQ_BAND_COUNT, VuReading, combine_eq_bands, denoise_strength_is_active, sanitize_balance,
+    sanitize_band_db, sanitize_denoise_strength,
 };
 use sound_mix_hal::{
     AuComponentId, AuEffectChain, AuParamInfo, AuSlotSpec, AuSlotStatus, AudioAppInfo,
@@ -34,12 +35,19 @@ use crate::config::{
 /// playing taps indicating macOS denied System Audio Recording TCC permission.
 const ZERO_BUFFERS_TCC_THRESHOLD: u32 = 200;
 
+/// Minimum keep-alive duration when ramping gain, mono, AU, or Voice Denoise back to dry/unity
+/// before lazy tap teardown (`57.6 ms` 5 ms smoother convergence + up to `42.7 ms` 2048-frame
+/// Core Audio callback quantization).
+const TAP_FADE_KEEPALIVE: Duration = Duration::from_millis(100);
+
 /// Combined UI/CLI row for one application.
 #[derive(Debug, Clone)]
 pub struct AppMixerRow {
     pub info: AudioAppInfo,
     pub rule: AppRule,
     pub is_tapped: bool,
+    /// True when Voice Denoise is actively processing audio on the live RT topology.
+    pub denoise_live: bool,
     pub bypassed_for_call: bool,
     pub failed_open: bool,
     /// True when the user starred/pinned this app so it stays in the Applications list.
@@ -181,6 +189,13 @@ pub enum EngineCommand {
     SetAppVolume {
         app_key: String,
         volume: f32,
+        /// True while the user is actively dragging the volume slider so crossing `100%`
+        /// does not tear down and recreate the live tap mid-gesture.
+        dragging: bool,
+    },
+    /// Ends an active volume drag without overwriting the engine's stored volume value.
+    EndAppVolumeDrag {
+        app_key: String,
     },
     SetAppMute {
         app_key: String,
@@ -221,6 +236,21 @@ pub enum EngineCommand {
     ApplyAppEqPreset {
         app_key: String,
         preset_id: String,
+    },
+    SetAppDenoiseEnabled {
+        app_key: String,
+        enabled: bool,
+    },
+    SetAppDenoiseStrength {
+        app_key: String,
+        strength: f32,
+        /// True while the user is actively dragging the Strength slider so dragging to `0%`
+        /// does not tear down the live tap mid-gesture.
+        dragging: bool,
+    },
+    /// Ends an active Voice Denoise Strength drag without overwriting the stored strength.
+    EndAppDenoiseDrag {
+        app_key: String,
     },
     AddAppAuEffect {
         app_key: String,
@@ -363,7 +393,7 @@ impl AudioEngineHandle {
     /// Returns a cloned snapshot of the current mixer state.
     #[must_use]
     pub fn snapshot(&self) -> MixerSnapshot {
-        self.snapshot.read().map(|g| g.clone()).unwrap_or_default()
+        self.snapshot.read().map_or_default(|g| g.clone())
     }
 
     /// Returns a lightweight cloneable command sender + snapshot handle for UI views.
@@ -456,7 +486,7 @@ impl EngineClient {
 
     #[must_use]
     pub fn snapshot(&self) -> MixerSnapshot {
-        self.snapshot.read().map(|g| g.clone()).unwrap_or_default()
+        self.snapshot.read().map_or_default(|g| g.clone())
     }
 
     /// Cheap lock-read returning tray icon & global shortcut state without cloning `MixerSnapshot`.
@@ -519,7 +549,11 @@ struct EngineRunner {
     taps: HashMap<String, ActiveTapEntry>,
     /// Apps with an in-progress balance slider drag + bounded expiry deadline (kept tapped across 0% until release).
     active_balance_drags: HashMap<String, Instant>,
-    /// Short keep-alive deadline for taps ramping back to stereo after disabling Mono so the
+    /// Apps with an in-progress volume slider drag + bounded expiry deadline (kept tapped across 100% until release).
+    active_volume_drags: HashMap<String, Instant>,
+    /// Apps with an in-progress Voice Denoise strength drag + bounded expiry deadline (kept tapped across 0% until release).
+    active_denoise_drags: HashMap<String, Instant>,
+    /// Monotonic max keep-alive deadline for taps ramping back to unity/stereo/dry so the
     /// 5 ms crossfade finishes click-free across all reconciliation paths.
     tap_keepalive_until: HashMap<String, Instant>,
     /// Persisted across tap recreations so a second stall cleanly fails open.
@@ -527,6 +561,7 @@ struct EngineRunner {
     failed_open: HashSet<String>,
     last_vu: HashMap<String, VuReading>,
     last_au_statuses: HashMap<String, Vec<AuSlotStatus>>,
+    last_denoise_live: HashMap<String, bool>,
     devices: Vec<AudioDeviceInfo>,
     /// Fingerprints strictly for non-SoundMix hardware/virtual devices (prevents self-loops).
     device_fingerprints: HashMap<String, DeviceFingerprint>,
@@ -634,11 +669,14 @@ impl EngineRunner {
             pending_default_system_uid,
             taps: HashMap::new(),
             active_balance_drags: HashMap::new(),
+            active_volume_drags: HashMap::new(),
+            active_denoise_drags: HashMap::new(),
             tap_keepalive_until: HashMap::new(),
             stall_rebuilds: HashMap::new(),
             failed_open: HashSet::new(),
             last_vu: HashMap::new(),
             last_au_statuses: HashMap::new(),
+            last_denoise_live: HashMap::new(),
             devices: Vec::new(),
             device_fingerprints: HashMap::new(),
             apps: Vec::new(),
@@ -1055,7 +1093,11 @@ impl EngineRunner {
                     self.publish_snapshot();
                 }
             }
-            EngineCommand::SetAppVolume { app_key, volume } => {
+            EngineCommand::SetAppVolume {
+                app_key,
+                volume,
+                dragging,
+            } => {
                 self.failed_open.remove(&app_key);
                 self.stall_rebuilds.remove(&app_key);
                 self.permission_suspected_denied = false;
@@ -1065,15 +1107,52 @@ impl EngineRunner {
                     rule.sanitize();
                     rule.clone()
                 };
+                let mut eff_vol_opt = None;
+                let mut eff_muted_opt = None;
                 if let Some(entry) = self.taps.get(&app_key) {
                     let (eff_vol, eff_muted) = if entry.verified_sw_route {
                         self.effective_gain_and_mute(&rule_clone, entry.session.output_uid())
                     } else {
-                        (rule_clone.volume, rule_clone.muted)
+                        compose_effective_gain_and_mute(rule_clone.volume, rule_clone.muted, None)
                     };
                     entry.session.set_gain_and_mute(eff_vol, eff_muted);
+                    eff_vol_opt = Some(eff_vol);
+                    eff_muted_opt = Some(eff_muted);
                 }
-                self.mark_config_dirty();
+                if dragging {
+                    // Bounded 15s inactivity expiry keeps the live tap active while sweeping across
+                    // 100% so crossing unity never tears down and recreates the tap mid-drag
+                    // (without erasing any unrelated fade keepalive on the same app).
+                    self.active_volume_drags
+                        .insert(app_key, Instant::now() + Duration::from_secs(15));
+                    self.mark_config_dirty();
+                } else {
+                    self.active_volume_drags.remove(&app_key);
+                    if let (Some(eff_vol), Some(eff_muted)) = (eff_vol_opt, eff_muted_opt)
+                        && !eff_muted
+                        && (eff_vol - 1.0).abs() <= 0.01
+                    {
+                        self.extend_tap_keepalive(&app_key, TAP_FADE_KEEPALIVE);
+                    }
+                    self.save_config_now();
+                }
+                self.reconcile_taps(&HashSet::new());
+                self.publish_snapshot();
+            }
+            EngineCommand::EndAppVolumeDrag { app_key } => {
+                self.active_volume_drags.remove(&app_key);
+                if let Some(entry) = self.taps.get(&app_key) {
+                    let rule = self.config.rule_for(&app_key);
+                    let (eff_vol, eff_muted) = if entry.verified_sw_route {
+                        self.effective_gain_and_mute(&rule, entry.session.output_uid())
+                    } else {
+                        compose_effective_gain_and_mute(rule.volume, rule.muted, None)
+                    };
+                    if !eff_muted && (eff_vol - 1.0).abs() <= 0.01 {
+                        self.extend_tap_keepalive(&app_key, TAP_FADE_KEEPALIVE);
+                    }
+                }
+                self.flush_config();
                 self.reconcile_taps(&HashSet::new());
                 self.publish_snapshot();
             }
@@ -1090,9 +1169,13 @@ impl EngineRunner {
                     let (eff_vol, eff_muted) = if entry.verified_sw_route {
                         self.effective_gain_and_mute(&rule_clone, entry.session.output_uid())
                     } else {
-                        (rule_clone.volume, rule_clone.muted)
+                        compose_effective_gain_and_mute(rule_clone.volume, rule_clone.muted, None)
                     };
                     entry.session.set_gain_and_mute(eff_vol, eff_muted);
+                    if !eff_muted && (eff_vol - 1.0).abs() <= 0.01 {
+                        // Hold tap across unmute ramp back to unity before lazy teardown.
+                        self.extend_tap_keepalive(&app_key, TAP_FADE_KEEPALIVE);
+                    }
                 }
                 self.save_config_now();
                 self.reconcile_taps(&HashSet::new());
@@ -1118,6 +1201,10 @@ impl EngineRunner {
                 let rule = self.config.rule_mut_or_insert(&app_key);
                 rule.ignored = ignored;
                 if ignored {
+                    self.active_balance_drags.remove(&app_key);
+                    self.active_volume_drags.remove(&app_key);
+                    self.active_denoise_drags.remove(&app_key);
+                    self.tap_keepalive_until.remove(&app_key);
                     self.taps.remove(&app_key);
                 }
                 self.save_config_now();
@@ -1166,13 +1253,9 @@ impl EngineRunner {
                 let (bal, m) = (rule.balance, rule.mono_downmix);
                 if let Some(entry) = self.taps.get(&app_key) {
                     entry.session.set_balance_and_mono(bal, m);
-                    if mono {
-                        self.tap_keepalive_until.remove(&app_key);
-                    } else {
-                        // Hold the tap for 80 ms (~16x the 5 ms smoother time constant) across
-                        // all reconciliation paths so the mono-to-stereo crossfade completes.
-                        self.tap_keepalive_until
-                            .insert(app_key.clone(), Instant::now() + Duration::from_millis(80));
+                    if !mono {
+                        // Hold the tap across the mono-to-stereo crossfade before lazy teardown.
+                        self.extend_tap_keepalive(&app_key, TAP_FADE_KEEPALIVE);
                     }
                 }
                 self.save_config_now();
@@ -1247,6 +1330,76 @@ impl EngineRunner {
                 self.reconcile_taps(&HashSet::new());
                 self.publish_snapshot();
             }
+            EngineCommand::SetAppDenoiseEnabled { app_key, enabled } => {
+                self.failed_open.remove(&app_key);
+                self.stall_rebuilds.remove(&app_key);
+                self.permission_suspected_denied = false;
+                let strength = {
+                    let rule = self.config.rule_mut_or_insert(&app_key);
+                    rule.denoise_enabled = enabled;
+                    if enabled && !denoise_strength_is_active(rule.denoise_strength) {
+                        rule.denoise_strength = 1.0;
+                    }
+                    rule.denoise_strength
+                };
+                if !enabled {
+                    self.active_denoise_drags.remove(&app_key);
+                }
+                if let Some(entry) = self.taps.get_mut(&app_key) {
+                    entry.session.set_denoise(enabled, strength);
+                    if !enabled {
+                        // Retain tap across fade-out back to live dry so RT cleanly retires
+                        // `VoiceDenoiser` off-RT (or tears down a denoise-only tap click-free).
+                        self.extend_tap_keepalive(&app_key, TAP_FADE_KEEPALIVE);
+                    }
+                }
+                self.save_config_now();
+                self.reconcile_taps(&HashSet::new());
+                self.publish_snapshot();
+            }
+            EngineCommand::SetAppDenoiseStrength {
+                app_key,
+                strength,
+                dragging,
+            } => {
+                self.failed_open.remove(&app_key);
+                self.stall_rebuilds.remove(&app_key);
+                self.permission_suspected_denied = false;
+                let clean = sanitize_denoise_strength(strength);
+                let enabled = {
+                    let rule = self.config.rule_mut_or_insert(&app_key);
+                    rule.denoise_strength = clean;
+                    rule.denoise_enabled
+                };
+                if let Some(entry) = self.taps.get_mut(&app_key) {
+                    entry.session.set_denoise(enabled, clean);
+                }
+                if dragging {
+                    self.active_denoise_drags
+                        .insert(app_key, Instant::now() + Duration::from_secs(15));
+                    self.mark_config_dirty();
+                } else {
+                    self.active_denoise_drags.remove(&app_key);
+                    if !denoise_strength_is_active(clean) && self.taps.contains_key(&app_key) {
+                        self.extend_tap_keepalive(&app_key, TAP_FADE_KEEPALIVE);
+                    }
+                    self.save_config_now();
+                }
+                self.reconcile_taps(&HashSet::new());
+                self.publish_snapshot();
+            }
+            EngineCommand::EndAppDenoiseDrag { app_key } => {
+                self.active_denoise_drags.remove(&app_key);
+                if self.taps.contains_key(&app_key) {
+                    let rule = self.config.rule_for(&app_key);
+                    if !rule.has_active_denoise() {
+                        self.extend_tap_keepalive(&app_key, TAP_FADE_KEEPALIVE);
+                    }
+                }
+                self.flush_config();
+                self.reconcile_taps(&HashSet::new());
+                self.publish_snapshot();
+            }
             EngineCommand::AddAppAuEffect { app_key, id, name } => {
                 if !id.is_valid_effect() {
                     return;
@@ -1313,12 +1466,9 @@ impl EngineRunner {
                             .session
                             .set_au_slot_enabled_by_id(instance_id, enabled);
                         if !enabled {
-                            // Retain the live tap briefly (~60 ms >> 256-sample fade-out) so
-                            // disabling the sole AU slot crossfades smoothly to dry before teardown.
-                            self.tap_keepalive_until.insert(
-                                app_key.clone(),
-                                Instant::now() + Duration::from_millis(60),
-                            );
+                            // Retain the live tap briefly so disabling the sole AU slot crossfades
+                            // smoothly to dry before teardown.
+                            self.extend_tap_keepalive(&app_key, TAP_FADE_KEEPALIVE);
                         }
                     }
                     self.save_config_now();
@@ -1581,6 +1731,10 @@ impl EngineRunner {
             EngineCommand::ResetApp { app_key } => {
                 self.failed_open.remove(&app_key);
                 self.stall_rebuilds.remove(&app_key);
+                self.active_balance_drags.remove(&app_key);
+                self.active_volume_drags.remove(&app_key);
+                self.active_denoise_drags.remove(&app_key);
+                self.tap_keepalive_until.remove(&app_key);
                 self.config.remove_rules_matching(&app_key);
                 self.taps.remove(&app_key);
                 self.save_config_now();
@@ -1694,6 +1848,11 @@ impl EngineRunner {
                             self.last_au_statuses.insert(key.clone(), statuses);
                             any_change = true;
                         }
+                        let dn_live = entry.session.denoise_live();
+                        if self.last_denoise_live.get(key) != Some(&dn_live) {
+                            self.last_denoise_live.insert(key.clone(), dn_live);
+                            any_change = true;
+                        }
                     }
                     if any_change {
                         self.publish_snapshot();
@@ -1747,17 +1906,34 @@ impl EngineRunner {
         }
     }
 
+    /// Extends a tap's fade-out keep-alive deadline monotonically so concurrent transitions
+    /// (e.g. mono + denoise + unity release) can never shorten each other's fade window.
+    fn extend_tap_keepalive(&mut self, app_key: &str, duration: Duration) {
+        let deadline = Instant::now() + duration;
+        self.tap_keepalive_until
+            .entry(app_key.to_owned())
+            .and_modify(|existing| {
+                if deadline > *existing {
+                    *existing = deadline;
+                }
+            })
+            .or_insert(deadline);
+    }
+
     /// Handles software volume/mute transitions smoothly: when returning to unity (`was_active && !now_active`),
-    /// pushes unity gain and retains currently-tapped streams for 60 ms so `GainSmoother` ramps
+    /// pushes unity gain and retains currently-tapped streams across the fade window so `GainSmoother` ramps
     /// back to `1.0` click-free before releasing software-only taps.
     fn apply_software_volume_transition(&mut self, uid: &str, was_active: bool, now_active: bool) {
         if was_active && !now_active {
             self.push_software_volume_to_live_taps(uid);
-            let deadline = Instant::now() + Duration::from_millis(60);
-            for (app_key, entry) in &self.taps {
-                if entry.verified_sw_route && entry.session.output_uid() == uid {
-                    self.tap_keepalive_until.insert(app_key.clone(), deadline);
-                }
+            let matching: Vec<String> = self
+                .taps
+                .iter()
+                .filter(|(_, entry)| entry.verified_sw_route && entry.session.output_uid() == uid)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for app_key in matching {
+                self.extend_tap_keepalive(&app_key, TAP_FADE_KEEPALIVE);
             }
         } else if was_active == now_active {
             self.push_software_volume_to_live_taps(uid);
@@ -2235,9 +2411,7 @@ impl EngineRunner {
                 uid: group_uid,
                 name: gcfg.name.clone(),
                 configured_member_uids: gcfg.member_uids.clone(),
-                active_member_uids: active
-                    .map(|s| s.active_member_uids().to_vec())
-                    .unwrap_or_default(),
+                active_member_uids: active.map_or_default(|s| s.active_member_uids().to_vec()),
                 offline_member_uids: plan.offline_uids,
                 bt_hfp_degraded_names: plan.bt_hfp_degraded_names,
                 is_active: active.is_some(),
@@ -2462,10 +2636,19 @@ impl EngineRunner {
         self.taps.retain(|k, _| live_app_keys.contains(k.as_str()));
         self.last_vu
             .retain(|k, _| live_app_keys.contains(k.as_str()));
+        self.last_denoise_live
+            .retain(|k, _| live_app_keys.contains(k.as_str()));
         self.active_balance_drags
+            .retain(|k, deadline| live_app_keys.contains(k.as_str()) && *deadline > now);
+        self.active_volume_drags
+            .retain(|k, deadline| live_app_keys.contains(k.as_str()) && *deadline > now);
+        self.active_denoise_drags
             .retain(|k, deadline| live_app_keys.contains(k.as_str()) && *deadline > now);
         self.tap_keepalive_until
             .retain(|k, deadline| live_app_keys.contains(k.as_str()) && *deadline > now);
+        for entry in self.taps.values_mut() {
+            entry.session.reclaim_retired_denoiser();
+        }
 
         for app in &self.apps {
             let rule = self.config.rule_for(&app.app_key);
@@ -2524,11 +2707,12 @@ impl EngineRunner {
                     && self.config.device_software_volume_for(uid).is_active()
             });
 
-            // Never let an AU-only rule fold a multi-output DAW onto a single stereo output without
-            // an explicit SoundMix route.
+            // Never let an AU-only or denoise-only rule fold a multi-output DAW onto a single
+            // stereo output without an explicit SoundMix route.
             let mut tap_rule = rule.clone();
             if is_ambiguous_multi_output && rule.output_uid.is_none() {
                 tap_rule.au_effects.clear();
+                tap_rule.denoise_enabled = false;
             }
 
             let call_bypassed = self.config.auto_bypass_calls && app.is_active_voice_call();
@@ -2538,6 +2722,8 @@ impl EngineRunner {
                 && !call_bypassed
                 && !self.failed_open.contains(&app.app_key)
                 && (self.active_balance_drags.contains_key(&app.app_key)
+                    || self.active_volume_drags.contains_key(&app.app_key)
+                    || self.active_denoise_drags.contains_key(&app.app_key)
                     || self.tap_keepalive_until.contains_key(&app.app_key));
             let want_tap = hold_existing_tap
                 || (!self.failed_open.contains(&app.app_key)
@@ -2558,6 +2744,7 @@ impl EngineRunner {
                     debug!(app = %app.app_key, "Tore down lazy tap (idle / unmodified / bypassed)");
                     self.last_vu.remove(&app.app_key);
                     self.last_au_statuses.remove(&app.app_key);
+                    self.last_denoise_live.remove(&app.app_key);
                 }
                 continue;
             }
@@ -2577,7 +2764,7 @@ impl EngineRunner {
             let (eff_gain, eff_muted) = if verified_sw_route {
                 self.effective_gain_and_mute(&rule, target_uid)
             } else {
-                (rule.volume, rule.muted)
+                compose_effective_gain_and_mute(rule.volume, rule.muted, None)
             };
             let (eff_eq_enabled, eff_eq_bands) = self.effective_eq_for_output(&rule, target_uid);
             let au_specs: Vec<AuSlotSpec> = tap_rule
@@ -2621,7 +2808,8 @@ impl EngineRunner {
                 let was_existing_tap = self.taps.remove(&app.app_key).is_some();
                 let ramp_gain_from_unity = app.is_playing_output
                     && !was_existing_tap
-                    && (eff_muted || (eff_gain - 1.0).abs() > 0.01);
+                    && (eff_muted || (eff_gain - 1.0).abs() > 0.005);
+                let init_denoise = tap_rule.has_active_denoise();
                 match ProcessTapSession::start_with_dsp_and_au(
                     app.app_key.clone(),
                     app.process_obj_ids.clone(),
@@ -2638,6 +2826,9 @@ impl EngineRunner {
                             && !was_existing_tap,
                         eq_enabled: eff_eq_enabled,
                         eq_bands_db: eff_eq_bands,
+                        denoise_enabled: init_denoise,
+                        denoise_strength: tap_rule.denoise_strength,
+                        ramp_denoise_from_dry: init_denoise && app.is_playing_output,
                         au_effects: au_specs,
                     },
                     prebuilt_au,
@@ -2667,6 +2858,10 @@ impl EngineRunner {
                     .session
                     .set_balance_and_mono(rule.balance, rule.mono_downmix);
                 entry.session.set_eq(eff_eq_enabled, &eff_eq_bands);
+                // Hot-installs or updates Voice Denoise lock-free without tearing down the tap.
+                entry
+                    .session
+                    .set_denoise(tap_rule.denoise_enabled, tap_rule.denoise_strength);
                 for slot in &rule.au_effects {
                     entry
                         .session
@@ -2726,10 +2921,16 @@ impl EngineRunner {
         let mut au_status_changed = false;
 
         for (app_key, entry) in &mut self.taps {
+            entry.session.reclaim_retired_denoiser();
             let (hb, zeros, unsupported, saw_nonzero) = entry.session.watchdog_counters();
             let statuses = entry.session.au_slot_statuses();
             if self.last_au_statuses.get(app_key) != Some(&statuses) {
                 self.last_au_statuses.insert(app_key.clone(), statuses);
+                au_status_changed = true;
+            }
+            let dn_live = entry.session.denoise_live();
+            if self.last_denoise_live.get(app_key) != Some(&dn_live) {
+                self.last_denoise_live.insert(app_key.clone(), dn_live);
                 au_status_changed = true;
             }
             // Positive raw-input evidence is valid regardless of effective mute/gain.
@@ -2756,10 +2957,11 @@ impl EngineRunner {
                 continue;
             }
 
-            if is_playing && !eff_muted && eff_gain > 0.05 {
+            let protect_attenuation = sw_volume_active || rule.volume < 0.995 || rule.muted;
+            if is_playing && !eff_muted && eff_gain > 0.002 {
                 active_audible_taps += 1;
                 if zeros >= ZERO_BUFFERS_TCC_THRESHOLD {
-                    sustained_zero_taps.push((app_key.clone(), sw_volume_active));
+                    sustained_zero_taps.push((app_key.clone(), protect_attenuation));
                 }
             }
 
@@ -2962,6 +3164,12 @@ impl EngineRunner {
         self.last_call_unduck_active = call_unduck_active;
 
         let tapped_keys: HashSet<&str> = self.taps.keys().map(String::as_str).collect();
+        let denoise_live_keys: HashSet<&str> = self
+            .taps
+            .iter()
+            .filter(|(_, entry)| entry.session.denoise_live())
+            .map(|(k, _)| k.as_str())
+            .collect();
         let au_statuses: HashMap<&str, Vec<AuSlotStatus>> = self
             .taps
             .iter()
@@ -2972,6 +3180,7 @@ impl EngineRunner {
             &self.config,
             &self.running_bundle_ids,
             &tapped_keys,
+            &denoise_live_keys,
             &self.failed_open,
             &self.last_vu,
             &au_statuses,
@@ -3011,11 +3220,13 @@ impl EngineRunner {
 
 /// Pure function that merges live Core Audio apps with synthesized rows for user-pinned favorites
 /// (preserving running state via `running_bundle_ids`) and sorts pinned -> active -> alphabetical.
+#[allow(clippy::too_many_arguments)]
 fn merge_and_sort_app_rows(
     live_apps: &[AudioAppInfo],
     config: &SoundMixConfig,
     running_bundle_ids: &HashSet<String>,
     tapped_keys: &HashSet<&str>,
+    denoise_live_keys: &HashSet<&str>,
     failed_open: &HashSet<String>,
     last_vu: &HashMap<String, VuReading>,
     au_statuses: &HashMap<&str, Vec<AuSlotStatus>>,
@@ -3027,6 +3238,7 @@ fn merge_and_sort_app_rows(
             live_canonical.insert(canonical_app_key(&info.app_key));
             let rule = config.rule_for(&info.app_key);
             let is_tapped = tapped_keys.contains(info.app_key.as_str());
+            let denoise_live = denoise_live_keys.contains(info.app_key.as_str());
             let bypassed_for_call = config.auto_bypass_calls && info.is_active_voice_call();
             let is_failed_open = failed_open.contains(&info.app_key);
             let pinned_meta = config
@@ -3051,6 +3263,7 @@ fn merge_and_sort_app_rows(
                 info: merged_info,
                 rule,
                 is_tapped,
+                denoise_live,
                 bypassed_for_call,
                 failed_open: is_failed_open,
                 is_pinned,
@@ -3088,6 +3301,7 @@ fn merge_and_sort_app_rows(
             },
             rule,
             is_tapped: false,
+            denoise_live: false,
             bypassed_for_call: false,
             failed_open: false,
             is_pinned: true,
@@ -3181,6 +3395,7 @@ mod tests {
             &running,
             &HashSet::new(),
             &HashSet::new(),
+            &HashSet::new(),
             &HashMap::new(),
             &HashMap::new(),
         );
@@ -3228,6 +3443,7 @@ mod tests {
         let rows = merge_and_sort_app_rows(
             &[live_safari],
             &cfg,
+            &HashSet::new(),
             &HashSet::new(),
             &HashSet::new(),
             &HashSet::new(),

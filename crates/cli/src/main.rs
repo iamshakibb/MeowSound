@@ -9,7 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use sound_mix_dsp::{EQ_BAND_COUNT, EQ_PRESETS};
+use sound_mix_dsp::{EQ_BAND_COUNT, EQ_PRESETS, slider_to_linear_gain};
 use sound_mix_engine::{SoundMixConfig, app_keys_match, canonical_app_key};
 use sound_mix_hal::{
     AudioDeviceInfo, CallDuckingGuard, DeviceKind, GROUP_UID_PREFIX, OutputGroupSession,
@@ -44,7 +44,7 @@ Modern subcommands:
   presets            list built-in and custom 10-band EQ presets
   effects [--json]   list installed macOS Audio Unit effects (aufx / aumf)
   doctor             check HAL plugins (ARK.driver), running arkaudiod, sample rates
-  tap-test <app> [--volume 0.5] [--preset <id>] [--output <name|uid>] [--seconds 5] [--unduck]
+  tap-test <app> [--volume 0.5] [--preset <id>] [--denoise] [--output <name|uid>] [--seconds 5] [--unduck]
                      run a live Process Tap smoke test (restores direct audio on exit)
   group-test <dev1> [dev2...] [--seconds 3]
                      create a temporary stacked Multi-Device Output Group and destroy it cleanly
@@ -509,7 +509,7 @@ fn cmd_group_test(args: &[String]) -> Result<()> {
 fn cmd_tap_test(args: &[String]) -> Result<()> {
     let Some(app_query) = args.first() else {
         bail!(
-            "usage: sound-mix tap-test <app-name-or-bundle-id> [--volume 0.5] [--preset <id>] [--output <name|uid>] [--seconds 5] [--unduck]"
+            "usage: sound-mix tap-test <app-name-or-bundle-id> [--volume 0.5] [--preset <id>] [--denoise] [--output <name|uid>] [--seconds 5] [--unduck]"
         );
     };
     let mut volume = 0.5_f32;
@@ -517,12 +517,16 @@ fn cmd_tap_test(args: &[String]) -> Result<()> {
     let mut output_query: Option<String> = None;
     let mut seconds = 5_u64;
     let mut unduck = false;
+    let mut denoise = false;
 
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--volume" if i + 1 < args.len() => {
                 volume = args[i + 1].parse().context("invalid --volume")?;
+                if !volume.is_finite() || !(0.0..=2.0).contains(&volume) {
+                    bail!("--volume must be a finite number in 0.0..=2.0 (got {volume})");
+                }
                 i += 2;
             }
             "--preset" if i + 1 < args.len() => {
@@ -539,6 +543,10 @@ fn cmd_tap_test(args: &[String]) -> Result<()> {
             }
             "--unduck" => {
                 unduck = true;
+                i += 1;
+            }
+            "--denoise" => {
+                denoise = true;
                 i += 1;
             }
             other => bail!("unknown tap-test flag: {other}"),
@@ -607,14 +615,17 @@ fn cmd_tap_test(args: &[String]) -> Result<()> {
         duck_guard.sync_output_devices(&out_ids);
     }
 
+    let linear_gain = slider_to_linear_gain(volume);
     println!(
-        "Tapping '{}' ({:?}) -> output '{}' (hw={:?}) at {:.0}% eq={} for {}s (unduck={})...",
+        "Tapping '{}' ({:?}) -> output '{}' (hw={:?}) at {:.0}% (gain={:.3}) eq={} denoise={} for {}s (unduck={})...",
         app.display_name,
         app.process_obj_ids,
         target_uid,
         hw_output_uids,
         volume * 100.0,
+        linear_gain,
         preset_id.as_deref().unwrap_or("off"),
+        denoise,
         seconds,
         unduck
     );
@@ -624,9 +635,11 @@ fn cmd_tap_test(args: &[String]) -> Result<()> {
         target_uid,
         hw_output_uids,
         &TapInitialDsp {
-            gain: volume,
+            gain: linear_gain,
             eq_enabled,
             eq_bands_db: eq_bands,
+            denoise_enabled: denoise,
+            denoise_strength: 1.0,
             ..Default::default()
         },
     )?;

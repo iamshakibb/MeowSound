@@ -11,6 +11,43 @@ pub const MIN_BALANCE: f32 = -1.0;
 /// Maximum stereo balance (full Right).
 pub const MAX_BALANCE: f32 = 1.0;
 
+/// Converts a user-facing slider position (`0.0..=1.0` attenuation, `1.0..=2.0` boost) into
+/// linear PCM amplitude gain using a perceptual quadratic taper below unity.
+///
+/// Human loudness perception is logarithmic: raw linear amplitude makes `50%` sound barely
+/// quieter (`-6 dB`) and drops abruptly near `0%`. Squaring `0.0..=1.0` maps `75% -> -5 dB`,
+/// `50% -> -12 dB` (~half perceived loudness), `25% -> -24 dB`, `10% -> -40 dB`, and exact
+/// `0.0` at `0%` / `1.0` at `100%`, while continuing smoothly into `1.0..=2.0` (`+6 dB`) boost.
+#[inline]
+#[must_use]
+pub fn slider_to_linear_gain(slider: f32) -> f32 {
+    if !slider.is_finite() {
+        return 1.0;
+    }
+    let clamped = slider.clamp(MIN_GAIN, MAX_BOOST_GAIN);
+    if clamped <= 1.0 {
+        clamped * clamped
+    } else {
+        clamped
+    }
+}
+
+/// Inverse of [`slider_to_linear_gain`], mapping linear amplitude gain (`0.0..=2.0`) back to
+/// the user-facing slider position.
+#[inline]
+#[must_use]
+pub fn linear_gain_to_slider(linear: f32) -> f32 {
+    if !linear.is_finite() {
+        return 1.0;
+    }
+    let clamped = linear.clamp(MIN_GAIN, MAX_BOOST_GAIN);
+    if clamped <= 1.0 {
+        clamped.sqrt()
+    } else {
+        clamped
+    }
+}
+
 /// Sanitizes a stereo balance value into `[-1.0, 1.0]`, mapping non-finite inputs to `0.0` (center).
 #[inline]
 #[must_use]
@@ -288,6 +325,36 @@ mod tests {
         assert_eq!(balance_gains(-1.0), (1.0, 0.0));
         assert_eq!(balance_gains(1.0), (0.0, 1.0));
         assert_eq!(balance_gains(0.5), (0.5, 1.0));
+    }
+
+    #[test]
+    fn perceptual_volume_curve_is_monotonic_continuous_and_matches_expected_db() {
+        assert_eq!(slider_to_linear_gain(0.0), 0.0);
+        assert_eq!(slider_to_linear_gain(-0.5), 0.0);
+        assert_eq!(slider_to_linear_gain(1.0), 1.0);
+        assert_eq!(slider_to_linear_gain(2.0), 2.0);
+        assert_eq!(slider_to_linear_gain(f32::NAN), 1.0);
+
+        // 50% slider -> 0.25 amplitude (-12.04 dB, ~half perceived loudness).
+        let g50 = slider_to_linear_gain(0.5);
+        assert!((g50 - 0.25).abs() < 1e-6);
+        let db50 = 20.0 * g50.log10();
+        assert!((db50 - (-12.0412)).abs() < 0.05);
+
+        // 25% slider -> -24 dB; 10% slider -> -40 dB (audible & controllable, not abrupt).
+        assert!((slider_to_linear_gain(0.25) - 0.0625).abs() < 1e-6);
+        assert!((slider_to_linear_gain(0.10) - 0.01).abs() < 1e-6);
+
+        // Smooth continuity across 100% boundary and round-trip invertibility.
+        let mut prev = -1.0_f32;
+        for step in 0..=200 {
+            let s = (step as f32) / 100.0;
+            let lin = slider_to_linear_gain(s);
+            assert!(lin >= prev, "non-monotonic at slider={s}");
+            prev = lin;
+            let rt = linear_gain_to_slider(lin);
+            assert!((rt - s).abs() < 1e-5, "round-trip failed at {s}: {rt}");
+        }
     }
 
     #[test]

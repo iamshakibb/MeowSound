@@ -43,8 +43,9 @@ fn allocate_monotonic_au_id(used: &HashSet<u64>) -> u64 {
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use sound_mix_dsp::{
-    EQ_BAND_COUNT, MAX_BOOST_GAIN, MIN_GAIN, eq_bands_are_active, find_eq_preset, sanitize_balance,
-    sanitize_eq_bands,
+    EQ_BAND_COUNT, MAX_BOOST_GAIN, MIN_GAIN, denoise_strength_is_active, eq_bands_are_active,
+    find_eq_preset, sanitize_balance, sanitize_denoise_strength, sanitize_eq_bands,
+    slider_to_linear_gain,
 };
 use sound_mix_hal::{AuComponentId, MAX_AU_SLOTS};
 use tracing::warn;
@@ -144,6 +145,12 @@ pub struct AppRule {
     pub eq_preset: Option<String>,
     #[serde(default = "default_eq_bands")]
     pub eq_bands_db: [f32; EQ_BAND_COUNT],
+    /// Per-app neural output noise cancellation (RNNoise — removes fan, wind, and room hiss).
+    #[serde(default)]
+    pub denoise_enabled: bool,
+    /// Noise cancellation wet/dry strength in `[0.0, 1.0]` (`1.0` = 100% full suppression).
+    #[serde(default = "default_denoise_strength")]
+    pub denoise_strength: f32,
     /// Ordered Audio Unit (`aufx` / `aumf`) effects hosted for this app.
     #[serde(default)]
     pub au_effects: Vec<AuEffectSlot>,
@@ -389,6 +396,10 @@ fn default_volume() -> f32 {
     1.0
 }
 
+fn default_denoise_strength() -> f32 {
+    1.0
+}
+
 fn default_true() -> bool {
     true
 }
@@ -409,6 +420,8 @@ impl Default for AppRule {
             eq_enabled: false,
             eq_preset: None,
             eq_bands_db: [0.0; EQ_BAND_COUNT],
+            denoise_enabled: false,
+            denoise_strength: 1.0,
             au_effects: Vec::new(),
         }
     }
@@ -422,6 +435,7 @@ impl AppRule {
         self.volume = self.volume.clamp(MIN_GAIN, MAX_BOOST_GAIN);
         self.balance = sanitize_balance(self.balance);
         sanitize_eq_bands(&mut self.eq_bands_db);
+        self.denoise_strength = sanitize_denoise_strength(self.denoise_strength);
         self.au_effects.retain(|slot| slot.id.is_valid_effect());
         for slot in &mut self.au_effects {
             slot.sanitize();
@@ -463,6 +477,22 @@ impl AppRule {
     }
 
     #[must_use]
+    pub fn has_active_denoise(&self) -> bool {
+        self.denoise_enabled && denoise_strength_is_active(self.denoise_strength)
+    }
+
+    /// True when any saved setting differs from default (used for UI Reset button visibility,
+    /// including disabled AU slots or Voice Denoise toggled on at 0% strength).
+    #[must_use]
+    pub fn has_any_customization(&self) -> bool {
+        self.is_modified()
+            || self.denoise_enabled
+            || (self.denoise_strength - 1.0).abs() > 0.005
+            || self.eq_enabled
+            || !self.au_effects.is_empty()
+    }
+
+    #[must_use]
     pub fn is_modified(&self) -> bool {
         self.muted
             || (self.volume - 1.0).abs() > 0.005
@@ -470,6 +500,7 @@ impl AppRule {
             || self.mono_downmix
             || self.output_uid.is_some()
             || self.has_active_eq()
+            || self.has_active_denoise()
             || self.has_active_au_effects()
     }
 }
@@ -1359,28 +1390,27 @@ pub struct TapDecisionInput<'a> {
     pub target_device_has_active_sw_volume: bool,
 }
 
-/// Pure composition of per-app volume/mute with optional device-level software volume/mute
-/// (for HDMI monitors, fixed-output USB DACs, and SoundMix Output Groups).
+/// Pure composition of per-app slider volume/mute with optional device-level software volume/mute
+/// (for HDMI monitors, fixed-output USB DACs, and SoundMix Output Groups), converting slider
+/// positions (`0.0..=2.0` / `0.0..=1.0`) through the perceptual loudness taper (`slider_to_linear_gain`)
+/// into linear PCM amplitude gain.
 #[must_use]
 pub fn compose_effective_gain_and_mute(
     app_volume: f32,
     app_muted: bool,
     sw: Option<DeviceSoftwareVolume>,
 ) -> (f32, bool) {
-    let base_vol = if app_volume.is_finite() {
-        app_volume.clamp(MIN_GAIN, MAX_BOOST_GAIN)
-    } else {
-        1.0
-    };
+    let base_gain = slider_to_linear_gain(app_volume);
     match sw {
         Some(mut dev_sw) => {
             dev_sw.sanitize();
+            let dev_gain = slider_to_linear_gain(dev_sw.volume);
             (
-                (base_vol * dev_sw.volume).clamp(MIN_GAIN, MAX_BOOST_GAIN),
+                (base_gain * dev_gain).clamp(MIN_GAIN, MAX_BOOST_GAIN),
                 app_muted || dev_sw.muted,
             )
         }
-        None => (base_vol, app_muted),
+        None => (base_gain, app_muted),
     }
 }
 
@@ -1519,7 +1549,8 @@ mod tests {
             target_device_has_active_sw_volume: true,
         }));
 
-        // Pure software-volume gain & mute composition (boost clamp + mute OR).
+        // Pure software-volume perceptual gain & mute composition (quadratic taper + boost + mute OR).
+        // 150% boost (1.5x) * 50% sw (-12 dB = 0.25x) = 0.375x linear.
         let (g1, m1) = compose_effective_gain_and_mute(
             1.5,
             false,
@@ -1528,7 +1559,8 @@ mod tests {
                 muted: false,
             }),
         );
-        assert!((g1 - 0.75).abs() < 1e-6 && !m1);
+        assert!((g1 - 0.375).abs() < 1e-6 && !m1);
+        // 80% app (0.64x) * 50% sw (0.25x) = 0.16x linear, muted by device.
         let (g2, m2) = compose_effective_gain_and_mute(
             0.8,
             false,
@@ -1537,9 +1569,47 @@ mod tests {
                 muted: true,
             }),
         );
-        assert!((g2 - 0.4).abs() < 1e-6 && m2);
+        assert!((g2 - 0.16).abs() < 1e-6 && m2);
         let (g3, m3) = compose_effective_gain_and_mute(2.0, true, None);
         assert!((g3 - 2.0).abs() < 1e-6 && m3);
+
+        // Voice Denoise activates lazily when playing (and stays off when strength == 0%).
+        let denoise_active = AppRule {
+            denoise_enabled: true,
+            denoise_strength: 0.85,
+            ..Default::default()
+        };
+        assert!(denoise_active.has_active_denoise());
+        assert!(denoise_active.is_modified());
+        assert!(should_tap_app(TapDecisionInput {
+            rule: &denoise_active,
+            is_user_app: true,
+            is_playing_output: true,
+            is_active_voice_call: false,
+            any_active_call_on_mac: false,
+            keep_volume_during_calls: false,
+            auto_bypass_calls: false,
+            target_device_has_active_eq: false,
+            target_device_has_active_sw_volume: false,
+        }));
+        assert!(!should_tap_app(TapDecisionInput {
+            rule: &denoise_active,
+            is_user_app: true,
+            is_playing_output: false,
+            is_active_voice_call: false,
+            any_active_call_on_mac: false,
+            keep_volume_during_calls: false,
+            auto_bypass_calls: false,
+            target_device_has_active_eq: false,
+            target_device_has_active_sw_volume: false,
+        }));
+        let denoise_zero = AppRule {
+            denoise_enabled: true,
+            denoise_strength: 0.0,
+            ..Default::default()
+        };
+        assert!(!denoise_zero.has_active_denoise());
+        assert!(!denoise_zero.is_modified());
 
         // Enabled AU effect on app activates lazily when playing; bypassed AU does NOT tap.
         let au_active = AppRule {
@@ -1977,6 +2047,8 @@ ignored = false
                 eq_enabled: true,
                 eq_preset: Some("bass_boost".into()),
                 eq_bands_db: [5.5, 4.5, 3.0, 1.5, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0],
+                denoise_enabled: true,
+                denoise_strength: 0.85,
                 au_effects: vec![AuEffectSlot {
                     instance_id: 1,
                     id: AuComponentId {

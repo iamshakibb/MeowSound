@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/rnnoise",
     "crates/dsp",
     "crates/audio-hal",
     "crates/engine",
@@ -94,6 +95,9 @@ gpui-pre-platform = { opt-level = 3 }
 rustybuzz = { opt-level = 3 }
 taffy = { opt-level = 3 }
 ttf-parser = { opt-level = 3 }
+sound-mix-rnnoise = { opt-level = 3 }
+realfft = { opt-level = 3 }
+rustfft = { opt-level = 3 }
 
 [profile.release]
 lto = "thin"
