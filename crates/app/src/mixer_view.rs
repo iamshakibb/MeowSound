@@ -5137,9 +5137,10 @@ fn format_eq_db(db: f32) -> String {
 
 /// Determines whether an `AppMixerRow` should appear in the `APPLICATIONS` list.
 ///
-/// By default (`show_inactive == false`), only actively outputting/capturing audio apps,
-/// user-pinned favorites, actively tapped apps, and any app currently being edited are shown
-/// (matching SoundSource's focused Applications list).
+/// By default (`show_inactive == false`), only apps actively producing sustained output audio
+/// (or active voice calls), user-pinned favorites, actively tapped apps, and any app currently
+/// being edited are shown. Mic-only apps (e.g. dictation tools holding the mic without output)
+/// and brief `< 2s` notification dings stay hidden unless pinned, tapped, or `show_inactive` is enabled.
 fn should_show_app_row(
     row: &AppMixerRow,
     show_inactive: bool,
@@ -5153,8 +5154,9 @@ fn should_show_app_row(
     if !allowed_kind {
         return false;
     }
-    let is_active_audio = row.info.is_playing_output || row.info.is_capturing_input;
-    is_active_audio || show_inactive
+    let is_active_output =
+        row.output_sustained || (row.info.is_playing_output && row.info.is_system_call_daemon);
+    is_active_output || show_inactive
 }
 
 /// Formats a stereo balance slider percentage (`-100..=+100`) as a compact label.
@@ -5268,52 +5270,68 @@ mod tests {
     }
 
     #[test]
-    fn active_only_filtering_hides_silent_apps_unless_pinned_or_enabled() {
+    fn active_only_filtering_hides_silent_mic_only_and_brief_ding_apps_unless_pinned_or_enabled() {
         use sound_mix_dsp::VuReading;
         use sound_mix_engine::AppRule;
         use sound_mix_hal::AudioAppInfo;
 
-        let make_row =
-            |playing: bool, capturing: bool, pinned: bool, tapped: bool, user: bool| AppMixerRow {
-                info: AudioAppInfo {
-                    app_key: "com.example.app".into(),
-                    display_name: "Example".into(),
-                    bundle_id: Some("com.example.app".into()),
-                    bundle_path: None,
-                    root_pid: 1,
-                    pids: vec![1],
-                    process_obj_ids: vec![10],
-                    output_device_ids: Vec::new(),
-                    output_devices_complete: false,
-                    is_playing_output: playing,
-                    is_capturing_input: capturing,
-                    is_user_app: user,
-                    is_system_call_daemon: false,
-                },
-                rule: AppRule::default(),
-                is_tapped: tapped,
-                denoise_live: false,
-                bypassed_for_call: false,
-                failed_open: false,
-                route_fallback: false,
-                is_pinned: pinned,
-                is_live: true,
-                is_running: true,
-                vu: VuReading::default(),
-                au_slot_statuses: Vec::new(),
-            };
+        let make_row = |playing: bool,
+                        sustained: bool,
+                        capturing: bool,
+                        pinned: bool,
+                        tapped: bool,
+                        user: bool| AppMixerRow {
+            info: AudioAppInfo {
+                app_key: "com.example.app".into(),
+                display_name: "Example".into(),
+                bundle_id: Some("com.example.app".into()),
+                bundle_path: None,
+                root_pid: 1,
+                pids: vec![1],
+                process_obj_ids: vec![10],
+                output_device_ids: Vec::new(),
+                output_devices_complete: false,
+                is_playing_output: playing,
+                is_capturing_input: capturing,
+                is_user_app: user,
+                is_system_call_daemon: false,
+            },
+            rule: AppRule::default(),
+            is_tapped: tapped,
+            denoise_live: false,
+            bypassed_for_call: false,
+            failed_open: false,
+            route_fallback: false,
+            output_sustained: sustained,
+            is_pinned: pinned,
+            is_live: true,
+            is_running: true,
+            vu: VuReading::default(),
+            au_slot_statuses: Vec::new(),
+        };
 
-        let silent = make_row(false, false, false, false, true);
-        let playing = make_row(true, false, false, false, true);
-        let mic_active = make_row(false, true, false, false, true);
-        let pinned_silent = make_row(false, false, true, false, true);
-        let tapped_daemon = make_row(false, false, false, true, false);
+        let silent = make_row(false, false, false, false, false, true);
+        let brief_ding = make_row(true, false, false, false, false, true);
+        let mic_brief_chime = make_row(true, false, true, false, false, true);
+        let sustained_playing = make_row(true, true, false, false, false, true);
+        let sustained_call = make_row(true, true, true, false, false, true);
+        let mic_only = make_row(false, false, true, false, false, true);
+        let pinned_mic_only = make_row(false, false, true, true, false, true);
+        let pinned_silent = make_row(false, false, false, true, false, true);
+        let tapped_daemon = make_row(false, false, false, false, true, false);
 
         assert!(!should_show_app_row(&silent, false, false, false));
         assert!(should_show_app_row(&silent, true, false, false));
         assert!(should_show_app_row(&silent, false, false, true));
-        assert!(should_show_app_row(&playing, false, false, false));
-        assert!(should_show_app_row(&mic_active, false, false, false));
+        assert!(!should_show_app_row(&brief_ding, false, false, false));
+        assert!(should_show_app_row(&brief_ding, true, false, false));
+        // Dictation app holding mic + playing a short start/stop chime must stay debounced!
+        assert!(!should_show_app_row(&mic_brief_chime, false, false, false));
+        assert!(should_show_app_row(&sustained_playing, false, false, false));
+        assert!(should_show_app_row(&sustained_call, false, false, false));
+        assert!(!should_show_app_row(&mic_only, false, false, false));
+        assert!(should_show_app_row(&mic_only, true, false, false));
+        assert!(should_show_app_row(&pinned_mic_only, false, false, false));
         assert!(should_show_app_row(&pinned_silent, false, false, false));
         assert!(should_show_app_row(&tapped_daemon, false, false, false));
     }

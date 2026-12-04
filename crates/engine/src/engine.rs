@@ -45,6 +45,10 @@ const TAP_FADE_KEEPALIVE: Duration = Duration::from_millis(100);
 /// seeks, buffer gaps, or tab switches from tearing down and recreating their tap mid-playback.
 const TAP_IDLE_GRACE: Duration = Duration::from_secs(3);
 
+/// Minimum continuous output duration before an unpinned, untapped, non-call app appears in the
+/// Applications mixer, filtering out brief notification dings (e.g. Electron/chat alerts).
+const ACTIVE_OUTPUT_DEBOUNCE: Duration = Duration::from_secs(2);
+
 /// Combined UI/CLI row for one application.
 #[derive(Debug, Clone)]
 pub struct AppMixerRow {
@@ -58,6 +62,10 @@ pub struct AppMixerRow {
     /// True when the app has an explicit saved `rule.output_uid` whose backing hardware/group
     /// is currently offline, so SoundMix is falling back to the system default output.
     pub route_fallback: bool,
+    /// True when the app is actively playing output audio AND has sustained output past
+    /// `ACTIVE_OUTPUT_DEBOUNCE` (or was already playing when SoundMix started), filtering out
+    /// fleeting notification sounds for unpinned apps.
+    pub output_sustained: bool,
     /// True when the user starred/pinned this app so it stays in the Applications list.
     pub is_pinned: bool,
     /// True when the app is currently live in Core Audio (`false` for synthesized pinned rows).
@@ -577,6 +585,15 @@ struct EngineRunner {
     /// App keys observed with `is_playing_output == true` on the previous reconcile pass
     /// (drives exact idle-grace onset and automatic fail-open recovery on fresh playback start).
     prev_playing_apps: HashSet<String>,
+    /// Per-app maturity deadline (`start + ACTIVE_OUTPUT_DEBOUNCE`, or immediate on startup) for
+    /// promoting newly playing unpinned apps into the Applications list.
+    output_visible_at: HashMap<String, Instant>,
+    /// App keys currently playing output that have crossed their `output_visible_at` maturity.
+    sustained_output_keys: HashSet<String>,
+    /// Short grace window (`TAP_IDLE_GRACE`) remembering recently sustained apps that briefly
+    /// paused/seeked so resuming playback within 3s shows them immediately without re-debouncing.
+    recently_sustained_until: HashMap<String, Instant>,
+    has_initialized_output_visibility: bool,
     /// Previous system default output UID observed by `reconcile_taps` (independent of
     /// `prev_default_output_uid` used by priority auto-switch).
     prev_reconcile_default_output_uid: Option<String>,
@@ -698,6 +715,10 @@ impl EngineRunner {
             tap_keepalive_until: HashMap::new(),
             idle_grace_until: HashMap::new(),
             prev_playing_apps: HashSet::new(),
+            output_visible_at: HashMap::new(),
+            sustained_output_keys: HashSet::new(),
+            recently_sustained_until: HashMap::new(),
+            has_initialized_output_visibility: false,
             prev_reconcile_default_output_uid: None,
             stall_rebuilds: HashMap::new(),
             failed_open: HashSet::new(),
@@ -767,6 +788,18 @@ impl EngineRunner {
             } else {
                 crossbeam_channel::never()
             };
+            let now_loop = Instant::now();
+            let next_visibility_deadline = self
+                .output_visible_at
+                .values()
+                .copied()
+                .filter(|&d| d > now_loop)
+                .min();
+            let visibility_rx = if let Some(deadline) = next_visibility_deadline {
+                crossbeam_channel::after(deadline.saturating_duration_since(now_loop))
+            } else {
+                crossbeam_channel::never()
+            };
 
             let hal_rx = self.hal_rx.clone();
             select! {
@@ -798,6 +831,13 @@ impl EngineRunner {
                 recv(keepalive_rx) -> _ => {
                     if self.reconcile_taps(&HashSet::new()) {
                         self.publish_snapshot();
+                    }
+                }
+                recv(visibility_rx) -> _ => {
+                    if pending_hal_reconcile.is_none() {
+                        // Reconcile fresh from Core Audio so a ding that just ended never flashes
+                        // in from stale cached `self.apps` state.
+                        self.reconcile_all(false);
                     }
                 }
                 recv(watchdog_tick) -> _ => {
@@ -2590,6 +2630,24 @@ impl EngineRunner {
         false
     }
 
+    /// Updates per-app sustained-output visibility deadlines (`ACTIVE_OUTPUT_DEBOUNCE`) so brief
+    /// notification dings do not flash unpinned apps into the mixer, while apps already playing on
+    /// launch appear immediately. Returns `true` if `sustained_output_keys` changed.
+    fn sync_output_visibility(&mut self, now: Instant, apps_listed: bool) -> bool {
+        let initial = !self.has_initialized_output_visibility;
+        if apps_listed {
+            self.has_initialized_output_visibility = true;
+        }
+        update_output_visibility(
+            &self.apps,
+            now,
+            initial,
+            &mut self.output_visible_at,
+            &mut self.sustained_output_keys,
+            &mut self.recently_sustained_until,
+        )
+    }
+
     fn reconcile_all(&mut self, force_publish: bool) {
         let (devices_changed, changed_hw_uids) = self.refresh_devices_and_diff();
         let groups_changed = self.reconcile_groups(&changed_hw_uids);
@@ -2600,7 +2658,9 @@ impl EngineRunner {
         let auto_switched = prio_switched || fallback_switched;
 
         let mut apps_changed = false;
+        let mut apps_listed = false;
         if let Ok(apps) = list_audio_apps() {
+            apps_listed = true;
             let live_keys: HashSet<&str> = apps.iter().map(|a| a.app_key.as_str()).collect();
             self.failed_open.retain(|k| live_keys.contains(k.as_str()));
             self.stall_rebuilds
@@ -2608,6 +2668,7 @@ impl EngineRunner {
             apps_changed = apps != self.apps;
             self.apps = apps;
         }
+        let visibility_changed = self.sync_output_visibility(Instant::now(), apps_listed);
         let running_changed = self.refresh_running_and_backfill_pins();
 
         let output_ids = self.live_output_device_ids();
@@ -2622,6 +2683,7 @@ impl EngineRunner {
             || groups_changed
             || auto_switched
             || apps_changed
+            || visibility_changed
             || running_changed
             || taps_changed
             || hw_changed
@@ -3098,7 +3160,9 @@ impl EngineRunner {
             .map(|d| d.uid.clone())
             .collect();
         let mut apps_changed = false;
+        let mut apps_listed = false;
         if let Ok(apps) = list_audio_apps() {
+            apps_listed = true;
             let live_keys: HashSet<&str> = apps.iter().map(|a| a.app_key.as_str()).collect();
             self.failed_open.retain(|k| live_keys.contains(k.as_str()));
             self.stall_rebuilds
@@ -3106,6 +3170,7 @@ impl EngineRunner {
             apps_changed = apps != self.apps;
             self.apps = apps;
         }
+        let visibility_changed = self.sync_output_visibility(Instant::now(), apps_listed);
         let running_changed = self.refresh_running_and_backfill_pins();
 
         let output_ids = self.live_output_device_ids();
@@ -3207,6 +3272,7 @@ impl EngineRunner {
             || groups_changed
             || auto_switched
             || apps_changed
+            || visibility_changed
             || running_changed
             || au_status_changed;
         if !self.ever_heard_nonzero_audio
@@ -3412,6 +3478,7 @@ impl EngineRunner {
             &denoise_live_keys,
             &self.failed_open,
             &live_route_uids,
+            &self.sustained_output_keys,
             &self.last_vu,
             &au_statuses,
         );
@@ -3459,6 +3526,7 @@ fn merge_and_sort_app_rows(
     denoise_live_keys: &HashSet<&str>,
     failed_open: &HashSet<String>,
     live_route_uids: &HashSet<&str>,
+    sustained_output_keys: &HashSet<String>,
     last_vu: &HashMap<String, VuReading>,
     au_statuses: &HashMap<&str, Vec<AuSlotStatus>>,
 ) -> Vec<AppMixerRow> {
@@ -3472,6 +3540,8 @@ fn merge_and_sort_app_rows(
                 .output_uid
                 .as_deref()
                 .is_some_and(|uid| !live_route_uids.contains(uid));
+            let output_sustained =
+                info.is_playing_output && sustained_output_keys.contains(&info.app_key);
             let is_tapped = tapped_keys.contains(info.app_key.as_str());
             let denoise_live = denoise_live_keys.contains(info.app_key.as_str());
             let bypassed_for_call = config.auto_bypass_calls && info.is_active_voice_call();
@@ -3502,6 +3572,7 @@ fn merge_and_sort_app_rows(
                 bypassed_for_call,
                 failed_open: is_failed_open,
                 route_fallback,
+                output_sustained,
                 is_pinned,
                 is_live: true,
                 is_running: true,
@@ -3545,6 +3616,7 @@ fn merge_and_sort_app_rows(
             bypassed_for_call: false,
             failed_open: false,
             route_fallback,
+            output_sustained: false,
             is_pinned: true,
             is_live: false,
             is_running,
@@ -3577,6 +3649,54 @@ fn merge_and_sort_app_rows(
         }
     });
     rows
+}
+
+/// Pure tracker for per-app sustained-output visibility deadlines (`ACTIVE_OUTPUT_DEBOUNCE`).
+/// Returns `true` when `sustained_keys` changed.
+fn update_output_visibility(
+    apps: &[AudioAppInfo],
+    now: Instant,
+    initial_pass: bool,
+    visible_at: &mut HashMap<String, Instant>,
+    sustained_keys: &mut HashSet<String>,
+    recently_sustained_until: &mut HashMap<String, Instant>,
+) -> bool {
+    let playing_keys: HashSet<&str> = apps
+        .iter()
+        .filter(|a| a.is_playing_output)
+        .map(|a| a.app_key.as_str())
+        .collect();
+    recently_sustained_until.retain(|_, deadline| *deadline > now);
+    // Remember recently sustained apps that just stopped so brief pauses/seeks (< 3s) resume
+    // immediately without re-waiting the 2s onset debounce.
+    for prev_key in sustained_keys.iter() {
+        if !playing_keys.contains(prev_key.as_str()) {
+            recently_sustained_until.insert(prev_key.clone(), now + TAP_IDLE_GRACE);
+        }
+    }
+    visible_at.retain(|k, _| playing_keys.contains(k.as_str()));
+    for &key in &playing_keys {
+        if !visible_at.contains_key(key) {
+            let resume_within_grace = recently_sustained_until.remove(key).is_some();
+            let maturity = if initial_pass || resume_within_grace {
+                now
+            } else {
+                now + ACTIVE_OUTPUT_DEBOUNCE
+            };
+            visible_at.insert(key.to_owned(), maturity);
+        }
+    }
+    let next_sustained: HashSet<String> = visible_at
+        .iter()
+        .filter(|(_, deadline)| **deadline <= now)
+        .map(|(k, _)| k.clone())
+        .collect();
+    if next_sustained == *sustained_keys {
+        false
+    } else {
+        *sustained_keys = next_sustained;
+        true
+    }
 }
 
 /// Pure inputs for resolving an application's target output UID during tap reconciliation.
@@ -3710,6 +3830,7 @@ mod tests {
             &HashSet::new(),
             &HashSet::new(),
             &HashSet::new(),
+            &HashSet::new(),
             &HashMap::new(),
             &HashMap::new(),
         );
@@ -3757,6 +3878,7 @@ mod tests {
         let rows = merge_and_sort_app_rows(
             &[live_safari],
             &cfg,
+            &HashSet::new(),
             &HashSet::new(),
             &HashSet::new(),
             &HashSet::new(),
@@ -3910,5 +4032,99 @@ mod tests {
             }),
             (Some("BuiltInSpeakerDevice"), None, true)
         );
+    }
+
+    #[test]
+    fn output_visibility_debounce_filters_brief_dings_and_promotes_sustained_playback() {
+        let t0 = Instant::now();
+        let mut visible_at = HashMap::new();
+        let mut sustained = HashSet::new();
+        let mut recently_sustained = HashMap::new();
+
+        // Already playing on startup -> immediately visible without waiting 2s.
+        let zen = fake_app("app.zen-browser.zen", "Zen", true, false);
+        assert!(update_output_visibility(
+            std::slice::from_ref(&zen),
+            t0,
+            true,
+            &mut visible_at,
+            &mut sustained,
+            &mut recently_sustained
+        ));
+        assert!(sustained.contains("app.zen-browser.zen"));
+
+        // Brief notification ding starts at t0 + 1s -> NOT sustained yet!
+        let t1 = t0 + Duration::from_secs(1);
+        let t3_playing = fake_app("com.t3tools.t3code", "T3 Code", true, false);
+        assert!(!update_output_visibility(
+            &[zen.clone(), t3_playing],
+            t1,
+            false,
+            &mut visible_at,
+            &mut sustained,
+            &mut recently_sustained
+        ));
+        assert!(!sustained.contains("com.t3tools.t3code"));
+
+        // Ding ends 500 ms later -> cleared cleanly, never appeared!
+        let t1_5 = t1 + Duration::from_millis(500);
+        let t3_idle = fake_app("com.t3tools.t3code", "T3 Code", false, false);
+        assert!(!update_output_visibility(
+            &[zen.clone(), t3_idle],
+            t1_5,
+            false,
+            &mut visible_at,
+            &mut sustained,
+            &mut recently_sustained
+        ));
+        assert!(!visible_at.contains_key("com.t3tools.t3code"));
+
+        // Continuous player starts at t2 and stays playing past ACTIVE_OUTPUT_DEBOUNCE -> promoted!
+        let t2 = t0 + Duration::from_secs(5);
+        let spotify = fake_app("com.spotify.client", "Spotify", true, false);
+        assert!(!update_output_visibility(
+            &[zen.clone(), spotify.clone()],
+            t2,
+            false,
+            &mut visible_at,
+            &mut sustained,
+            &mut recently_sustained
+        ));
+        assert!(!sustained.contains("com.spotify.client"));
+
+        let t3 = t2 + ACTIVE_OUTPUT_DEBOUNCE;
+        assert!(update_output_visibility(
+            &[zen.clone(), spotify.clone()],
+            t3,
+            false,
+            &mut visible_at,
+            &mut sustained,
+            &mut recently_sustained
+        ));
+        assert!(sustained.contains("com.spotify.client"));
+
+        // Brief 1s pause/seek on already-sustained Spotify: hides while paused, resumes immediately!
+        let t4 = t3 + Duration::from_secs(1);
+        let spotify_paused = fake_app("com.spotify.client", "Spotify", false, false);
+        assert!(update_output_visibility(
+            &[zen.clone(), spotify_paused],
+            t4,
+            false,
+            &mut visible_at,
+            &mut sustained,
+            &mut recently_sustained
+        ));
+        assert!(!sustained.contains("com.spotify.client"));
+
+        let t5 = t4 + Duration::from_secs(1);
+        assert!(update_output_visibility(
+            &[zen, spotify],
+            t5,
+            false,
+            &mut visible_at,
+            &mut sustained,
+            &mut recently_sustained
+        ));
+        assert!(sustained.contains("com.spotify.client"));
     }
 }

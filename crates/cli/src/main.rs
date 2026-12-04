@@ -219,10 +219,7 @@ fn cmd_apps(active_only: bool, json: bool) -> Result<()> {
             let rule = cfg.rule_for(&a.app_key);
             let bypassed = cfg.auto_bypass_calls && a.is_active_voice_call();
             let pre_armed = !rule.ignored && !bypassed && (rule.muted || rule.output_uid.is_some());
-            a.is_playing_output
-                || a.is_capturing_input
-                || cfg.is_app_pinned(&a.app_key)
-                || pre_armed
+            a.is_playing_output || cfg.is_app_pinned(&a.app_key) || pre_armed
         });
     }
 
