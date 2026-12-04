@@ -1,4 +1,4 @@
-# SoundMix
+# MeowSound
 
 Lightweight, native macOS menu bar audio controller written in Rust using [GPUI Kit](https://gpui-kit.com/) and Apple's native Core Audio Process Taps (`cidre`).
 
@@ -11,7 +11,7 @@ Lightweight, native macOS menu bar audio controller written in Rust using [GPUI 
 - **10-Band Per-App & Per-Device EQ + Built-In & Custom Presets:** Lock-free, zero-allocation RBJ biquad EQ (32 Hz – 16 kHz, ±12 dB) with automatic Nyquist bypass on 16 kHz Bluetooth HFP, 6 built-in presets (`Flat`, `Bass Boost`, `Vocal Clarity`, `Late Night`, `Treble Boost`, `Podcast`), saveable/deletable custom user presets, and automatic Per-Device/Headphone EQ profiles applied per output device.
 - **Bluetooth-Resilient Multi-Device Output Groups & Priority Auto-Switching:** Stacked Core Audio `AggregateDevice` groups keyed by stable `DeviceUID` (never transient `AudioObjectID`), hardware clock-master ranking, drift compensation on secondary members, automatic offline member eviction, 16 kHz BT HFP warning badges, non-nested Process Tap routing, plus opt-in Output & Input Device Priority Auto-Switching on plug/unplug.
 - **Call Un-Ducking (`AudioDeviceDuck`) & Call App Volume Control:** Keeps media apps at full volume during FaceTime / WhatsApp / Teams / Zoom calls while letting you directly adjust calling app output volume, mute, EQ, and routing (never touches your microphone; untouched call apps at 100% stay on direct hardware audio, with opt-in `Auto-bypass` in Settings).
-- **Focused Applications List & Pin/Start Favorites:** By default shows only apps actively outputting sound or using voice/mic plus your starred (`★`) favorites (with an opt-in toggle in Settings for silent apps). Click **`+ Add`** to search and pin or launch any installed macOS app ahead of time so its volume, EQ, and route are ready before audio starts.
+- **Focused Applications List & Pin/Start Favorites:** By default shows only apps actively outputting sustained sound plus your starred (`★`) favorites (hiding mic-only utilities and brief notification dings, with an opt-in toggle in Settings for silent apps). Click **`+ Add`** to search and pin or launch any installed macOS app ahead of time so its volume, EQ, and route are ready before audio starts.
 - **Audio Unit (AU) Effects Hosting:** Discover and host installed macOS Audio Unit effects (`aufx` / `aumf`, such as Apple `AULowpass`, `AUDynamicsProcessor`, `AUPeakLimiter`, `AUDelay`, and third-party plugins) per app in an ordered fail-open chain with live lock-free bypass and real-time parameter sliders.
 - **Super Volume Keys (HDMI / USB DAC Software Volume):** Automatic software volume & mute control for fixed-volume mono/stereo HDMI/DisplayPort displays, USB DACs, and Multi-Device Output Groups (applied across tapped user apps without installing a HAL driver), controllable via zero-permission global volume hotkeys (`⌃⌥⌘↑` / `⌃⌥⌘↓`) or opt-in hardware `F10`/`F11`/`F12` media key interception (including `Option+Shift` fine steps) in Settings.
 - **Menu Bar Polish & Customizable Global Hotkeys:** Native macOS app icons in popover rows, live menu bar output-mute / mic-mute / call status icon, hide noisy virtual devices from pickers, opt-in Launch at Login (`KeepAlive = false`), and customizable zero-permission Carbon global hotkeys (defaults: `⌃⌥⌘S` toggle popover, `⌃⌥⌘M` toggle output mute, `⌃⌥⌘I` toggle microphone mute, `⌃⌥⌘↑`/`⌃⌥⌘↓` output volume up/down — rebindable or toggleable anytime in Settings).
@@ -21,50 +21,50 @@ Lightweight, native macOS menu bar audio controller written in Rust using [GPUI 
 
 - macOS 14.2+ (tested on macOS 26.6.2, Apple Silicon)
 - Rust 1.91+ (tested on Rust 1.99.0)
-- Xcode Command Line Tools (`swift` + `iconutil` for generating `SoundMix.icns`; bundling continues cleanly without an icon if `swift` is absent)
+- Xcode Command Line Tools (`swift` + `iconutil` for generating `MeowSound.icns`; bundling continues cleanly without an icon if `swift` is absent)
 
 ## Quick Start & Install
 
 ```bash
 # 1. One-time local code-signing cert (keeps macOS System Audio Recording TCC stable across rebuilds)
 ./scripts/make_cert.sh
-# In Keychain Access -> login -> "SoundMix Local Dev" -> Trust -> Code Signing: Always Trust
+# In Keychain Access -> login -> "MeowSound Local Dev" -> Trust -> Code Signing: Always Trust
 
-# 2. Build, sign, and install to /Applications/SoundMix.app + sound-mix CLI symlink
-#    (For standard non-admin accounts: SOUNDMIX_APP_DEST="$HOME/Applications/SoundMix.app" ./scripts/install.sh)
+# 2. Build, sign, and install to /Applications/MeowSound.app + meow-sound CLI symlink
+#    (For standard non-admin accounts: MEOWSOUND_APP_DEST="$HOME/Applications/MeowSound.app" ./scripts/install.sh)
 ./scripts/install.sh
 
-# 3. Launch SoundMix in the menu bar
-open /Applications/SoundMix.app
+# 3. Launch MeowSound in the menu bar
+open /Applications/MeowSound.app
 ```
 
-> **Note:** Do not run two system audio capture apps simultaneously (e.g. SoundSource + SoundMix). Run `sound-mix doctor` to check for active `ARK.driver` / `arkaudiod` conflicts.
+> **Note:** Do not run two system audio capture apps simultaneously (e.g. SoundSource + MeowSound). Run `meow-sound doctor` to check for active `ARK.driver` / `arkaudiod` conflicts.
 
-## CLI (`sound-mix`)
+## CLI (`meow-sound`)
 
 Compatible with [`nriley/SoundSource`](https://github.com/nriley/SoundSource) flags plus modern inspection and verification commands:
 
 ```bash
-sound-mix                 # Summary of Output, Input, and System devices + volumes
-sound-mix -o              # Print default output device
-sound-mix -o "Speakers"   # Switch default output device (by name or UID)
-sound-mix -O 0.75         # Set output volume (0.0..1.0)
-sound-mix -M / -m         # Mute / unmute output
-sound-mix -i / -I / -s / -S
-sound-mix devices --json  # All live devices with stable UIDs & sample rates
-sound-mix apps --json     # Audio apps grouped by responsible parent app
-sound-mix groups          # Configured Multi-Device Output Groups and live/offline status
-sound-mix presets         # Built-in and user-saved custom 10-band EQ presets
-sound-mix effects --json  # Installed macOS Audio Unit effects (aufx / aumf)
-sound-mix doctor          # Check HAL conflicts, sample rates, active voice calls
-sound-mix tap-test Zen --volume 0.5 --preset bass_boost --seconds 5 --unduck
-sound-mix group-test "MacBook Pro Speakers" "AirPods" --seconds 3
+meow-sound                 # Summary of Output, Input, and System devices + volumes
+meow-sound -o              # Print default output device
+meow-sound -o "Speakers"   # Switch default output device (by name or UID)
+meow-sound -O 0.75         # Set output volume (0.0..1.0)
+meow-sound -M / -m         # Mute / unmute output
+meow-sound -i / -I / -s / -S
+meow-sound devices --json  # All live devices with stable UIDs & sample rates
+meow-sound apps --json     # Audio apps grouped by responsible parent app
+meow-sound groups          # Configured Multi-Device Output Groups and live/offline status
+meow-sound presets         # Built-in and user-saved custom 10-band EQ presets
+meow-sound effects --json  # Installed macOS Audio Unit effects (aufx / aumf)
+meow-sound doctor          # Check HAL conflicts, sample rates, active voice calls
+meow-sound tap-test Zen --volume 0.5 --preset bass_boost --seconds 5 --unduck
+meow-sound group-test "MacBook Pro Speakers" "AirPods" --seconds 3
 ```
 
 ## Workspace Architecture
 
 - `crates/dsp` (`#![forbid(unsafe_code)]`) — Lock-free gain/balance/mono smoothing, 10-band RBJ biquad EQ, soft-knee limiter, peak VU meter.
 - `crates/audio-hal` — Isolated `unsafe` FFI over `cidre` (UID devices, process-tree grouping, RAII `ProcessTapSession`, `OutputGroupSession`, `CallDuckingGuard`, HAL listeners).
-- `crates/engine` (`#![forbid(unsafe_code)]`) — Lazy tap orchestration, Output Group lifecycle, BT/sample-rate recovery, watchdog fail-open, TOML config (`~/Library/Application Support/dev.soundmix.app/config.toml`).
+- `crates/engine` (`#![forbid(unsafe_code)]`) — Lazy tap orchestration, Output Group lifecycle, BT/sample-rate recovery, watchdog fail-open, TOML config (`~/Library/Application Support/dev.meowsound.app/config.toml`).
 - `crates/cli` (`#![forbid(unsafe_code)]`) — `nriley/SoundSource`-compatible CLI + `groups` / `presets` / `doctor` / `tap-test` / `group-test`.
 - `crates/app` — `gpui-kit` menu bar popover (`LSUIElement`, `NSStatusItem`, floating/pinned panel, native app icons, Carbon global hotkeys, opt-in `CGEventTap` Super Volume Keys, Launch at Login).

@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use cidre::{arc, cat, cf, core_audio as ca, ns, os};
-use sound_mix_dsp::{
+use meow_sound_dsp::{
     AtomicDenoiseParams, AtomicEqParams, AtomicGainParams, AtomicVuMeter, EQ_BAND_COUNT,
     TapDspProcessor, VoiceDenoiser, VuReading, balance_gains, denoise_strength_is_active,
     denoise_supports_sample_rate, sanitize_denoise_strength,
@@ -30,7 +30,7 @@ use tracing::{debug, warn};
 use crate::au::{
     AuComponentId, AuEffectChain, AuSlotHandle, AuSlotSpec, AuSlotStatus, MAX_AU_FRAMES,
 };
-use crate::device::{is_soundmix_group_uid, resolve_device_by_uid};
+use crate::device::{is_meowsound_group_uid, resolve_device_by_uid};
 use crate::error::{HalError, Result};
 
 /// Core Audio error codes indicating the target device/object no longer exists, meaning the
@@ -453,7 +453,7 @@ fn process_with_stereo_effects(
     out_bufs: &mut [RawAudioBuffer],
     denoise_active: bool,
     au_active: bool,
-) -> sound_mix_dsp::processor::BufferStats {
+) -> meow_sound_dsp::processor::BufferStats {
     ctx.dsp.sync_eq(&ctx.shared.eq_params);
     zero_all_outputs(out_bufs);
 
@@ -705,7 +705,7 @@ fn process_stacked_multi_stream(
     ctx: &mut IoProcContext,
     in_bufs: &[RawAudioBuffer],
     out_bufs: &mut [RawAudioBuffer],
-) -> sound_mix_dsp::processor::BufferStats {
+) -> meow_sound_dsp::processor::BufferStats {
     ctx.dsp.sync_eq(&ctx.shared.eq_params);
     zero_all_outputs(out_bufs);
 
@@ -818,7 +818,7 @@ fn process_single_to_single(
     ctx: &mut IoProcContext,
     in_b: &RawAudioBuffer,
     out_b: &mut RawAudioBuffer,
-) -> sound_mix_dsp::processor::BufferStats {
+) -> meow_sound_dsp::processor::BufferStats {
     if in_b.data.is_null() || out_b.data.is_null() {
         zero_single_output(out_b);
         return ctx.dsp.finish_buffer(0.0, 0.0, 0.0, &ctx.shared.meter);
@@ -890,7 +890,7 @@ fn process_planar_to_planar(
     ctx: &mut IoProcContext,
     in_bufs: &[RawAudioBuffer],
     out_bufs: &mut [RawAudioBuffer],
-) -> sound_mix_dsp::processor::BufferStats {
+) -> meow_sound_dsp::processor::BufferStats {
     const MAX_CH: usize = 8;
     let mut in_slices: [&[f32]; MAX_CH] = [&[]; MAX_CH];
     let mut out_slices: [&mut [f32]; MAX_CH] = Default::default();
@@ -928,7 +928,7 @@ fn process_interleaved_to_planar(
     ctx: &mut IoProcContext,
     in_b: &RawAudioBuffer,
     out_bufs: &mut [RawAudioBuffer],
-) -> sound_mix_dsp::processor::BufferStats {
+) -> meow_sound_dsp::processor::BufferStats {
     if in_b.data.is_null() {
         zero_all_outputs(out_bufs);
         return ctx.dsp.finish_buffer(0.0, 0.0, 0.0, &ctx.shared.meter);
@@ -995,7 +995,7 @@ fn process_planar_to_interleaved(
     ctx: &mut IoProcContext,
     in_bufs: &[RawAudioBuffer],
     out_b: &mut RawAudioBuffer,
-) -> sound_mix_dsp::processor::BufferStats {
+) -> meow_sound_dsp::processor::BufferStats {
     if out_b.data.is_null() {
         return ctx.dsp.finish_buffer(0.0, 0.0, 0.0, &ctx.shared.meter);
     }
@@ -1149,7 +1149,7 @@ fn configure_tap_only_input_stream_usage(
 /// Active Core Audio Process Tap session for one grouped application.
 pub struct ProcessTapSession {
     app_key: String,
-    /// Logical target UID (hardware device UID or SoundMix output group UID).
+    /// Logical target UID (hardware device UID or MeowSound output group UID).
     output_uid: String,
     /// Concrete live hardware sub-device UIDs backing this private aggregate.
     hw_output_uids: Vec<String>,
@@ -1303,7 +1303,10 @@ impl ProcessTapSession {
         let mut stacked_buf_roles = [StackedOutRole::Zero; MAX_STACKED_OUT_BUFS];
         let mut stacked_buf_role_count = 0usize;
         for (idx, uid) in hw_output_uids.iter().enumerate() {
-            if is_soundmix_group_uid(uid) || uid.starts_with("dev.soundmix.agg.") {
+            if is_meowsound_group_uid(uid)
+                || uid.starts_with("dev.meowsound.agg.")
+                || uid.starts_with("dev.soundmix.agg.")
+            {
                 return Err(HalError::DeviceNotFound(format!(
                     "nested aggregate sub-device not allowed: {uid}"
                 )));
@@ -1400,12 +1403,12 @@ impl ProcessTapSession {
         );
 
         let agg_uid_str = format!(
-            "dev.soundmix.agg.{}.{}",
+            "dev.meowsound.agg.{}.{}",
             sanitize_uid_fragment(&app_key),
             cf::Uuid::new().to_cf_string()
         );
         let agg_uid_cf = cf::String::from_str(&agg_uid_str);
-        let agg_name_cf = cf::String::from_str(&format!("SoundMix Tap ({app_key})"));
+        let agg_name_cf = cf::String::from_str(&format!("MeowSound Tap ({app_key})"));
 
         let agg_dict = cf::DictionaryOf::with_keys_values(
             &[

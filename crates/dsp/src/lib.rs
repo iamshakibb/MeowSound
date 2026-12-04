@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Real-time safe, allocation-free, lock-free audio DSP primitives for SoundMix.
+//! Real-time safe, allocation-free, lock-free audio DSP primitives for MeowSound.
 //!
 //! Every function on the audio callback path avoids heap allocation, locks,
 //! panics, and system calls. State updates from the UI/control thread cross

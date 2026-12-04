@@ -9,6 +9,9 @@ use std::process::Command;
 
 use crossbeam_channel::Sender;
 use gpui_kit::Window;
+use meow_sound_engine::{
+    canonical_app_key, clean_display_label, is_unpinnable_app_key, is_valid_app_bundle_path,
+};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -20,13 +23,10 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize, NSString};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use sound_mix_engine::{
-    canonical_app_key, clean_display_label, is_unpinnable_app_key, is_valid_app_bundle_path,
-};
 
-/// Width of the compact SoundMix menu bar popover in logical points.
+/// Width of the compact MeowSound menu bar popover in logical points.
 pub const POPOVER_WIDTH: f64 = 376.0;
-/// Height of the compact SoundMix menu bar popover in logical points.
+/// Height of the compact MeowSound menu bar popover in logical points.
 pub const POPOVER_HEIGHT: f64 = 540.0;
 
 /// Events emitted by the macOS menu bar icon and its right-click menu.
@@ -69,7 +69,7 @@ pub fn open_system_pane(pane: SystemPane) {
 
 fn spawn_reaped(mut cmd: Command) -> bool {
     std::thread::Builder::new()
-        .name("soundmix-open".into())
+        .name("meowsound-open".into())
         .spawn(move || {
             if let Ok(mut child) = cmd.spawn() {
                 let _ = child.wait();
@@ -78,7 +78,7 @@ fn spawn_reaped(mut cmd: Command) -> bool {
         .is_ok()
 }
 
-/// Switches `NSApp` to `Accessory` activation policy so SoundMix lives cleanly
+/// Switches `NSApp` to `Accessory` activation policy so MeowSound lives cleanly
 /// in the menu bar without appearing in the Dock or Cmd+Tab switcher.
 pub fn set_accessory_activation_policy() {
     let Some(mtm) = MainThreadMarker::new() else {
@@ -95,7 +95,7 @@ struct TrayTargetIvars {
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[name = "SoundMixTrayTarget"]
+    #[name = "MeowSoundTrayTarget"]
     #[ivars = TrayTargetIvars]
     struct TrayTarget;
 
@@ -169,7 +169,7 @@ impl TrayTarget {
     }
 
     fn show_context_menu(&self, mtm: MainThreadMarker) {
-        let menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("SoundMix"));
+        let menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("MeowSound"));
         let add_item = |title: &str, action: objc2::runtime::Sel| {
             // SAFETY: Valid `NSMenuItem` title, selector on `self`, and empty key equivalent.
             let item = unsafe {
@@ -185,14 +185,14 @@ impl TrayTarget {
             menu.addItem(&item);
         };
 
-        add_item("Open SoundMix", sel!(onMenuOpen:));
+        add_item("Open MeowSound", sel!(onMenuOpen:));
         add_item("Toggle Output Mute", sel!(onMenuToggleMute:));
         add_item("Toggle Microphone Mute", sel!(onMenuToggleMicMute:));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         add_item("Sound Settings…", sel!(onMenuSoundSettings:));
         add_item("Audio MIDI Setup…", sel!(onMenuAudioMidi:));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        add_item("Quit SoundMix", sel!(onMenuQuit:));
+        add_item("Quit MeowSound", sel!(onMenuQuit:));
 
         let mouse = objc2_app_kit::NSEvent::mouseLocation();
         let _ = menu.popUpMenuPositioningItem_atLocation_inView(None, mouse, None);
@@ -270,7 +270,7 @@ impl std::fmt::Debug for TrayHandle {
 }
 
 impl TrayHandle {
-    /// Installs the SoundMix status item into the macOS menu bar.
+    /// Installs the MeowSound status item into the macOS menu bar.
     #[must_use]
     pub fn install(tx: Sender<TrayEvent>) -> Option<Self> {
         let mtm = MainThreadMarker::new()?;
@@ -314,24 +314,26 @@ impl TrayHandle {
 
     fn apply_icon_to_button(button: &objc2_app_kit::NSStatusBarButton, state: TrayIconState) {
         let (primary_sym, fallback_sym, tooltip) = match state {
-            TrayIconState::Normal => ("slider.horizontal.3", "speaker.wave.2.fill", "SoundMix"),
+            TrayIconState::Normal => ("waveform.circle.fill", "waveform", "MeowSound"),
             TrayIconState::OutputMuted => (
                 "speaker.slash.fill",
                 "speaker.slash",
-                "SoundMix — Output Muted",
+                "MeowSound — Output Muted",
             ),
-            TrayIconState::MicMuted => {
-                ("mic.slash.fill", "mic.slash", "SoundMix — Microphone Muted")
-            }
+            TrayIconState::MicMuted => (
+                "mic.slash.fill",
+                "mic.slash",
+                "MeowSound — Microphone Muted",
+            ),
             TrayIconState::BothMuted => (
                 "mic.slash.fill",
                 "speaker.slash.fill",
-                "SoundMix — Output & Microphone Muted",
+                "MeowSound — Output & Microphone Muted",
             ),
             TrayIconState::CallUnDuck => (
                 "speaker.wave.2.fill",
-                "slider.horizontal.3",
-                "SoundMix — Call Un-Duck active",
+                "waveform.circle.fill",
+                "MeowSound — Call Un-Duck active",
             ),
         };
         let sym = NSImage::imageWithSystemSymbolName_accessibilityDescription(
@@ -351,7 +353,7 @@ impl TrayHandle {
             button.setImage(Some(&img));
         } else {
             button.setImage(None);
-            button.setTitle(&NSString::from_str("SM"));
+            button.setTitle(&NSString::from_str("MS"));
         }
     }
 }

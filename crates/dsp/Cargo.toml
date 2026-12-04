@@ -1,5 +1,5 @@
 [package]
-name = "sound-mix-dsp"
+name = "meow-sound-dsp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,4 +8,4 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-sound-mix-rnnoise = { path = "../rnnoise" }
+meow-sound-rnnoise = { path = "../rnnoise" }

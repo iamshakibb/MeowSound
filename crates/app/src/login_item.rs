@@ -2,23 +2,32 @@
 //! Opt-in macOS Launch at Login via a clean user LaunchAgent (`KeepAlive = false`).
 //!
 //! Unlike `com.rogueamoeba.arkaudiod` (which sets `KeepAlive = true` and respawns
-//! relentlessly after crashes or quit), SoundMix's LaunchAgent ONLY starts at login
-//! (`RunAtLoad = true`, `KeepAlive = false`) so quitting SoundMix always stays quit.
+//! relentlessly after crashes or quit), MeowSound's LaunchAgent ONLY starts at login
+//! (`RunAtLoad = true`, `KeepAlive = false`) so quitting MeowSound always stays quit.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const LAUNCH_AGENT_LABEL: &str = "dev.soundmix.app";
+const LAUNCH_AGENT_LABEL: &str = "dev.meowsound.app";
+const LEGACY_LAUNCH_AGENT_LABEL: &str = "dev.soundmix.app";
 
-/// Returns `~/Library/LaunchAgents/dev.soundmix.app.plist`.
+/// Returns `~/Library/LaunchAgents/dev.meowsound.app.plist`.
 #[must_use]
 pub fn launch_agent_plist_path() -> Option<PathBuf> {
+    launch_agent_plist_path_for(LAUNCH_AGENT_LABEL)
+}
+
+fn legacy_launch_agent_plist_path() -> Option<PathBuf> {
+    launch_agent_plist_path_for(LEGACY_LAUNCH_AGENT_LABEL)
+}
+
+fn launch_agent_plist_path_for(label: &str) -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     Some(
         PathBuf::from(home)
             .join("Library")
             .join("LaunchAgents")
-            .join(format!("{LAUNCH_AGENT_LABEL}.plist")),
+            .join(format!("{label}.plist")),
     )
 }
 
@@ -59,7 +68,7 @@ pub fn is_launch_at_login_enabled() -> bool {
 
 /// Repairs a **stale/missing** LaunchAgent target on startup ONLY when launched from a valid
 /// `.app` bundle. Never overwrites an already-valid installed registration (so launching a dev
-/// binary from a checkout never hijacks an installed `/Applications/SoundMix.app` login item).
+/// binary from a checkout never hijacks an installed `/Applications/MeowSound.app` login item).
 pub fn sync_launch_at_login_path() {
     let Some(plist_path) = launch_agent_plist_path() else {
         return;
@@ -67,6 +76,16 @@ pub fn sync_launch_at_login_path() {
     let Ok(current) = std::env::current_exe() else {
         return;
     };
+    // Migrate legacy `dev.soundmix.app.plist` when launching from a valid MeowSound.app bundle.
+    if !plist_path.exists()
+        && is_bundled_app_executable(&current)
+        && let Some(legacy_plist) = legacy_launch_agent_plist_path()
+        && legacy_plist.exists()
+        && write_plist(&plist_path, &current).is_ok()
+    {
+        let _ = fs::remove_file(&legacy_plist);
+        return;
+    }
     sync_launch_at_login_path_at(&plist_path, &current);
 }
 
@@ -92,6 +111,9 @@ pub fn set_launch_at_login(enabled: bool) -> Result<(), String> {
         launch_agent_plist_path().ok_or_else(|| "Unable to resolve HOME directory".to_owned())?;
 
     if !enabled {
+        if let Some(legacy_plist) = legacy_launch_agent_plist_path() {
+            let _ = fs::remove_file(&legacy_plist);
+        }
         match fs::remove_file(&plist_path) {
             Ok(()) => return Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -100,10 +122,10 @@ pub fn set_launch_at_login(enabled: bool) -> Result<(), String> {
     }
 
     let exe = std::env::current_exe()
-        .map_err(|err| format!("Failed to determine SoundMix executable path: {err}"))?;
+        .map_err(|err| format!("Failed to determine MeowSound executable path: {err}"))?;
     if is_app_translocated(&exe) {
         return Err(
-            "Move SoundMix.app to /Applications before enabling Launch at Login (App Translocation path is temporary)."
+            "Move MeowSound.app to /Applications before enabling Launch at Login (App Translocation path is temporary)."
                 .to_owned(),
         );
     }
@@ -111,7 +133,11 @@ pub fn set_launch_at_login(enabled: bool) -> Result<(), String> {
         return Err("Executable path contains non-UTF-8 characters".to_owned());
     }
 
-    write_plist(&plist_path, &exe)
+    write_plist(&plist_path, &exe)?;
+    if let Some(legacy_plist) = legacy_launch_agent_plist_path() {
+        let _ = fs::remove_file(&legacy_plist);
+    }
+    Ok(())
 }
 
 fn write_plist(plist_path: &Path, exe: &Path) -> Result<(), String> {
@@ -183,32 +209,32 @@ mod tests {
 
     #[test]
     fn plist_round_trip_disables_keep_alive_and_detects_translocation() {
-        let exe = Path::new("/Applications/SoundMix & Co.app/Contents/MacOS/SoundMix");
+        let exe = Path::new("/Applications/MeowSound & Co.app/Contents/MacOS/MeowSound");
         let xml = render_launch_agent_plist(exe);
         assert!(xml.contains("<key>RunAtLoad</key>\n  <true/>"));
         assert!(xml.contains("<key>KeepAlive</key>\n  <false/>"));
-        assert!(xml.contains("/Applications/SoundMix &amp; Co.app/Contents/MacOS/SoundMix"));
+        assert!(xml.contains("/Applications/MeowSound &amp; Co.app/Contents/MacOS/MeowSound"));
         assert!(!xml.contains("KeepAlive</key>\n  <true/>"));
         assert_eq!(parse_plist_program_path(&xml).as_deref(), Some(exe));
 
         assert!(is_app_translocated(Path::new(
-            "/private/var/folders/xx/yy/T/AppTranslocation/1234/d/SoundMix.app/Contents/MacOS/SoundMix"
+            "/private/var/folders/xx/yy/T/AppTranslocation/1234/d/MeowSound.app/Contents/MacOS/MeowSound"
         )));
         assert!(!is_app_translocated(exe));
         assert!(is_bundled_app_executable(exe));
         assert!(!is_bundled_app_executable(Path::new(
-            "/tmp/target/debug/sound-mix-app"
+            "/tmp/target/debug/meow-sound-app"
         )));
     }
 
     #[test]
     fn startup_sync_preserves_valid_install_and_only_repairs_stale_from_bundle() {
-        let dir = std::env::temp_dir().join(format!("soundmix-login-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("meowsound-login-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let installed_bin = dir.join("SoundMix.app/Contents/MacOS/SoundMix");
-        let dev_bin = dir.join("target/debug/sound-mix-app");
-        let moved_bin = dir.join("Apps/SoundMix.app/Contents/MacOS/SoundMix");
-        let plist = dir.join("dev.soundmix.app.plist");
+        let installed_bin = dir.join("MeowSound.app/Contents/MacOS/MeowSound");
+        let dev_bin = dir.join("target/debug/meow-sound-app");
+        let moved_bin = dir.join("Apps/MeowSound.app/Contents/MacOS/MeowSound");
+        let plist = dir.join("dev.meowsound.app.plist");
 
         fs::create_dir_all(installed_bin.parent().unwrap()).unwrap();
         fs::write(&installed_bin, b"ok").unwrap();

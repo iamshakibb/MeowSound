@@ -7,7 +7,7 @@
 //!   Bluetooth headsets never fault `coreaudiod`.
 //! - Ranks clock masters by hardware clock stability (`BuiltIn`/`Usb` > `DisplayPort`/`Hdmi` >
 //!   `Virtual` > `AirPlay` > `Bluetooth`) and enables drift compensation on every secondary member.
-//! - Sweeps orphaned public `dev.soundmix.group.*` aggregates left by crashes or SIGKILL on startup.
+//! - Sweeps orphaned public `dev.meowsound.group.*` (and legacy `dev.soundmix.group.*`) aggregates left by crashes or SIGKILL on startup.
 //! - Detects Bluetooth 16 kHz HFP degradation and reports it cleanly to the UI/CLI.
 
 use std::collections::HashSet;
@@ -19,8 +19,8 @@ use cidre::{cf, core_audio as ca};
 use tracing::{debug, info};
 
 use crate::device::{
-    AudioDeviceInfo, GROUP_UID_PREFIX, TransportKind, group_uid_for_id, is_soundmix_group_uid,
-    resolve_device_by_uid,
+    AudioDeviceInfo, GROUP_UID_PREFIX, LEGACY_GROUP_UID_PREFIX, TransportKind, group_uid_for_id,
+    is_meowsound_group_uid, resolve_device_by_uid,
 };
 use crate::error::{HalError, Result};
 
@@ -30,7 +30,7 @@ unsafe extern "C" {
 }
 
 /// Non-blocking exclusive `flock` guard proving this engine process is the sole live owner
-/// of SoundMix's persistent public Output Groups. Automatically released by the OS on crash/SIGKILL.
+/// of MeowSound's persistent public Output Groups. Automatically released by the OS on crash/SIGKILL.
 #[derive(Debug)]
 pub struct GroupOwnerLock {
     _file: File,
@@ -38,7 +38,7 @@ pub struct GroupOwnerLock {
 
 impl GroupOwnerLock {
     /// Attempts to acquire an exclusive non-blocking lock at `lock_path`.
-    /// Returns `None` if another live SoundMix engine already owns the lock.
+    /// Returns `None` if another live MeowSound engine already owns the lock.
     #[must_use]
     pub fn try_acquire(lock_path: &Path) -> Option<Self> {
         if let Some(parent) = lock_path.parent() {
@@ -64,6 +64,7 @@ impl GroupOwnerLock {
 fn is_live_cli_test_group(uid: &str) -> bool {
     let Some(rest) = uid
         .strip_prefix(GROUP_UID_PREFIX)
+        .or_else(|| uid.strip_prefix(LEGACY_GROUP_UID_PREFIX))
         .and_then(|s| s.strip_prefix("cli-test-"))
     else {
         return false;
@@ -150,7 +151,7 @@ pub fn select_group_members(
     }
 }
 
-/// Destroys orphaned public `dev.soundmix.group.*` aggregates left behind in `coreaudiod`
+/// Destroys orphaned public `dev.meowsound.group.*` (and legacy `dev.soundmix.group.*`) aggregates left behind in `coreaudiod`
 /// by a previous crash, SIGKILL, or interrupted CLI `group-test`.
 ///
 /// Requires a held `GroupOwnerLock` (so a second engine instance can never destroy an active
@@ -165,21 +166,21 @@ pub fn destroy_orphan_output_groups(_owner_lock: &GroupOwnerLock) -> Vec<String>
             continue;
         };
         let uid = uid_cf.to_string();
-        if !is_soundmix_group_uid(&uid) || is_live_cli_test_group(&uid) {
+        if !is_meowsound_group_uid(&uid) || is_live_cli_test_group(&uid) {
             continue;
         }
-        // SAFETY: `dev.0.0` is an active Core Audio aggregate device owned by SoundMix's
-        // UID namespace (`dev.soundmix.group.*`) with no live owner process.
+        // SAFETY: `dev.0.0` is an active Core Audio aggregate device owned by MeowSound's
+        // UID namespace (`dev.meowsound.group.*` / legacy `dev.soundmix.group.*`) with no live owner process.
         let status = unsafe { AudioHardwareDestroyAggregateDevice(dev.0.0) };
         if status == 0 {
-            info!(%uid, object_id = dev.0.0, "Swept orphaned SoundMix Output Group aggregate");
+            info!(%uid, object_id = dev.0.0, "Swept orphaned MeowSound Output Group aggregate");
             destroyed.push(uid);
         }
     }
     destroyed
 }
 
-/// Active public Core Audio stacked Multi-Output Device managed by SoundMix.
+/// Active public Core Audio stacked Multi-Output Device managed by MeowSound.
 ///
 /// Dropping this struct destroys the Core Audio `AggregateDevice` cleanly.
 pub struct OutputGroupSession {
@@ -355,7 +356,7 @@ mod tests {
                 48_000.0,
             ),
             mock_dev(
-                "dev.soundmix.group.nested",
+                "dev.meowsound.group.nested",
                 "Other Group",
                 TransportKind::Aggregate,
                 48_000.0,
@@ -367,7 +368,7 @@ mod tests {
             "missing-dac".into(),
             "usb-dac".into(),
             "BuiltInSpeakerDevice".into(),
-            "dev.soundmix.group.nested".into(),
+            "dev.meowsound.group.nested".into(),
             "bt-bud".into(),
         ];
 
@@ -385,7 +386,7 @@ mod tests {
             plan.offline_uids,
             vec![
                 "missing-dac".to_owned(),
-                "dev.soundmix.group.nested".to_owned()
+                "dev.meowsound.group.nested".to_owned()
             ]
         );
         assert_eq!(

@@ -1,4 +1,4 @@
-//! Real-time neural voice noise cancellation (`VoiceDenoiser`) powered by `sound-mix-rnnoise`
+//! Real-time neural voice noise cancellation (`VoiceDenoiser`) powered by `meow-sound-rnnoise`
 //! (allocation-free RNNoise derived from `nnnoiseless 0.5.2`).
 //!
 //! Design invariants:
@@ -20,7 +20,7 @@
 use std::f64::consts::PI;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use sound_mix_rnnoise::DenoiseState;
+use meow_sound_rnnoise::DenoiseState;
 
 use crate::gain::GainSmoother;
 

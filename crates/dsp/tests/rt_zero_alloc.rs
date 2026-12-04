@@ -4,7 +4,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use sound_mix_dsp::{AtomicDenoiseParams, VoiceDenoiser};
+use meow_sound_dsp::{AtomicDenoiseParams, VoiceDenoiser};
 
 struct CountingAlloc;
 

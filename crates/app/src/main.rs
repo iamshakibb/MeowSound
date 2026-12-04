@@ -1,4 +1,4 @@
-//! SoundMix — lightweight macOS menu bar audio controller built with Rust, GPUI Kit, and Core Audio Process Taps.
+//! MeowSound — lightweight macOS menu bar audio controller built with Rust, GPUI Kit, and Core Audio Process Taps.
 
 mod login_item;
 mod macos_hotkeys;
@@ -15,7 +15,7 @@ use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{
     App, AppContext as _, Bounds, Global, WindowBounds, WindowKind, WindowOptions, px, size,
 };
-use sound_mix_engine::{AudioEngineHandle, EngineCommand};
+use meow_sound_engine::{AudioEngineHandle, EngineCommand};
 use tracing_subscriber::EnvFilter;
 
 use crate::macos_hotkeys::{HotKeyAction, HotKeyManager, HotkeyBindings};
@@ -27,7 +27,7 @@ use crate::macos_tray::{
     fallback_top_right_anchor, open_system_pane, set_accessory_activation_policy,
     show_popover_window,
 };
-use crate::mixer_view::{HotkeyStatusGlobal, MediaKeyStatusGlobal, SoundMixView};
+use crate::mixer_view::{HotkeyStatusGlobal, MediaKeyStatusGlobal, MeowSoundView};
 
 /// Standard macOS 1/16 volume step matching Apple keyboard media keys.
 const VOLUME_STEP: f32 = 1.0 / 16.0;
@@ -253,7 +253,7 @@ fn main() {
             });
 
             let sync_system_theme = forced_theme.is_none();
-            let mut popover: Option<(gpui_kit::AnyWindowHandle, gpui_kit::Entity<SoundMixView>)> =
+            let mut popover: Option<(gpui_kit::AnyWindowHandle, gpui_kit::Entity<MeowSoundView>)> =
                 if open_on_launch {
                     let (x, y) = fallback_top_right_anchor();
                     Some(create_popover_window(
@@ -561,8 +561,8 @@ fn main() {
 
 fn toggle_popover(
     app: &mut App,
-    popover: &mut Option<(gpui_kit::AnyWindowHandle, gpui_kit::Entity<SoundMixView>)>,
-    client: &sound_mix_engine::EngineClient,
+    popover: &mut Option<(gpui_kit::AnyWindowHandle, gpui_kit::Entity<MeowSoundView>)>,
+    client: &meow_sound_engine::EngineClient,
     sync_system_theme: bool,
     anchor_x: f64,
     anchor_y: f64,
@@ -601,11 +601,11 @@ fn toggle_popover(
 
 fn create_popover_window(
     cx: &mut App,
-    client: sound_mix_engine::EngineClient,
+    client: meow_sound_engine::EngineClient,
     sync_system_theme: bool,
     anchor_x: f64,
     anchor_y: f64,
-) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<SoundMixView>) {
+) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<MeowSoundView>) {
     let bounds = Bounds::centered(
         None,
         size(px(POPOVER_WIDTH as f32), px(POPOVER_HEIGHT as f32)),
@@ -620,14 +620,14 @@ fn create_popover_window(
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,
-        app_id: Some("dev.soundmix.app".into()),
+        app_id: Some("dev.meowsound.app".into()),
         ..Default::default()
     };
     gpui_kit::open_window(options, cx, move |window, cx| {
         show_popover_window(window, anchor_x, anchor_y, false, false);
-        cx.new(|cx| SoundMixView::new(client, true, sync_system_theme, window, cx))
+        cx.new(|cx| MeowSoundView::new(client, true, sync_system_theme, window, cx))
     })
-    .expect("failed to open SoundMix popover window")
+    .expect("failed to open MeowSound popover window")
 }
 
 enum UiSignal {

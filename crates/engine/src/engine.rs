@@ -7,17 +7,17 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, select, tick};
-use sound_mix_dsp::{
+use meow_sound_dsp::{
     EQ_BAND_COUNT, VuReading, combine_eq_bands, denoise_strength_is_active, sanitize_balance,
     sanitize_band_db, sanitize_denoise_strength,
 };
-use sound_mix_hal::{
+use meow_sound_hal::{
     AuComponentId, AuEffectChain, AuParamInfo, AuSlotSpec, AuSlotStatus, AudioAppInfo,
     AudioDeviceInfo, AudioUnitInfo, CallDuckingGuard, DeviceKind, GROUP_UID_PREFIX, GroupOwnerLock,
     HalEvent, HalListenerGuard, MAX_AU_SLOTS, OutputGroupSession, ProcessTapSession, TapInitialDsp,
     TransportKind, default_device_uid, destroy_orphan_output_groups, get_alert_volume,
     get_device_mute, get_device_volume, group_uid_for_id, inspect_audio_unit_params,
-    is_soundmix_group_uid, list_audio_apps, list_audio_unit_effects, list_devices,
+    is_meowsound_group_uid, list_audio_apps, list_audio_unit_effects, list_devices,
     list_running_gui_bundle_ids, select_group_members, set_alert_volume, set_default_device_by_uid,
     set_device_mute, set_device_volume,
 };
@@ -25,10 +25,10 @@ use tracing::{debug, info, warn};
 
 use crate::config::{
     AppRule, AuEffectSlot, CustomEqPreset, HotkeyBinding, HotkeySlot, MAX_PINNED_APPS,
-    OutputGroupConfig, PinnedAppConfig, SoundMixConfig, TapDecisionInput, allocate_unique_group_id,
-    allocate_unique_preset_id, app_keys_match, canonical_app_key, clean_display_label,
-    compose_effective_gain_and_mute, is_unpinnable_app_key, is_valid_app_bundle_path,
-    pick_auto_switch_target, should_tap_app,
+    MeowSoundConfig, OutputGroupConfig, PinnedAppConfig, TapDecisionInput,
+    allocate_unique_group_id, allocate_unique_preset_id, app_keys_match, canonical_app_key,
+    clean_display_label, compose_effective_gain_and_mute, is_unpinnable_app_key,
+    is_valid_app_bundle_path, pick_auto_switch_target, should_tap_app,
 };
 
 /// Number of consecutive all-zero buffers (~2s at 48 kHz / 512 frames) across active
@@ -60,10 +60,10 @@ pub struct AppMixerRow {
     pub bypassed_for_call: bool,
     pub failed_open: bool,
     /// True when the app has an explicit saved `rule.output_uid` whose backing hardware/group
-    /// is currently offline, so SoundMix is falling back to the system default output.
+    /// is currently offline, so MeowSound is falling back to the system default output.
     pub route_fallback: bool,
     /// True when the app is actively playing output audio AND has sustained output past
-    /// `ACTIVE_OUTPUT_DEBOUNCE` (or was already playing when SoundMix started), filtering out
+    /// `ACTIVE_OUTPUT_DEBOUNCE` (or was already playing when MeowSound started), filtering out
     /// fleeting notification sounds for unpinned apps.
     pub output_sustained: bool,
     /// True when the user starred/pinned this app so it stays in the Applications list.
@@ -104,7 +104,7 @@ pub struct MixerSnapshot {
     pub output_volume: Option<f32>,
     pub output_muted: Option<bool>,
     /// True when the active default output lacks native hardware volume (e.g. HDMI / USB DAC /
-    /// Output Group) and SoundMix is providing software volume & Super Volume Keys.
+    /// Output Group) and MeowSound is providing software volume & Super Volume Keys.
     pub output_volume_is_software: bool,
     pub input_volume: Option<f32>,
     pub input_muted: Option<bool>,
@@ -119,7 +119,7 @@ pub struct MixerSnapshot {
     /// an active `AudioDeviceDuck` exemption on an output device.
     pub call_unduck_active: bool,
     pub permission_suspected_denied: bool,
-    pub config: SoundMixConfig,
+    pub config: MeowSoundConfig,
 }
 
 /// Atomic UID-based mutation on an Output or Input auto-switch priority list so rapid UI edits
@@ -364,7 +364,7 @@ impl AudioEngineHandle {
     /// Spawns the engine thread with default config path and optional UI change callback.
     #[must_use]
     pub fn start(on_change: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
-        Self::start_with_config_path(SoundMixConfig::default_path(), on_change)
+        Self::start_with_config_path(MeowSoundConfig::default_path(), on_change)
     }
 
     /// Spawns the engine thread with an explicit config path (useful for tests/CLI).
@@ -376,7 +376,7 @@ impl AudioEngineHandle {
         let (cmd_tx, cmd_rx) = crossbeam_channel::bounded::<EngineCommand>(128);
         // Load persisted preferences synchronously before returning so UI/hotkeys never observe
         // default preferences (e.g. transiently registering disabled hotkeys) during startup.
-        let initial_config = SoundMixConfig::load_from(&config_path);
+        let initial_config = MeowSoundConfig::load_from(&config_path);
         let snapshot = Arc::new(RwLock::new(MixerSnapshot {
             config: initial_config.clone(),
             ..MixerSnapshot::default()
@@ -385,13 +385,13 @@ impl AudioEngineHandle {
         let notify_clone = on_change.clone();
 
         let worker = thread::Builder::new()
-            .name("sound-mix-engine".into())
+            .name("meow-sound-engine".into())
             .spawn(move || {
                 let mut runner =
                     EngineRunner::new(config_path, initial_config, snap_clone, notify_clone);
                 runner.run(&cmd_rx);
             })
-            .expect("failed to spawn sound-mix-engine thread");
+            .expect("failed to spawn meow-sound-engine thread");
 
         Self {
             cmd_tx,
@@ -556,7 +556,7 @@ struct DeviceFingerprint {
 
 struct EngineRunner {
     config_path: PathBuf,
-    config: SoundMixConfig,
+    config: MeowSoundConfig,
     config_dirty_since: Option<Instant>,
     snapshot: Arc<RwLock<MixerSnapshot>>,
     on_change: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -604,7 +604,7 @@ struct EngineRunner {
     last_au_statuses: HashMap<String, Vec<AuSlotStatus>>,
     last_denoise_live: HashMap<String, bool>,
     devices: Vec<AudioDeviceInfo>,
-    /// Fingerprints strictly for non-SoundMix hardware/virtual devices (prevents self-loops).
+    /// Fingerprints strictly for non-MeowSound hardware/virtual devices (prevents self-loops).
     device_fingerprints: HashMap<String, DeviceFingerprint>,
     apps: Vec<AudioAppInfo>,
     /// Currently running macOS GUI bundle IDs (tracks liveness for pinned apps not yet in Core Audio).
@@ -648,7 +648,7 @@ struct HardwareControlState {
 impl EngineRunner {
     fn new(
         config_path: PathBuf,
-        config: SoundMixConfig,
+        config: MeowSoundConfig,
         snapshot: Arc<RwLock<MixerSnapshot>>,
         on_change: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
@@ -659,10 +659,10 @@ impl EngineRunner {
         {
             let orphan_default_out = default_device_uid(DeviceKind::Output)
                 .ok()
-                .filter(|u| is_soundmix_group_uid(u));
+                .filter(|u| is_meowsound_group_uid(u));
             let orphan_default_sys = default_device_uid(DeviceKind::SystemAlert)
                 .ok()
-                .filter(|u| is_soundmix_group_uid(u));
+                .filter(|u| is_meowsound_group_uid(u));
             let _ = destroy_orphan_output_groups(lock);
             (
                 config
@@ -674,7 +674,7 @@ impl EngineRunner {
             )
         } else {
             warn!(
-                "Another SoundMix instance owns Output Groups; skipping orphan sweep and group publication"
+                "Another MeowSound instance owns Output Groups; skipping orphan sweep and group publication"
             );
             (None, None)
         };
@@ -806,7 +806,7 @@ impl EngineRunner {
                 recv(cmd_rx) -> msg => {
                     match msg {
                         Ok(EngineCommand::Shutdown) | Err(_) => {
-                            info!("Shutting down SoundMix audio engine");
+                            info!("Shutting down MeowSound audio engine");
                             break;
                         }
                         Ok(cmd) => self.handle_command(cmd),
@@ -847,7 +847,7 @@ impl EngineRunner {
         }
 
         // Clean tear-down: flush pending config, restore default output if it pointed to a
-        // SoundMix group, drop all taps, destroy output groups, release AudioDeviceDuck holds.
+        // MeowSound group, drop all taps, destroy output groups, release AudioDeviceDuck holds.
         self.flush_config();
         self.taps.clear();
         self.restore_default_output_if_in_groups(None);
@@ -865,7 +865,7 @@ impl EngineRunner {
                             self.pending_default_output_uid = None;
                             self.pending_auto_switch_output = None;
                             self.prev_default_output_uid = Some(uid.clone());
-                            let next_pref = is_soundmix_group_uid(&uid)
+                            let next_pref = is_meowsound_group_uid(&uid)
                                 .then(|| uid.trim_start_matches(GROUP_UID_PREFIX).to_owned());
                             if self.config.preferred_default_output_group_id != next_pref {
                                 self.config.preferred_default_output_group_id = next_pref;
@@ -2231,7 +2231,7 @@ impl EngineRunner {
                         self.pending_default_output_uid = None;
                         self.pending_auto_switch_output = None;
                         next_out_def = Some(target_uid.clone());
-                        let next_pref = is_soundmix_group_uid(&target_uid)
+                        let next_pref = is_meowsound_group_uid(&target_uid)
                             .then(|| target_uid.trim_start_matches(GROUP_UID_PREFIX).to_owned());
                         if self.config.preferred_default_output_group_id != next_pref {
                             self.config.preferred_default_output_group_id = next_pref;
@@ -2305,14 +2305,14 @@ impl EngineRunner {
             .collect()
     }
 
-    /// If the macOS default output or alert device currently points to a SoundMix Output Group
+    /// If the macOS default output or alert device currently points to a MeowSound Output Group
     /// that is being deleted, emptied, or shut down, restores the group's own first live member
     /// (clock master) first so audio stays on the user's active headphones/DAC instead of jumping
     /// unexpectedly to laptop speakers, falling back to Built-In Speakers only if no group member is live.
     fn restore_default_output_if_in_groups(&self, only_uid: Option<&str>) {
         let matches_target = |uid: &str| match only_uid {
             Some(target) => uid == target,
-            None => is_soundmix_group_uid(uid),
+            None => is_meowsound_group_uid(uid),
         };
         let global_fallback = self
             .devices
@@ -2347,7 +2347,7 @@ impl EngineRunner {
 
     /// Refreshes devices and returns `(devices_changed, changed_hw_uids)`.
     ///
-    /// Ignores SoundMix's own Output Groups when diffing `device_fingerprints` so creating or
+    /// Ignores MeowSound's own Output Groups when diffing `device_fingerprints` so creating or
     /// rebuilding a group NEVER self-triggers a `HW_DEVICES` rebuild loop.
     fn refresh_devices_and_diff(&mut self) -> (bool, HashSet<String>) {
         let mut changed_hw_uids = HashSet::new();
@@ -2357,7 +2357,7 @@ impl EngineRunner {
 
         let mut next_fps = HashMap::with_capacity(devs.len());
         for d in &devs {
-            if d.is_soundmix_group() {
+            if d.is_meowsound_group() {
                 continue;
             }
             let fp = DeviceFingerprint {
@@ -2510,11 +2510,11 @@ impl EngineRunner {
         }
 
         // Sync persisted default-group preference with confirmed external default changes
-        // (e.g. `sound-mix -o Speakers` or macOS Sound Settings) when no rebuild restore is pending.
+        // (e.g. `meow-sound -o Speakers` or macOS Sound Settings) when no rebuild restore is pending.
         if self.pending_default_output_uid.is_none()
             && let Ok(live_out) = default_device_uid(DeviceKind::Output)
         {
-            if is_soundmix_group_uid(&live_out) {
+            if is_meowsound_group_uid(&live_out) {
                 let live_id = live_out.trim_start_matches(GROUP_UID_PREFIX).to_owned();
                 if self.groups.contains_key(&live_id)
                     && self.config.preferred_default_output_group_id.as_deref()
@@ -2613,7 +2613,7 @@ impl EngineRunner {
             .or_else(|| {
                 live_defaults
                     .iter()
-                    .find(|d| d.transport != TransportKind::Virtual && !d.is_soundmix_group())
+                    .find(|d| d.transport != TransportKind::Virtual && !d.is_meowsound_group())
             })
             .or_else(|| live_defaults.first())
             .map(|d| d.uid.clone());
@@ -2741,14 +2741,14 @@ impl EngineRunner {
         changed
     }
 
-    /// Resolves a logical output target UID (hardware device OR SoundMix Output Group)
+    /// Resolves a logical output target UID (hardware device OR MeowSound Output Group)
     /// into concrete live hardware sub-device UIDs suitable for `ProcessTapSession`.
     fn resolve_tap_hw_outputs(
         &self,
         logical_uid: &str,
         live_output_uids: &HashSet<&str>,
     ) -> Vec<String> {
-        if is_soundmix_group_uid(logical_uid) {
+        if is_meowsound_group_uid(logical_uid) {
             if let Some(session) = self.groups.values().find(|g| g.uid() == logical_uid) {
                 return session
                     .active_member_uids()
@@ -2828,7 +2828,7 @@ impl EngineRunner {
             let rule = self.config.rule_for(&app.app_key);
 
             // Resolve the app's real output target:
-            // - Live explicit SoundMix route takes precedence.
+            // - Live explicit MeowSound route takes precedence.
             // - Offline explicit route (e.g. disconnected Bluetooth) falls back cleanly to system default.
             // - Otherwise ("Follow System Output"), follow system default transitions promptly,
             //   preserve unambiguous non-default outputs (DAWs / in-app USB DAC picks), and keep
@@ -2867,7 +2867,7 @@ impl EngineRunner {
                     .iter()
                     .find(|d| d.object_id == obj_id && d.is_alive && d.output_channels > 0)
                 {
-                    if !dev.is_soundmix_private() && !unique_observed.contains(&dev.uid.as_str()) {
+                    if !dev.is_meowsound_private() && !unique_observed.contains(&dev.uid.as_str()) {
                         unique_observed.push(dev.uid.as_str());
                     }
                 } else {
@@ -3520,7 +3520,7 @@ impl EngineRunner {
 #[allow(clippy::too_many_arguments)]
 fn merge_and_sort_app_rows(
     live_apps: &[AudioAppInfo],
-    config: &SoundMixConfig,
+    config: &MeowSoundConfig,
     running_bundle_ids: &HashSet<String>,
     tapped_keys: &HashSet<&str>,
     denoise_live_keys: &HashSet<&str>,
@@ -3798,7 +3798,7 @@ mod tests {
 
     #[test]
     fn merge_and_sort_synthesizes_offline_and_running_pins_in_order() {
-        let mut cfg = SoundMixConfig::default();
+        let mut cfg = MeowSoundConfig::default();
         cfg.pinned_apps.push(PinnedAppConfig {
             app_key: "com.spotify.client".into(),
             display_name: "Spotify".into(),
@@ -3859,7 +3859,7 @@ mod tests {
 
     #[test]
     fn merge_deduplicates_case_insensitive_bundle_ids_and_preserves_pin_bundle_path() {
-        let mut cfg = SoundMixConfig::default();
+        let mut cfg = MeowSoundConfig::default();
         cfg.pinned_apps.push(PinnedAppConfig {
             app_key: "com.apple.Safari".into(),
             display_name: "Safari".into(),

@@ -1,29 +1,41 @@
 #!/usr/bin/env bash
-# Generates a native macOS squircle mixer icon (SoundMix.icns) using CoreGraphics + iconutil.
+# Generates a native macOS squircle cat-face icon (MeowSound.icns) from assets/MeowSoundIcon.png.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-OUT_ICNS="${1:-${ROOT_DIR}/target/SoundMix.icns}"
+OUT_ICNS="${1:-${ROOT_DIR}/target/MeowSound.icns}"
+SRC_PNG="${2:-${ROOT_DIR}/assets/MeowSoundIcon.png}"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
-ICONSET="${TMP_DIR}/SoundMix.iconset"
+ICONSET="${TMP_DIR}/MeowSound.iconset"
 mkdir -p "${ICONSET}"
 
-if ! command -v swift >/dev/null 2>&1; then
-  echo "Error: swift (Xcode Command Line Tools) is required to generate SoundMix.icns" >&2
+if [[ ! -f "${SRC_PNG}" ]]; then
+  echo "Error: source icon artwork not found at '${SRC_PNG}'" >&2
   exit 1
 fi
 
-swift - "${ICONSET}" <<'SWIFT'
+if ! command -v swift >/dev/null 2>&1; then
+  echo "Error: swift (Xcode Command Line Tools) is required to generate MeowSound.icns" >&2
+  exit 1
+fi
+
+swift - "${SRC_PNG}" "${ICONSET}" <<'SWIFT'
 import AppKit
 import CoreGraphics
 import Foundation
 
-let outDir = CommandLine.arguments[1]
+let srcPath = CommandLine.arguments[1]
+let outDir = CommandLine.arguments[2]
 
 func fail(_ msg: String) -> Never {
     fputs("make_icon.sh: \(msg)\n", stderr)
     exit(1)
+}
+
+guard let srcImage = NSImage(contentsOfFile: srcPath),
+      let srcCg = srcImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+    fail("Failed to load source PNG at \(srcPath)")
 }
 
 func renderIcon(px: Int, filename: String) {
@@ -50,6 +62,7 @@ func renderIcon(px: Int, filename: String) {
     NSGraphicsContext.saveGraphicsState()
     NSGraphicsContext.current = gctx
     let ctx = gctx.cgContext
+    ctx.interpolationQuality = .high
 
     // Transparent margin matching macOS Big Sur / Sequoia / Tahoe squircle icon grid
     let pad = size * 0.09
@@ -57,59 +70,32 @@ func renderIcon(px: Int, filename: String) {
     let radius = rect.width * 0.225
     let bgPath = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
 
-    // Deep graphite-to-indigo gradient background
+    // Subtle macOS icon drop shadow under the squircle (only visible at >= 32px)
+    if px >= 32 {
+        ctx.saveGState()
+        ctx.setShadow(
+            offset: CGSize(width: 0, height: -size * 0.015),
+            blur: size * 0.028,
+            color: CGColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 0.35)
+        )
+        ctx.addPath(bgPath)
+        ctx.setFillColor(CGColor(red: 0.08, green: 0.10, blue: 0.16, alpha: 1.0))
+        ctx.fillPath()
+        ctx.restoreGState()
+    }
+
+    // Clip to squircle and draw the cat-face artwork
     ctx.saveGState()
     ctx.addPath(bgPath)
     ctx.clip()
-    let cs = CGColorSpaceCreateDeviceRGB()
-    let colors = [
-        CGColor(red: 0.11, green: 0.13, blue: 0.20, alpha: 1.0),
-        CGColor(red: 0.06, green: 0.07, blue: 0.11, alpha: 1.0),
-    ] as CFArray
-    if let grad = CGGradient(colorsSpace: cs, colors: colors, locations: [0.0, 1.0]) {
-        ctx.drawLinearGradient(
-            grad,
-            start: CGPoint(x: rect.midX, y: rect.maxY),
-            end: CGPoint(x: rect.midX, y: rect.minY),
-            options: []
-        )
-    }
+    ctx.draw(srcCg, in: rect)
     ctx.restoreGState()
 
-    // Subtle crisp border
+    // Crisp subtle inner edge highlight
     ctx.addPath(bgPath)
     ctx.setStrokeColor(CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.14))
-    ctx.setLineWidth(max(1.0, size * 0.014))
+    ctx.setLineWidth(max(1.0, size * 0.012))
     ctx.strokePath()
-
-    // 3 vertical audio mixer faders (cyan/teal accent + crisp white thumbs)
-    let trackW = rect.width * 0.075
-    let trackH = rect.height * 0.56
-    let trackY = rect.minY + (rect.height - trackH) * 0.5
-    let xOffsets: [CGFloat] = [0.28, 0.50, 0.72]
-    let levels: [CGFloat] = [0.68, 0.34, 0.80]
-    let knobR = rect.width * 0.088
-
-    for (idx, xf) in xOffsets.enumerated() {
-        let cx = rect.minX + rect.width * xf
-        let tRect = CGRect(x: cx - trackW * 0.5, y: trackY, width: trackW, height: trackH)
-        let tPath = CGPath(roundedRect: tRect, cornerWidth: trackW * 0.5, cornerHeight: trackW * 0.5, transform: nil)
-        ctx.addPath(tPath)
-        ctx.setFillColor(CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.18))
-        ctx.fillPath()
-
-        let fillH = trackH * levels[idx]
-        let fRect = CGRect(x: cx - trackW * 0.5, y: trackY, width: trackW, height: fillH)
-        let fPath = CGPath(roundedRect: fRect, cornerWidth: trackW * 0.5, cornerHeight: trackW * 0.5, transform: nil)
-        ctx.addPath(fPath)
-        ctx.setFillColor(CGColor(red: 0.24, green: 0.78, blue: 0.96, alpha: 1.0))
-        ctx.fillPath()
-
-        let ky = trackY + fillH
-        let kRect = CGRect(x: cx - knobR, y: ky - knobR, width: knobR * 2, height: knobR * 2)
-        ctx.setFillColor(CGColor(red: 0.98, green: 0.99, blue: 1.0, alpha: 1.0))
-        ctx.fillEllipse(in: kRect)
-    }
 
     NSGraphicsContext.restoreGraphicsState()
     guard let data = rep.representation(using: .png, properties: [:]) else {

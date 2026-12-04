@@ -4046,6 +4046,79 @@ dependencies = [
 ]
 
 [[package]]
+name = "meow-sound-app"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "crossbeam-channel",
+ "gpui-kit",
+ "meow-sound-dsp",
+ "meow-sound-engine",
+ "meow-sound-hal",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "raw-window-handle",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "meow-sound-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "meow-sound-dsp",
+ "meow-sound-engine",
+ "meow-sound-hal",
+ "serde_json",
+]
+
+[[package]]
+name = "meow-sound-dsp"
+version = "0.1.0"
+dependencies = [
+ "meow-sound-rnnoise",
+]
+
+[[package]]
+name = "meow-sound-engine"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-channel",
+ "directories",
+ "meow-sound-dsp",
+ "meow-sound-hal",
+ "serde",
+ "thiserror 2.0.21",
+ "toml 0.8.23",
+ "tracing",
+]
+
+[[package]]
+name = "meow-sound-hal"
+version = "0.1.0"
+dependencies = [
+ "cidre",
+ "crossbeam-channel",
+ "libc",
+ "meow-sound-dsp",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "serde",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "meow-sound-rnnoise"
+version = "0.1.0"
+dependencies = [
+ "realfft",
+]
+
+[[package]]
 name = "mime"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6352,79 +6425,6 @@ checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "sound-mix-app"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "crossbeam-channel",
- "gpui-kit",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "raw-window-handle",
- "sound-mix-dsp",
- "sound-mix-engine",
- "sound-mix-hal",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "sound-mix-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "serde_json",
- "sound-mix-dsp",
- "sound-mix-engine",
- "sound-mix-hal",
-]
-
-[[package]]
-name = "sound-mix-dsp"
-version = "0.1.0"
-dependencies = [
- "sound-mix-rnnoise",
-]
-
-[[package]]
-name = "sound-mix-engine"
-version = "0.1.0"
-dependencies = [
- "crossbeam-channel",
- "directories",
- "serde",
- "sound-mix-dsp",
- "sound-mix-hal",
- "thiserror 2.0.21",
- "toml 0.8.23",
- "tracing",
-]
-
-[[package]]
-name = "sound-mix-hal"
-version = "0.1.0"
-dependencies = [
- "cidre",
- "crossbeam-channel",
- "libc",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "serde",
- "sound-mix-dsp",
- "thiserror 2.0.21",
- "tracing",
-]
-
-[[package]]
-name = "sound-mix-rnnoise"
-version = "0.1.0"
-dependencies = [
- "realfft",
 ]
 
 [[package]]

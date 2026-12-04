@@ -4,7 +4,7 @@
 //! 1. The user explicitly enabled Super Volume Keys in Settings,
 //! 2. macOS Accessibility permission (`AXIsProcessTrusted`) is granted, AND
 //! 3. The active macOS default output device currently lacks native hardware volume control
-//!    (e.g. HDMI/DisplayPort monitor, fixed-level USB DAC, or SoundMix Output Group).
+//!    (e.g. HDMI/DisplayPort monitor, fixed-level USB DAC, or MeowSound Output Group).
 //!
 //! When the active output has native hardware volume (e.g. MacBook Pro Speakers), every event
 //! passes through untouched so macOS handles volume natively with zero interference.
@@ -93,7 +93,7 @@ unsafe extern "C" {
     static kCFRunLoopCommonModes: *const c_void;
 }
 
-/// Returns true if macOS Accessibility permission is currently granted to SoundMix.
+/// Returns true if macOS Accessibility permission is currently granted to MeowSound.
 #[must_use]
 pub fn is_accessibility_trusted() -> bool {
     // SAFETY: Standard ApplicationServices query; safe from any thread.

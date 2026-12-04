@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! `sound-mix` CLI — compatible with `nriley/SoundSource` flags plus modern per-app inspection,
+//! `meow-sound` CLI — compatible with `nriley/SoundSource` flags plus modern per-app inspection,
 //! Multi-Device Output Group diagnostics, EQ presets, and live Process Tap verification (`tap-test`).
 
 use std::env;
@@ -9,12 +9,12 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use sound_mix_dsp::{EQ_BAND_COUNT, EQ_PRESETS, MAX_BOOST_GAIN, slider_to_linear_gain};
-use sound_mix_engine::{SoundMixConfig, app_keys_match, canonical_app_key};
-use sound_mix_hal::{
+use meow_sound_dsp::{EQ_BAND_COUNT, EQ_PRESETS, MAX_BOOST_GAIN, slider_to_linear_gain};
+use meow_sound_engine::{MeowSoundConfig, app_keys_match, canonical_app_key};
+use meow_sound_hal::{
     AudioDeviceInfo, CallDuckingGuard, DeviceKind, GROUP_UID_PREFIX, OutputGroupSession,
     ProcessTapSession, TapInitialDsp, default_device_uid, get_alert_volume, get_device_mute,
-    get_device_volume, is_soundmix_group_uid, list_audio_apps, list_audio_unit_effects,
+    get_device_volume, is_meowsound_group_uid, list_audio_apps, list_audio_unit_effects,
     list_devices, list_running_gui_bundle_ids, select_group_members, set_alert_volume,
     set_default_device_by_uid, set_device_mute, set_device_volume,
 };
@@ -22,10 +22,10 @@ use sound_mix_hal::{
 fn print_usage() {
     eprintln!(
         "\
-usage: sound-mix [-ios] [device]
-   or: sound-mix [-IOS] volume
-   or: sound-mix [-Mm]
-   or: sound-mix <devices|apps|groups|presets|effects|doctor|tap-test|group-test> [args]
+usage: meow-sound [-ios] [device]
+   or: meow-sound [-IOS] volume
+   or: meow-sound [-Mm]
+   or: meow-sound <devices|apps|groups|presets|effects|doctor|tap-test|group-test> [args]
 
 nriley/SoundSource compatible flags:
   -i [device]   display or set default input device (by name or UID)
@@ -86,7 +86,7 @@ fn find_device<'a>(
 
 fn print_summary() -> Result<()> {
     let devices = list_devices()?;
-    let cfg = SoundMixConfig::load_from(&SoundMixConfig::default_path());
+    let cfg = MeowSoundConfig::load_from(&MeowSoundConfig::default_path());
     let def_out = default_device_uid(DeviceKind::Output).ok();
     let def_in = default_device_uid(DeviceKind::Input).ok();
     let def_sys = default_device_uid(DeviceKind::SystemAlert).ok();
@@ -160,7 +160,7 @@ fn print_summary() -> Result<()> {
 
 fn cmd_devices(json: bool) -> Result<()> {
     let devices = list_devices()?;
-    let cfg = SoundMixConfig::load_from(&SoundMixConfig::default_path());
+    let cfg = MeowSoundConfig::load_from(&MeowSoundConfig::default_path());
     if json {
         let enriched: Vec<serde_json::Value> = devices
             .iter()
@@ -204,14 +204,14 @@ fn cmd_devices(json: bool) -> Result<()> {
 }
 
 struct CliAppEntry {
-    info: sound_mix_hal::AudioAppInfo,
+    info: meow_sound_hal::AudioAppInfo,
     is_pinned: bool,
     is_running: bool,
     is_live: bool,
 }
 
 fn cmd_apps(active_only: bool, json: bool) -> Result<()> {
-    let cfg = SoundMixConfig::load_from(&SoundMixConfig::default_path());
+    let cfg = MeowSoundConfig::load_from(&MeowSoundConfig::default_path());
     let running = list_running_gui_bundle_ids();
     let mut apps = list_audio_apps()?;
     if active_only {
@@ -245,7 +245,7 @@ fn cmd_apps(active_only: bool, json: bool) -> Result<()> {
         }
         let is_running = running.contains(&canonical_app_key(&pinned.app_key));
         entries.push(CliAppEntry {
-            info: sound_mix_hal::AudioAppInfo {
+            info: meow_sound_hal::AudioAppInfo {
                 app_key: pinned.app_key.clone(),
                 display_name: pinned.display_name.clone(),
                 bundle_id: (!pinned.app_key.starts_with("exec:")).then(|| pinned.app_key.clone()),
@@ -314,7 +314,7 @@ fn cmd_apps(active_only: bool, json: bool) -> Result<()> {
 }
 
 fn cmd_groups() -> Result<()> {
-    let cfg = SoundMixConfig::load_from(&SoundMixConfig::default_path());
+    let cfg = MeowSoundConfig::load_from(&MeowSoundConfig::default_path());
     let devices = list_devices()?;
     if cfg.output_groups.is_empty() {
         println!("No Multi-Device Output Groups configured yet.");
@@ -339,7 +339,7 @@ fn cmd_presets() {
     for p in EQ_PRESETS {
         println!("{:<18} {:<16} {:?}", p.id, p.name, p.gains_db);
     }
-    let cfg = SoundMixConfig::load_from(&SoundMixConfig::default_path());
+    let cfg = MeowSoundConfig::load_from(&MeowSoundConfig::default_path());
     for p in &cfg.custom_eq_presets {
         println!("{:<18} {:<16} {:?} [custom]", p.id, p.name, p.gains_db);
     }
@@ -350,7 +350,7 @@ fn cmd_effects(args: &[String]) -> Result<()> {
     for arg in args {
         match arg.as_str() {
             "--json" => json = true,
-            other => bail!("unknown effects flag: {other} (usage: sound-mix effects [--json])"),
+            other => bail!("unknown effects flag: {other} (usage: meow-sound effects [--json])"),
         }
     }
     let effects = list_audio_unit_effects();
@@ -384,7 +384,7 @@ fn cmd_effects(args: &[String]) -> Result<()> {
 }
 
 fn cmd_doctor() -> Result<()> {
-    println!("=== SoundMix System Doctor ===");
+    println!("=== MeowSound System Doctor ===");
     let ark_driver = Path::new("/Library/Audio/Plug-Ins/HAL/ARK.driver");
     if ark_driver.exists() {
         println!(
@@ -425,7 +425,7 @@ fn cmd_doctor() -> Result<()> {
         if def_in.as_deref() == Some(d.uid.as_str()) {
             tags.push("DEFAULT_IN");
         }
-        if d.is_soundmix_group() {
+        if d.is_meowsound_group() {
             tags.push("OUTPUT_GROUP");
         }
         if d.is_bluetooth() && d.sample_rate <= 16_000.0 {
@@ -470,7 +470,7 @@ fn cmd_group_test(args: &[String]) -> Result<()> {
         }
     }
     if queries.is_empty() {
-        bail!("usage: sound-mix group-test <dev1> [dev2...] [--seconds 2]");
+        bail!("usage: meow-sound group-test <dev1> [dev2...] [--seconds 2]");
     }
     let devices = list_devices()?;
     let mut member_uids = Vec::new();
@@ -489,7 +489,7 @@ fn cmd_group_test(args: &[String]) -> Result<()> {
     );
     let session = OutputGroupSession::create(
         format!("cli-test-{}", std::process::id()),
-        "SoundMix CLI Test Group".into(),
+        "MeowSound CLI Test Group".into(),
         plan.live_ordered_uids,
     )?;
     let uid = session.uid().to_owned();
@@ -506,7 +506,7 @@ fn cmd_group_test(args: &[String]) -> Result<()> {
 fn cmd_tap_test(args: &[String]) -> Result<()> {
     let Some(app_query) = args.first() else {
         bail!(
-            "usage: sound-mix tap-test <app-name-or-bundle-id> [--volume 0.5] [--preset <id>] [--denoise] [--output <name|uid>] [--seconds 5] [--unduck]"
+            "usage: meow-sound tap-test <app-name-or-bundle-id> [--volume 0.5] [--preset <id>] [--denoise] [--output <name|uid>] [--seconds 5] [--unduck]"
         );
     };
     let mut volume = 0.5_f32;
@@ -552,11 +552,11 @@ fn cmd_tap_test(args: &[String]) -> Result<()> {
         }
     }
 
-    let cfg = SoundMixConfig::load_from(&SoundMixConfig::default_path());
+    let cfg = MeowSoundConfig::load_from(&MeowSoundConfig::default_path());
     let (eq_enabled, eq_bands) = if let Some(ref pid) = preset_id {
         let (_, is_flat, gains) = cfg
             .resolve_eq_preset(pid)
-            .with_context(|| format!("unknown EQ preset '{pid}' (run `sound-mix presets`)"))?;
+            .with_context(|| format!("unknown EQ preset '{pid}' (run `meow-sound presets`)"))?;
         (!is_flat, gains)
     } else {
         (false, [0.0; EQ_BAND_COUNT])
@@ -584,16 +584,16 @@ fn cmd_tap_test(args: &[String]) -> Result<()> {
         default_device_uid(DeviceKind::Output)?
     };
 
-    // Expand SoundMix Output Group UIDs to their live hardware members so we never build
+    // Expand MeowSound Output Group UIDs to their live hardware members so we never build
     // a forbidden nested Core Audio aggregate.
-    let hw_output_uids = if is_soundmix_group_uid(&target_uid) {
+    let hw_output_uids = if is_meowsound_group_uid(&target_uid) {
         let group_id = target_uid.trim_start_matches(GROUP_UID_PREFIX);
         let group = cfg
             .output_groups
             .iter()
             .find(|g| g.id == group_id)
             .with_context(|| {
-                format!("output group '{target_uid}' is not present in SoundMix config")
+                format!("output group '{target_uid}' is not present in MeowSound config")
             })?;
         let plan = select_group_members(&devices, &group.member_uids);
         if plan.live_ordered_uids.is_empty() {
@@ -734,7 +734,7 @@ fn run() -> Result<()> {
                     .find(|d| d.uid == uid)
                     .is_some_and(AudioDeviceInfo::supports_software_volume);
                 if is_sw {
-                    let cfg = SoundMixConfig::load_from(&SoundMixConfig::default_path());
+                    let cfg = MeowSoundConfig::load_from(&MeowSoundConfig::default_path());
                     println!("{:.3}", cfg.device_software_volume_for(&uid).volume);
                 } else {
                     println!("{:.3}", get_device_volume(&uid, false)?);
@@ -752,7 +752,7 @@ fn run() -> Result<()> {
                     .is_some_and(AudioDeviceInfo::supports_software_volume)
                 {
                     bail!(
-                        "default output uses SoundMix software volume (no hardware mute); use the SoundMix menu bar app, ⌃⌥⌘M, or Super Volume Keys"
+                        "default output uses MeowSound software volume (no hardware mute); use the MeowSound menu bar app, ⌃⌥⌘M, or Super Volume Keys"
                     );
                 }
                 set_device_mute(&uid, false, true)?;
@@ -766,7 +766,7 @@ fn run() -> Result<()> {
                     .is_some_and(AudioDeviceInfo::supports_software_volume)
                 {
                     bail!(
-                        "default output uses SoundMix software volume (no hardware mute); use the SoundMix menu bar app, ⌃⌥⌘M, or Super Volume Keys"
+                        "default output uses MeowSound software volume (no hardware mute); use the MeowSound menu bar app, ⌃⌥⌘M, or Super Volume Keys"
                     );
                 }
                 set_device_mute(&uid, false, false)?;
@@ -804,7 +804,7 @@ fn run() -> Result<()> {
                     .is_some_and(AudioDeviceInfo::supports_software_volume)
                 {
                     bail!(
-                        "default output uses SoundMix software volume (no hardware volume control); adjust it via the SoundMix menu bar app, ⌃⌥⌘↑/↓, or Super Volume Keys"
+                        "default output uses MeowSound software volume (no hardware volume control); adjust it via the MeowSound menu bar app, ⌃⌥⌘↑/↓, or Super Volume Keys"
                     );
                 }
                 set_device_volume(&uid, false, vol)?;
@@ -840,7 +840,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("sound-mix: {err:#}");
+            eprintln!("meow-sound: {err:#}");
             ExitCode::FAILURE
         }
     }

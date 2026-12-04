@@ -236,7 +236,7 @@ fn running_app_meta(pid: i32) -> RunningAppMeta {
 }
 
 /// Lists lowercased bundle identifiers of all currently running macOS applications
-/// (excluding SoundMix itself). Used to distinguish running-but-silent pinned apps from truly
+/// (excluding MeowSound itself). Used to distinguish running-but-silent pinned apps from truly
 /// closed apps regardless of activation policy (`Regular`, `Accessory`, or `Prohibited`).
 #[must_use]
 pub fn list_running_gui_bundle_ids() -> HashSet<String> {
@@ -250,6 +250,7 @@ pub fn list_running_gui_bundle_ids() -> HashSet<String> {
             }
             if let Some(bid) = app.bundleIdentifier().map(|s| s.to_string())
                 && !bid.is_empty()
+                && !bid.eq_ignore_ascii_case("dev.meowsound.app")
                 && !bid.eq_ignore_ascii_case("dev.soundmix.app")
             {
                 ids.insert(bid.to_ascii_lowercase());
@@ -261,7 +262,7 @@ pub fn list_running_gui_bundle_ids() -> HashSet<String> {
 
 /// Lists all audio-capable applications grouped by responsible parent app.
 ///
-/// Automatically excludes SoundMix's own PID to prevent feedback loops, and wraps
+/// Automatically excludes MeowSound's own PID to prevent feedback loops, and wraps
 /// AppKit/Foundation queries in an `autoreleasepool` so background worker threads
 /// never leak autoreleased Obj-C objects.
 pub fn list_audio_apps() -> Result<Vec<AudioAppInfo>> {
@@ -403,7 +404,8 @@ fn list_audio_apps_inner() -> Result<Vec<AudioAppInfo>> {
 fn is_excluded_daemon_bundle(bundle_id: &str) -> bool {
     matches!(
         bundle_id,
-        "dev.soundmix.app"
+        "dev.meowsound.app"
+            | "dev.soundmix.app"
             | "com.apple.audio.coreaudiod"
             | "com.apple.systemsoundserverd"
             | "com.apple.Siri"

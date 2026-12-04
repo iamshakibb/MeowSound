@@ -55,19 +55,21 @@ pub struct AudioDeviceInfo {
     pub supports_input_volume: bool,
 }
 
-/// UID prefix for SoundMix's user-facing stacked Multi-Device Output Groups.
-pub const GROUP_UID_PREFIX: &str = "dev.soundmix.group.";
+/// UID prefix for MeowSound's user-facing stacked Multi-Device Output Groups.
+pub const GROUP_UID_PREFIX: &str = "dev.meowsound.group.";
+/// Legacy UID prefix from earlier SoundMix releases (recognized for smooth migration & orphan sweeps).
+pub const LEGACY_GROUP_UID_PREFIX: &str = "dev.soundmix.group.";
 
-/// Builds the stable Core Audio UID for a SoundMix Multi-Device Output Group.
+/// Builds the stable Core Audio UID for a MeowSound Multi-Device Output Group.
 #[must_use]
 pub fn group_uid_for_id(group_id: &str) -> String {
     format!("{GROUP_UID_PREFIX}{group_id}")
 }
 
-/// Returns `true` when `uid` identifies a SoundMix Multi-Device Output Group.
+/// Returns `true` when `uid` identifies a MeowSound (or legacy SoundMix) Multi-Device Output Group.
 #[must_use]
-pub fn is_soundmix_group_uid(uid: &str) -> bool {
-    uid.starts_with(GROUP_UID_PREFIX)
+pub fn is_meowsound_group_uid(uid: &str) -> bool {
+    uid.starts_with(GROUP_UID_PREFIX) || uid.starts_with(LEGACY_GROUP_UID_PREFIX)
 }
 
 impl AudioDeviceInfo {
@@ -80,43 +82,43 @@ impl AudioDeviceInfo {
     }
 
     #[must_use]
-    pub fn is_soundmix_private(&self) -> bool {
-        self.uid.starts_with("dev.soundmix.agg.")
+    pub fn is_meowsound_private(&self) -> bool {
+        self.uid.starts_with("dev.meowsound.agg.") || self.uid.starts_with("dev.soundmix.agg.")
     }
 
     #[must_use]
-    pub fn is_soundmix_group(&self) -> bool {
-        is_soundmix_group_uid(&self.uid)
+    pub fn is_meowsound_group(&self) -> bool {
+        is_meowsound_group_uid(&self.uid)
     }
 
     /// True when this device can safely be included as a sub-device inside a
-    /// SoundMix Multi-Device Output Group (excludes private/public aggregates to
+    /// MeowSound Multi-Device Output Group (excludes private/public aggregates to
     /// prevent Core Audio nested-aggregate faults).
     #[must_use]
     pub fn is_eligible_group_member(&self) -> bool {
         self.output_channels > 0
             && self.is_alive
-            && !self.is_soundmix_private()
-            && !self.is_soundmix_group()
+            && !self.is_meowsound_private()
+            && !self.is_meowsound_group()
             && self.transport != TransportKind::Aggregate
     }
 
     /// True when `ProcessTapSession` can host Per-Device EQ on this output device without
     /// altering multi-bus channel routing (supports mono/stereo hardware & virtual outputs
-    /// and SoundMix Output Groups, while excluding external macOS Aggregate devices and
+    /// and MeowSound Output Groups, while excluding external macOS Aggregate devices and
     /// multichannel (>2 ch) studio interfaces whose secondary output buses cannot be
     /// preserved by a stereo mixdown tap).
     #[must_use]
     pub fn supports_device_eq(&self) -> bool {
         self.output_channels > 0
             && self.is_alive
-            && !self.is_soundmix_private()
-            && (self.is_soundmix_group()
+            && !self.is_meowsound_private()
+            && (self.is_meowsound_group()
                 || (self.transport != TransportKind::Aggregate && self.output_channels <= 2))
     }
 
     /// True when this output device lacks native hardware volume control (e.g. HDMI/DisplayPort
-    /// monitor, fixed-output USB DAC, or SoundMix Output Group) and can safely use SoundMix
+    /// monitor, fixed-output USB DAC, or MeowSound Output Group) and can safely use MeowSound
     /// software volume and Super Volume Keys via lazy process tapping.
     #[must_use]
     pub fn supports_software_volume(&self) -> bool {
@@ -218,7 +220,7 @@ pub(crate) fn resolve_device_by_uid(uid: &str) -> Result<ca::Device> {
     Ok(dev)
 }
 
-/// Lists all live Core Audio devices, excluding SoundMix's own private aggregate devices.
+/// Lists all live Core Audio devices, excluding MeowSound's own private aggregate devices.
 pub fn list_devices() -> Result<Vec<AudioDeviceInfo>> {
     let devices =
         ca::System::devices().map_err(|e| HalError::from_status(e.0.get(), "System::devices"))?;
@@ -229,7 +231,7 @@ pub fn list_devices() -> Result<Vec<AudioDeviceInfo>> {
             continue;
         };
         let uid = uid_cf.to_string();
-        if uid.starts_with("dev.soundmix.agg.") {
+        if uid.starts_with("dev.meowsound.agg.") || uid.starts_with("dev.soundmix.agg.") {
             continue;
         }
         let is_alive = dev.is_alive().unwrap_or(false);

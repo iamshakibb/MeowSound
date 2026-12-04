@@ -23,15 +23,15 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, img, px,
 };
-use sound_mix_dsp::{
+use meow_sound_dsp::{
     EQ_BAND_COUNT, EQ_LABELS, EQ_MAX_DB, EQ_MIN_DB, EQ_PRESETS, denoise_strength_is_active,
 };
-use sound_mix_engine::{
+use meow_sound_engine::{
     AppMixerRow, DevicePriorityEdit, EngineClient, EngineCommand, HotkeyBinding, HotkeySlot,
     MixerSnapshot, OutputGroupConfig, OutputGroupStatus, canonical_app_key,
     hotkey_code_from_key_name,
 };
-use sound_mix_hal::{
+use meow_sound_hal::{
     AuComponentId, AuSlotStatus, AudioDeviceInfo, DeviceKind, MAX_AU_EXPOSED_PARAMS, MAX_AU_SLOTS,
 };
 
@@ -122,8 +122,8 @@ struct GroupEditorState {
     selected_uids: Vec<String>,
 }
 
-/// Root view inside the SoundMix menu bar popover window.
-pub struct SoundMixView {
+/// Root view inside the MeowSound menu bar popover window.
+pub struct MeowSoundView {
     engine: EngineClient,
     snapshot: MixerSnapshot,
     visible: bool,
@@ -192,7 +192,7 @@ pub struct SoundMixView {
     meter_task: Option<Task<()>>,
 }
 
-impl SoundMixView {
+impl MeowSoundView {
     pub fn new(
         engine: EngineClient,
         initially_visible: bool,
@@ -1487,7 +1487,7 @@ impl SoundMixView {
                             .text_sm()
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(theme.foreground)
-                            .child("SoundMix"),
+                            .child("MeowSound"),
                     )
                     .when(call_exempt, |el| {
                         el.child(
@@ -1584,7 +1584,7 @@ impl SoundMixView {
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child("Tapped audio is streaming silence. Enable SoundMix under Privacy & Security → System Audio Recording. If already enabled after an update, toggle it off & on, then click Retry."),
+                            .child("Tapped audio is streaming silence. Enable MeowSound under Privacy & Security → System Audio Recording. If already enabled after an update, toggle it off & on, then click Retry."),
                     )
                     .child(
                         h_flex()
@@ -1705,7 +1705,7 @@ impl SoundMixView {
                     OpenPicker::SystemAlert => "sys-alert".to_owned(),
                     OpenPicker::AppOutput(k) => format!("app-{k}"),
                 };
-                let extra_tag = if dev.is_soundmix_group() {
+                let extra_tag = if dev.is_meowsound_group() {
                     " [Group]"
                 } else if dev.is_bluetooth() && dev.sample_rate <= 16_000.0 {
                     " [BT 16kHz]"
@@ -4194,7 +4194,7 @@ impl SoundMixView {
                 Switch::new("sw-login-item")
                     .small()
                     .checked(launch_at_login)
-                    .label("Launch SoundMix at Login (no KeepAlive)")
+                    .label("Launch MeowSound at Login (no KeepAlive)")
                     .on_change(cx.listener(|this, checked, _, cx| {
                         match set_launch_at_login(*checked) {
                             Ok(()) => {
@@ -4482,7 +4482,7 @@ impl SoundMixView {
                 self.snapshot
                     .devices
                     .iter()
-                    .filter(|d| !d.is_soundmix_group())
+                    .filter(|d| !d.is_meowsound_group())
                     .enumerate()
                     .map(|(v_idx, dev)| {
                         let hidden = self.snapshot.config.is_device_hidden(&dev.uid);
@@ -4843,7 +4843,7 @@ impl SoundMixView {
     }
 }
 
-impl Render for SoundMixView {
+impl Render for MeowSoundView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bg = cx.theme().background;
         let fg = cx.theme().foreground;
@@ -4958,7 +4958,7 @@ impl Render for SoundMixView {
         };
 
         v_flex()
-            .id("soundmix-root")
+            .id("meowsound-root")
             .track_focus(&self.focus_handle)
             .size_full()
             .bg(bg)
@@ -5105,7 +5105,7 @@ impl Render for SoundMixView {
     }
 }
 
-/// Compact single-row pill label for the 376pt popover while preserving canonical preset names in `sound-mix-dsp`.
+/// Compact single-row pill label for the 376pt popover while preserving canonical preset names in `meow-sound-dsp`.
 fn compact_preset_label<'a>(id: &str, canonical: &'a str) -> &'a str {
     match id {
         "bass_boost" => "Bass",
@@ -5207,7 +5207,7 @@ fn format_au_param_value(val: f32, unit: &str) -> String {
 /// slider position (`0.0..=200.0`): left half (`0..=100`) covers `0%..=100%` normal volume,
 /// center (`100`) is exact `100%` unity, and right half (`100..=200`) covers `100%..=400%` boost.
 fn volume_to_slider_pos(volume: f32) -> f32 {
-    let max_boost = sound_mix_dsp::MAX_BOOST_GAIN;
+    let max_boost = meow_sound_dsp::MAX_BOOST_GAIN;
     let clean = if volume.is_finite() {
         volume.clamp(0.0, max_boost)
     } else {
@@ -5223,7 +5223,7 @@ fn volume_to_slider_pos(volume: f32) -> f32 {
 /// Inverse of [`volume_to_slider_pos`], mapping split-scale slider position (`0.0..=200.0`)
 /// back to persisted app volume (`0.0..=4.0`).
 fn slider_pos_to_volume(pos: f32) -> f32 {
-    let max_boost = sound_mix_dsp::MAX_BOOST_GAIN;
+    let max_boost = meow_sound_dsp::MAX_BOOST_GAIN;
     let clean = if pos.is_finite() {
         pos.clamp(0.0, 200.0)
     } else {
@@ -5271,9 +5271,9 @@ mod tests {
 
     #[test]
     fn active_only_filtering_hides_silent_mic_only_and_brief_ding_apps_unless_pinned_or_enabled() {
-        use sound_mix_dsp::VuReading;
-        use sound_mix_engine::AppRule;
-        use sound_mix_hal::AudioAppInfo;
+        use meow_sound_dsp::VuReading;
+        use meow_sound_engine::AppRule;
+        use meow_sound_hal::AudioAppInfo;
 
         let make_row = |playing: bool,
                         sustained: bool,

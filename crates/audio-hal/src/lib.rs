@@ -19,9 +19,10 @@ pub use au::{
 };
 
 pub use device::{
-    AudioDeviceInfo, DeviceKind, GROUP_UID_PREFIX, TransportKind, default_device_uid,
-    get_alert_volume, get_device_mute, get_device_volume, group_uid_for_id, is_soundmix_group_uid,
-    list_devices, set_alert_volume, set_default_device_by_uid, set_device_mute, set_device_volume,
+    AudioDeviceInfo, DeviceKind, GROUP_UID_PREFIX, LEGACY_GROUP_UID_PREFIX, TransportKind,
+    default_device_uid, get_alert_volume, get_device_mute, get_device_volume, group_uid_for_id,
+    is_meowsound_group_uid, list_devices, set_alert_volume, set_default_device_by_uid,
+    set_device_mute, set_device_volume,
 };
 pub use ducking::{CallDuckingGuard, DuckFn};
 pub use error::{HalError, Result};

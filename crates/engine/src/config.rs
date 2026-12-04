@@ -41,13 +41,13 @@ fn allocate_monotonic_au_id(used: &HashSet<u64>) -> u64 {
 }
 
 use directories::ProjectDirs;
-use serde::{Deserialize, Serialize};
-use sound_mix_dsp::{
+use meow_sound_dsp::{
     EQ_BAND_COUNT, MAX_BOOST_GAIN, MIN_GAIN, denoise_strength_is_active, eq_bands_are_active,
     find_eq_preset, sanitize_balance, sanitize_denoise_strength, sanitize_eq_bands,
     slider_to_linear_gain,
 };
-use sound_mix_hal::{AuComponentId, MAX_AU_SLOTS};
+use meow_sound_hal::{AuComponentId, GROUP_UID_PREFIX, LEGACY_GROUP_UID_PREFIX, MAX_AU_SLOTS};
+use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 /// Persisted Audio Unit effect slot inside an application's effects chain.
@@ -199,11 +199,14 @@ pub fn clean_display_label(raw: &str) -> String {
     cleaned.trim().to_owned()
 }
 
-/// Returns true if `app_key` is SoundMix itself or an internal audio daemon that must never be pinned.
+/// Returns true if `app_key` is MeowSound itself or an internal audio daemon that must never be pinned.
 #[must_use]
 pub fn is_unpinnable_app_key(app_key: &str) -> bool {
     let k = app_key.trim();
     k.is_empty()
+        || k.eq_ignore_ascii_case("dev.meowsound.app")
+        || k.eq_ignore_ascii_case("exec:meow-sound-app")
+        || k.eq_ignore_ascii_case("exec:MeowSound")
         || k.eq_ignore_ascii_case("dev.soundmix.app")
         || k.eq_ignore_ascii_case("exec:sound-mix-app")
         || k.eq_ignore_ascii_case("exec:SoundMix")
@@ -531,7 +534,7 @@ pub struct HotkeyBinding {
 }
 
 impl HotkeyBinding {
-    /// Default global shortcut to toggle the SoundMix popover: `⌃⌥⌘S`.
+    /// Default global shortcut to toggle the MeowSound popover: `⌃⌥⌘S`.
     #[must_use]
     pub const fn default_popover() -> Self {
         Self {
@@ -855,7 +858,7 @@ impl DevicePriorityConfig {
 }
 
 /// Per-device software volume and mute for output devices lacking native hardware volume
-/// (e.g., HDMI/DisplayPort monitors, fixed-level USB DACs, and SoundMix Output Groups).
+/// (e.g., HDMI/DisplayPort monitors, fixed-level USB DACs, and MeowSound Output Groups).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DeviceSoftwareVolume {
     #[serde(default = "default_volume")]
@@ -888,9 +891,9 @@ impl DeviceSoftwareVolume {
     }
 }
 
-/// Top-level persisted SoundMix configuration.
+/// Top-level persisted MeowSound configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SoundMixConfig {
+pub struct MeowSoundConfig {
     #[serde(default = "default_true")]
     pub keep_volume_during_calls: bool,
     /// When false (default), users can directly adjust output volume/EQ/route on voice/video
@@ -904,7 +907,7 @@ pub struct SoundMixConfig {
     /// lacking native macOS hardware volume (requires Accessibility permission when enabled).
     #[serde(default)]
     pub super_volume_keys_enabled: bool,
-    /// Global shortcut to toggle the SoundMix popover (default: `⌃⌥⌘S`).
+    /// Global shortcut to toggle the MeowSound popover (default: `⌃⌥⌘S`).
     #[serde(default = "HotkeyBinding::default_popover")]
     pub popover_hotkey: HotkeyBinding,
     /// Global shortcut to toggle default output mute (default: `⌃⌥⌘M`).
@@ -949,13 +952,13 @@ pub struct SoundMixConfig {
     /// and pinned apps. When true, also lists idle Core Audio clients.
     #[serde(default)]
     pub show_inactive_apps: bool,
-    /// Remembers if a SoundMix Output Group was the user's chosen default macOS output
+    /// Remembers if a MeowSound Output Group was the user's chosen default macOS output
     /// so it seamlessly re-selects after quit/relaunch or Login Item startup.
     #[serde(default)]
     pub preferred_default_output_group_id: Option<String>,
 }
 
-impl Default for SoundMixConfig {
+impl Default for MeowSoundConfig {
     fn default() -> Self {
         Self {
             keep_volume_during_calls: true,
@@ -982,13 +985,13 @@ impl Default for SoundMixConfig {
     }
 }
 
-impl SoundMixConfig {
+impl MeowSoundConfig {
     #[must_use]
     pub fn default_path() -> PathBuf {
-        if let Some(dirs) = ProjectDirs::from("dev", "soundmix", "app") {
+        if let Some(dirs) = ProjectDirs::from("dev", "meowsound", "app") {
             dirs.config_dir().join("config.toml")
         } else {
-            PathBuf::from("soundmix-config.toml")
+            PathBuf::from("meowsound-config.toml")
         }
     }
 
@@ -996,11 +999,21 @@ impl SoundMixConfig {
     pub fn load_from(path: &Path) -> Self {
         let effective_path = if path.exists() {
             path.to_path_buf()
-        } else if path == Self::default_path()
-            && let Some(legacy_dirs) = ProjectDirs::from("dev", "soundmix", "SoundMix")
-            && legacy_dirs.config_dir().join("config.toml").exists()
-        {
-            legacy_dirs.config_dir().join("config.toml")
+        } else if path == Self::default_path() {
+            let legacy_candidates = [
+                ProjectDirs::from("dev", "soundmix", "app")
+                    .map(|d| d.config_dir().join("config.toml")),
+                ProjectDirs::from("dev", "soundmix", "SoundMix")
+                    .map(|d| d.config_dir().join("config.toml")),
+            ];
+            match legacy_candidates
+                .into_iter()
+                .flatten()
+                .find(|candidate| candidate.exists())
+            {
+                Some(found) => found,
+                None => return Self::default(),
+            }
         } else {
             return Self::default();
         };
@@ -1010,7 +1023,40 @@ impl SoundMixConfig {
         match toml::from_str::<Self>(&raw) {
             Ok(mut cfg) => {
                 for rule in cfg.apps.values_mut() {
+                    if let Some(ref uid) = rule.output_uid
+                        && let Some(suffix) = uid.strip_prefix(LEGACY_GROUP_UID_PREFIX)
+                    {
+                        rule.output_uid = Some(format!("{GROUP_UID_PREFIX}{suffix}"));
+                    }
                     rule.sanitize();
+                }
+                // Migrate any legacy `dev.soundmix.group.*` keys in device EQ, software volume, and priority lists.
+                let migrated_eq: BTreeMap<String, DeviceEqConfig> =
+                    std::mem::take(&mut cfg.device_eq)
+                        .into_iter()
+                        .map(|(k, v)| {
+                            let key = k
+                                .strip_prefix(LEGACY_GROUP_UID_PREFIX)
+                                .map_or(k.clone(), |s| format!("{GROUP_UID_PREFIX}{s}"));
+                            (key, v)
+                        })
+                        .collect();
+                cfg.device_eq = migrated_eq;
+                let migrated_sw: BTreeMap<String, DeviceSoftwareVolume> =
+                    std::mem::take(&mut cfg.device_software_volume)
+                        .into_iter()
+                        .map(|(k, v)| {
+                            let key = k
+                                .strip_prefix(LEGACY_GROUP_UID_PREFIX)
+                                .map_or(k.clone(), |s| format!("{GROUP_UID_PREFIX}{s}"));
+                            (key, v)
+                        })
+                        .collect();
+                cfg.device_software_volume = migrated_sw;
+                for uid in &mut cfg.device_priority.output_priority_uids {
+                    if let Some(suffix) = uid.strip_prefix(LEGACY_GROUP_UID_PREFIX) {
+                        *uid = format!("{GROUP_UID_PREFIX}{suffix}");
+                    }
                 }
                 let mut seen_group_ids = HashSet::new();
                 for group in &mut cfg.output_groups {
@@ -1391,7 +1437,7 @@ pub struct TapDecisionInput<'a> {
 }
 
 /// Pure composition of per-app slider volume/mute with optional device-level software volume/mute
-/// (for HDMI monitors, fixed-output USB DACs, and SoundMix Output Groups), converting slider
+/// (for HDMI monitors, fixed-output USB DACs, and MeowSound Output Groups), converting slider
 /// positions (`0.0..=2.0` / `0.0..=1.0`) through the perceptual loudness taper (`slider_to_linear_gain`)
 /// into linear PCM amplitude gain.
 #[must_use]
@@ -1447,7 +1493,7 @@ mod tests {
 
     #[test]
     fn au_slot_ids_never_reuse_deleted_id_and_stay_toml_serializable() {
-        let lowpass = sound_mix_hal::AuComponentId {
+        let lowpass = meow_sound_hal::AuComponentId {
             component_type: u32::from_be_bytes(*b"aufx"),
             component_subtype: u32::from_be_bytes(*b"lpas"),
             component_manufacturer: u32::from_be_bytes(*b"appl"),
@@ -1469,7 +1515,7 @@ mod tests {
         );
 
         // Loading a slot at i64::MAX and adding another must stay within TOML's signed i64 range.
-        let mut cfg = SoundMixConfig::default();
+        let mut cfg = MeowSoundConfig::default();
         let mut edge_rule = AppRule::default();
         edge_rule.au_effects.push(AuEffectSlot {
             instance_id: i64::MAX as u64,
@@ -1491,7 +1537,7 @@ mod tests {
         });
         cfg.apps.insert("com.example.edge".into(), edge_rule);
         let serialized = toml::to_string_pretty(&cfg).expect("TOML serialization must succeed");
-        let parsed: SoundMixConfig = toml::from_str(&serialized).expect("TOML round-trip");
+        let parsed: MeowSoundConfig = toml::from_str(&serialized).expect("TOML round-trip");
         assert_eq!(parsed.apps["com.example.edge"].au_effects.len(), 2);
     }
 
@@ -1948,7 +1994,7 @@ mod tests {
 
         // Maximum-length (36-char) colliding names must fit inside 36 chars and survive reload intact.
         let max_name = "abcdefghijklmnopqrstuvwxyz0123456789";
-        let mut cfg = SoundMixConfig::default();
+        let mut cfg = MeowSoundConfig::default();
         let id1 = allocate_unique_group_id(&cfg.output_groups, max_name);
         cfg.output_groups.push(OutputGroupConfig {
             id: id1.clone(),
@@ -1967,7 +2013,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("soundmix-maxlen-{}", std::process::id()));
         let path = dir.join("config.toml");
         cfg.save_to(&path).unwrap();
-        let reloaded = SoundMixConfig::load_from(&path);
+        let reloaded = MeowSoundConfig::load_from(&path);
         assert_eq!(reloaded.output_groups.len(), 2);
         assert_eq!(reloaded.output_groups[0].id, id1);
         assert_eq!(reloaded.output_groups[1].id, id2);
@@ -2016,7 +2062,7 @@ ignored = false
         fs::create_dir_all(&dir).unwrap();
         fs::write(&path, v1_toml).unwrap();
 
-        let v1_loaded = SoundMixConfig::load_from(&path);
+        let v1_loaded = MeowSoundConfig::load_from(&path);
         let zen = v1_loaded.rule_for("app.zen-browser.zen");
         assert!((zen.volume - 1.25).abs() < 1e-6);
         assert!(!zen.eq_enabled);
@@ -2031,7 +2077,7 @@ ignored = false
         assert!(v1_loaded.global_hotkeys_enabled);
         assert_eq!(v1_loaded.preferred_default_output_group_id, None);
 
-        let mut cfg = SoundMixConfig {
+        let mut cfg = MeowSoundConfig {
             preferred_default_output_group_id: Some("desk".into()),
             ..Default::default()
         };
@@ -2042,7 +2088,7 @@ ignored = false
                 muted: false,
                 balance: -0.25,
                 mono_downmix: true,
-                output_uid: Some("dev.soundmix.group.desk".into()),
+                output_uid: Some("dev.meowsound.group.desk".into()),
                 ignored: false,
                 eq_enabled: true,
                 eq_preset: Some("bass_boost".into()),
@@ -2090,7 +2136,7 @@ ignored = false
             member_uids: vec!["BuiltInSpeakerDevice".into(), "bt-bud".into()],
         });
         cfg.save_to(&path).unwrap();
-        let loaded = SoundMixConfig::load_from(&path);
+        let loaded = MeowSoundConfig::load_from(&path);
         assert_eq!(loaded, cfg);
 
         // Built-in and custom preset resolution works and preserves existing unique IDs & built-in markers.
@@ -2128,7 +2174,7 @@ eq_preset = "bass_boost"
 eq_bands_db = [9.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 "#;
         fs::write(&path, colliding_toml).unwrap();
-        let reconciled = SoundMixConfig::load_from(&path);
+        let reconciled = MeowSoundConfig::load_from(&path);
         assert_eq!(reconciled.custom_eq_presets.len(), 3);
         // Existing unique `podcast-2` kept its ID; colliding `podcast` moved to `podcast-3`.
         assert_eq!(reconciled.custom_eq_presets[0].id, "podcast-3");
@@ -2153,7 +2199,7 @@ eq_bands_db = [9.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
         assert!((test_app.eq_bands_db[0] - 9.0).abs() < 1e-5);
 
         // PinnedAppConfig sanitization strips bidi marks, rejects relative/traversal paths,
-        // deduplicates, and rejects SoundMix/daemons case-insensitively.
+        // deduplicates, and rejects MeowSound/daemons case-insensitively.
         let pinned_toml = r#"
 [[pinned_apps]]
 app_key = "  com.spotify.client "
@@ -2178,7 +2224,7 @@ display_name = ""
 bundle_path = "/System/Applications/Music.app"
 "#;
         fs::write(&path, pinned_toml).unwrap();
-        let pin_loaded = SoundMixConfig::load_from(&path);
+        let pin_loaded = MeowSoundConfig::load_from(&path);
         assert!(!pin_loaded.auto_bypass_calls);
         assert_eq!(pin_loaded.pinned_apps.len(), 2);
         assert_eq!(pin_loaded.pinned_apps[0].app_key, "com.spotify.client");
@@ -2239,7 +2285,7 @@ control = false
 shift = false
 ";
         fs::write(&path, bad_hk_toml).unwrap();
-        let hk_loaded = SoundMixConfig::load_from(&path);
+        let hk_loaded = MeowSoundConfig::load_from(&path);
         assert_eq!(hk_loaded.popover_hotkey.format_display(), "⌘S");
         assert_eq!(hk_loaded.mute_hotkey, HotkeyBinding::default_mute());
         assert_eq!(hk_loaded.mic_mute_hotkey, HotkeyBinding::default_mic_mute());

@@ -1,5 +1,5 @@
 [package]
-name = "sound-mix-hal"
+name = "meow-sound-hal"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -15,6 +15,6 @@ objc2.workspace = true
 objc2-app-kit.workspace = true
 objc2-foundation.workspace = true
 serde.workspace = true
-sound-mix-dsp = { path = "../dsp" }
+meow-sound-dsp = { path = "../dsp" }
 thiserror.workspace = true
 tracing.workspace = true

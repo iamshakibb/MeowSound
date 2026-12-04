@@ -9,8 +9,8 @@ use std::ffi::{c_ulong, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossbeam_channel::Sender;
+use meow_sound_engine::HotkeyBinding;
 use objc2::MainThreadMarker;
-use sound_mix_engine::HotkeyBinding;
 use tracing::{debug, warn};
 
 /// Global hotkey actions emitted to the GPUI app loop.

@@ -4,7 +4,7 @@
 # signatures change hash on every rebuild and cause taps to silently stream zeroes.
 set -euo pipefail
 
-CERT_NAME="${SOUNDMIX_CERT_NAME:-SoundMix Local Dev}"
+CERT_NAME="${MEOWSOUND_CERT_NAME:-MeowSound Local Dev}"
 
 if security find-identity -v -p codesigning | grep -Fq "\"${CERT_NAME}\""; then
   echo "Trusted certificate '${CERT_NAME}' already exists in keychain."
@@ -29,7 +29,7 @@ x509_extensions    = codesign_ext
 
 [ req_dn ]
 CN = ${CERT_NAME}
-O  = SoundMix Local
+O  = MeowSound Local
 
 [ codesign_ext ]
 keyUsage         = critical, digitalSignature
@@ -50,7 +50,7 @@ if [[ -x "/usr/bin/openssl" ]]; then
     -out "${TMP_DIR}/cert.p12" \
     -inkey "${TMP_DIR}/key.pem" \
     -in "${TMP_DIR}/cert.pem" \
-    -passout pass:soundmix-local
+    -passout pass:meowsound-local
 else
   openssl req -x509 -newkey rsa:2048 -nodes \
     -keyout "${TMP_DIR}/key.pem" \
@@ -62,12 +62,12 @@ else
     -out "${TMP_DIR}/cert.p12" \
     -inkey "${TMP_DIR}/key.pem" \
     -in "${TMP_DIR}/cert.pem" \
-    -passout pass:soundmix-local
+    -passout pass:meowsound-local
 fi
 
 security import "${TMP_DIR}/cert.p12" \
   -k "${HOME}/Library/Keychains/login.keychain-db" \
-  -P "soundmix-local" \
+  -P "meowsound-local" \
   -T /usr/bin/codesign
 
 echo "Created '${CERT_NAME}' in login keychain."

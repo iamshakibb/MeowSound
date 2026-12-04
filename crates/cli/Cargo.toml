@@ -1,5 +1,5 @@
 [package]
-name = "sound-mix-cli"
+name = "meow-sound-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,12 +8,12 @@ license.workspace = true
 workspace = true
 
 [[bin]]
-name = "sound-mix"
+name = "meow-sound"
 path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
 serde_json.workspace = true
-sound-mix-dsp = { path = "../dsp" }
-sound-mix-engine = { path = "../engine" }
-sound-mix-hal = { path = "../audio-hal" }
+meow-sound-dsp = { path = "../dsp" }
+meow-sound-engine = { path = "../engine" }
+meow-sound-hal = { path = "../audio-hal" }
