@@ -1608,6 +1608,15 @@ impl MeowSoundView {
                                     .on_click(cx.listener(|this, _, _, _| {
                                         this.engine.send(EngineCommand::RetryFailedTaps);
                                     })),
+                            )
+                            .child(
+                                Button::new("dismiss-tcc")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Dismiss")
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.engine.send(EngineCommand::DismissPermissionBanner);
+                                    })),
                             ),
                     ),
             )

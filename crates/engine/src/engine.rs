@@ -31,9 +31,13 @@ use crate::config::{
     is_valid_app_bundle_path, pick_auto_switch_target, should_tap_app,
 };
 
-/// Number of consecutive all-zero buffers (~2s at 48 kHz / 512 frames) across active
-/// playing taps indicating macOS denied System Audio Recording TCC permission.
+/// Minimum consecutive all-zero buffers across active playing taps before suspecting
+/// macOS denied System Audio Recording TCC permission (paired with [`SILENT_TAP_TCC_GRACE`]).
 const ZERO_BUFFERS_TCC_THRESHOLD: u32 = 200;
+
+/// Minimum wall-clock age of a tap receiving pure zeroes before flagging suspected TCC denial,
+/// avoiding false alarms from low-latency 128-frame buffers or brief paused/silent browser tabs.
+const SILENT_TAP_TCC_GRACE: Duration = Duration::from_secs(6);
 
 /// Minimum keep-alive duration when ramping gain, mono, AU, or Voice Denoise back to dry/unity
 /// before lazy tap teardown (`57.6 ms` 5 ms smoother convergence + up to `42.7 ms` 2048-frame
@@ -341,6 +345,8 @@ pub enum EngineCommand {
     RefreshNow,
     /// Explicit user retry (clears watchdog fail-open and TCC denial flags, then reconciles).
     RetryFailedTaps,
+    /// Dismisses a false-positive System Audio Recording permission banner for this session.
+    DismissPermissionBanner,
     /// Polls VU meters on active taps (only sent while popover UI is visible).
     PollMeters,
     Shutdown,
@@ -544,6 +550,7 @@ struct ActiveTapEntry {
     last_heartbeat: u64,
     stalled_ticks: u8,
     healthy_ticks: u8,
+    created_at: Instant,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -615,6 +622,9 @@ struct EngineRunner {
     au_param_cache: Arc<HashMap<AuComponentId, Vec<AuParamInfo>>>,
     revision: u64,
     permission_suspected_denied: bool,
+    /// Set when the user explicitly dismisses a false-positive permission banner in this session
+    /// (cleared again if the user explicitly clicks Retry).
+    permission_banner_dismissed: bool,
     /// Once ANY tap has delivered a non-zero audio sample in this process lifetime,
     /// macOS System Audio Recording permission is confirmed granted and subsequent silent
     /// streams (e.g. paused WebAudio synths) will never trigger false TCC fail-open.
@@ -733,6 +743,7 @@ impl EngineRunner {
             au_param_cache,
             revision: 0,
             permission_suspected_denied: false,
+            permission_banner_dismissed: false,
             ever_heard_nonzero_audio: false,
             last_call_unduck_active: false,
             last_hw_controls: HardwareControlState::default(),
@@ -1905,14 +1916,26 @@ impl EngineRunner {
             }
             EngineCommand::RetryFailedTaps => {
                 self.permission_suspected_denied = false;
+                self.permission_banner_dismissed = false;
                 self.failed_open.clear();
                 self.stall_rebuilds.clear();
                 self.reconcile_all(true);
             }
+            EngineCommand::DismissPermissionBanner => {
+                self.permission_banner_dismissed = true;
+                if self.permission_suspected_denied {
+                    self.permission_suspected_denied = false;
+                    self.publish_snapshot();
+                }
+            }
             EngineCommand::PollMeters => {
                 if !self.taps.is_empty() {
                     let mut any_change = false;
+                    let mut heard_nonzero = false;
                     for (key, entry) in &self.taps {
+                        if entry.session.watchdog_counters().3 {
+                            heard_nonzero = true;
+                        }
                         let telem = entry.session.telemetry();
                         let prev = self.last_vu.insert(key.clone(), telem.vu);
                         if prev != Some(telem.vu) {
@@ -1926,6 +1949,13 @@ impl EngineRunner {
                         let dn_live = entry.session.denoise_live();
                         if self.last_denoise_live.get(key) != Some(&dn_live) {
                             self.last_denoise_live.insert(key.clone(), dn_live);
+                            any_change = true;
+                        }
+                    }
+                    if heard_nonzero {
+                        self.ever_heard_nonzero_audio = true;
+                        if self.permission_suspected_denied {
+                            self.permission_suspected_denied = false;
                             any_change = true;
                         }
                     }
@@ -2779,6 +2809,20 @@ impl EngineRunner {
         let any_active_call = self.apps.iter().any(AudioAppInfo::is_active_voice_call);
 
         let prev_tap_keys: HashSet<String> = self.taps.keys().cloned().collect();
+        let mut permission_cleared = false;
+        // Harvest positive audible evidence from any live tap BEFORE retention/teardown so
+        // short playback bursts that end between watchdog ticks never lose confirmed TCC status.
+        if self
+            .taps
+            .values()
+            .any(|entry| entry.session.watchdog_counters().3)
+        {
+            self.ever_heard_nonzero_audio = true;
+            if self.permission_suspected_denied {
+                self.permission_suspected_denied = false;
+                permission_cleared = true;
+            }
+        }
 
         let now = Instant::now();
         let live_app_keys: HashSet<&str> = self.apps.iter().map(|a| a.app_key.as_str()).collect();
@@ -3083,6 +3127,7 @@ impl EngineRunner {
                                 last_heartbeat: 0,
                                 stalled_ticks: 0,
                                 healthy_ticks: 0,
+                                created_at: Instant::now(),
                             },
                         );
                     }
@@ -3134,7 +3179,7 @@ impl EngineRunner {
         self.prev_playing_apps = next_playing_apps;
         self.prev_reconcile_default_output_uid = default_out_uid;
         let next_tap_keys: HashSet<String> = self.taps.keys().cloned().collect();
-        next_tap_keys != prev_tap_keys
+        next_tap_keys != prev_tap_keys || permission_cleared
     }
 
     fn watchdog_step(&mut self) {
@@ -3187,6 +3232,7 @@ impl EngineRunner {
         let mut to_rebuild: Vec<String> = Vec::new();
         let mut to_fail_open: Vec<String> = Vec::new();
         let mut au_status_changed = false;
+        let mut any_saw_nonzero = false;
 
         for (app_key, entry) in &mut self.taps {
             entry.session.reclaim_retired_denoiser();
@@ -3214,8 +3260,7 @@ impl EngineRunner {
             }
             // Positive raw-input evidence is valid regardless of effective mute/gain.
             if saw_nonzero {
-                self.ever_heard_nonzero_audio = true;
-                self.permission_suspected_denied = false;
+                any_saw_nonzero = true;
             }
             let is_playing = playing_map.get(app_key.as_str()).copied().unwrap_or(false);
             let rule = self.config.rule_for(app_key);
@@ -3239,7 +3284,7 @@ impl EngineRunner {
             let protect_attenuation = sw_volume_active || rule.volume < 0.995 || rule.muted;
             if is_playing && !eff_muted && eff_gain > 0.002 {
                 active_audible_taps += 1;
-                if zeros >= ZERO_BUFFERS_TCC_THRESHOLD {
+                if tap_exceeded_silent_tcc_threshold(zeros, entry.created_at.elapsed()) {
                     sustained_zero_taps.push((app_key.clone(), protect_attenuation));
                 }
             }
@@ -3268,24 +3313,28 @@ impl EngineRunner {
             }
         }
 
+        let (permission_changed, trigger_tcc_fail_open) = update_tcc_permission_state(
+            any_saw_nonzero,
+            active_audible_taps,
+            sustained_zero_taps.len(),
+            self.permission_banner_dismissed,
+            &mut self.ever_heard_nonzero_audio,
+            &mut self.permission_suspected_denied,
+        );
         let mut state_changed = devices_changed
             || groups_changed
             || auto_switched
             || apps_changed
             || visibility_changed
             || running_changed
-            || au_status_changed;
-        if !self.ever_heard_nonzero_audio
-            && active_audible_taps > 0
-            && sustained_zero_taps.len() == active_audible_taps
-        {
-            if !self.permission_suspected_denied {
+            || au_status_changed
+            || permission_changed;
+        if trigger_tcc_fail_open {
+            if permission_changed {
                 warn!(
                     count = active_audible_taps,
                     "All active taps receiving pure zeroes before any audible buffer; flagging System Audio Recording permission"
                 );
-                self.permission_suspected_denied = true;
-                state_changed = true;
             }
             for (key, sw_active) in sustained_zero_taps {
                 // Never strip active software volume attenuation solely because a legitimately
@@ -3771,6 +3820,44 @@ fn resolve_app_target_output(
     }
 }
 
+/// Returns true when a tap has emitted enough consecutive zero buffers AND existed long enough
+/// to suspect macOS TCC audio capture denial rather than a short silent intro or low-latency buffer.
+fn tap_exceeded_silent_tcc_threshold(consecutive_zeros: u32, tap_age: Duration) -> bool {
+    consecutive_zeros >= ZERO_BUFFERS_TCC_THRESHOLD && tap_age >= SILENT_TAP_TCC_GRACE
+}
+
+/// Updates `ever_heard_nonzero_audio` and `permission_suspected_denied` for one watchdog tick.
+/// Returns `(permission_state_changed, should_fail_open_unprotected_silent_taps)`.
+fn update_tcc_permission_state(
+    any_saw_nonzero: bool,
+    active_audible_taps: usize,
+    sustained_zero_tap_count: usize,
+    banner_dismissed: bool,
+    ever_heard_nonzero_audio: &mut bool,
+    permission_suspected_denied: &mut bool,
+) -> (bool, bool) {
+    let mut changed = false;
+    if any_saw_nonzero {
+        *ever_heard_nonzero_audio = true;
+        if *permission_suspected_denied {
+            *permission_suspected_denied = false;
+            changed = true;
+        }
+    }
+    if !*ever_heard_nonzero_audio
+        && !banner_dismissed
+        && active_audible_taps > 0
+        && sustained_zero_tap_count == active_audible_taps
+    {
+        if !*permission_suspected_denied {
+            *permission_suspected_denied = true;
+            changed = true;
+        }
+        return (changed, true);
+    }
+    (changed, false)
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -4126,5 +4213,53 @@ mod tests {
             &mut recently_sustained
         ));
         assert!(sustained.contains("com.spotify.client"));
+    }
+
+    #[test]
+    fn tcc_permission_banner_clears_and_publishes_on_nonzero_and_respects_grace() {
+        // Short silent stream (< SILENT_TAP_TCC_GRACE) must not trigger false permission banner.
+        assert!(!tap_exceeded_silent_tcc_threshold(
+            ZERO_BUFFERS_TCC_THRESHOLD,
+            Duration::from_secs(2)
+        ));
+        assert!(tap_exceeded_silent_tcc_threshold(
+            ZERO_BUFFERS_TCC_THRESHOLD,
+            SILENT_TAP_TCC_GRACE
+        ));
+
+        let mut ever_nonzero = false;
+        let mut suspected = false;
+
+        // Sustained silence on all active taps before any audible audio raises the banner.
+        let (changed, fail_open) =
+            update_tcc_permission_state(false, 1, 1, false, &mut ever_nonzero, &mut suspected);
+        assert!(changed);
+        assert!(fail_open);
+        assert!(suspected);
+
+        // Once audible audio arrives, the banner MUST clear AND report `changed = true`
+        // so the watchdog publishes a fresh snapshot dismissing it from the UI.
+        let (changed, fail_open) =
+            update_tcc_permission_state(true, 1, 0, false, &mut ever_nonzero, &mut suspected);
+        assert!(changed);
+        assert!(!fail_open);
+        assert!(ever_nonzero);
+        assert!(!suspected);
+
+        // Subsequent paused/silent streams never re-raise the banner once audio was heard.
+        let (changed, fail_open) =
+            update_tcc_permission_state(false, 1, 1, false, &mut ever_nonzero, &mut suspected);
+        assert!(!changed);
+        assert!(!fail_open);
+        assert!(!suspected);
+
+        // Explicit dismissal also suppresses false alarms before first audible audio.
+        let mut ever_nonzero2 = false;
+        let mut suspected2 = false;
+        let (changed, fail_open) =
+            update_tcc_permission_state(false, 1, 1, true, &mut ever_nonzero2, &mut suspected2);
+        assert!(!changed);
+        assert!(!fail_open);
+        assert!(!suspected2);
     }
 }
