@@ -9,7 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use sound_mix_dsp::{EQ_BAND_COUNT, EQ_PRESETS, slider_to_linear_gain};
+use sound_mix_dsp::{EQ_BAND_COUNT, EQ_PRESETS, MAX_BOOST_GAIN, slider_to_linear_gain};
 use sound_mix_engine::{SoundMixConfig, app_keys_match, canonical_app_key};
 use sound_mix_hal::{
     AudioDeviceInfo, CallDuckingGuard, DeviceKind, GROUP_UID_PREFIX, OutputGroupSession,
@@ -524,8 +524,10 @@ fn cmd_tap_test(args: &[String]) -> Result<()> {
         match args[i].as_str() {
             "--volume" if i + 1 < args.len() => {
                 volume = args[i + 1].parse().context("invalid --volume")?;
-                if !volume.is_finite() || !(0.0..=2.0).contains(&volume) {
-                    bail!("--volume must be a finite number in 0.0..=2.0 (got {volume})");
+                if !volume.is_finite() || !(0.0..=MAX_BOOST_GAIN).contains(&volume) {
+                    bail!(
+                        "--volume must be a finite number in 0.0..={MAX_BOOST_GAIN:.1} (got {volume})"
+                    );
                 }
                 i += 2;
             }

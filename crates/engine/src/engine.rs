@@ -40,6 +40,11 @@ const ZERO_BUFFERS_TCC_THRESHOLD: u32 = 200;
 /// Core Audio callback quantization).
 const TAP_FADE_KEEPALIVE: Duration = Duration::from_millis(100);
 
+/// Idle hysteresis grace period for already-tapped modified apps (`Follow System Output`).
+/// Prevents browsers and media players that transiently flicker `is_playing_output` false during
+/// seeks, buffer gaps, or tab switches from tearing down and recreating their tap mid-playback.
+const TAP_IDLE_GRACE: Duration = Duration::from_secs(3);
+
 /// Combined UI/CLI row for one application.
 #[derive(Debug, Clone)]
 pub struct AppMixerRow {
@@ -50,6 +55,9 @@ pub struct AppMixerRow {
     pub denoise_live: bool,
     pub bypassed_for_call: bool,
     pub failed_open: bool,
+    /// True when the app has an explicit saved `rule.output_uid` whose backing hardware/group
+    /// is currently offline, so SoundMix is falling back to the system default output.
+    pub route_fallback: bool,
     /// True when the user starred/pinned this app so it stays in the Applications list.
     pub is_pinned: bool,
     /// True when the app is currently live in Core Audio (`false` for synthesized pinned rows).
@@ -518,6 +526,13 @@ struct ActiveTapEntry {
     /// True only when this tap's route was verified against a single target device (explicit route
     /// or single observed output), gating software volume/mute composition across all update paths.
     verified_sw_route: bool,
+    /// True when this tap was attached in "Follow System Output" mode targeting the system default
+    /// output, so subsequent default output changes keep following across stale/incomplete reports
+    /// while still allowing fresh, complete in-app non-default device selections to take over.
+    following_system_output: bool,
+    /// Previous system default UID observed before a default switch while `following_system_output`
+    /// was active, used to distinguish a stale muted-stream report from a deliberate in-app switch.
+    stale_origin_uid: Option<String>,
     last_heartbeat: u64,
     stalled_ticks: u8,
     healthy_ticks: u8,
@@ -556,6 +571,15 @@ struct EngineRunner {
     /// Monotonic max keep-alive deadline for taps ramping back to unity/stereo/dry so the
     /// 5 ms crossfade finishes click-free across all reconciliation paths.
     tap_keepalive_until: HashMap<String, Instant>,
+    /// Exact expiry deadline for already-tapped apps whose `is_playing_output` just transitioned
+    /// from true to false (`now + TAP_IDLE_GRACE` stamped once on transition, cleared on resume).
+    idle_grace_until: HashMap<String, Instant>,
+    /// App keys observed with `is_playing_output == true` on the previous reconcile pass
+    /// (drives exact idle-grace onset and automatic fail-open recovery on fresh playback start).
+    prev_playing_apps: HashSet<String>,
+    /// Previous system default output UID observed by `reconcile_taps` (independent of
+    /// `prev_default_output_uid` used by priority auto-switch).
+    prev_reconcile_default_output_uid: Option<String>,
     /// Persisted across tap recreations so a second stall cleanly fails open.
     stall_rebuilds: HashMap<String, u8>,
     failed_open: HashSet<String>,
@@ -672,6 +696,9 @@ impl EngineRunner {
             active_volume_drags: HashMap::new(),
             active_denoise_drags: HashMap::new(),
             tap_keepalive_until: HashMap::new(),
+            idle_grace_until: HashMap::new(),
+            prev_playing_apps: HashSet::new(),
+            prev_reconcile_default_output_uid: None,
             stall_rebuilds: HashMap::new(),
             failed_open: HashSet::new(),
             last_vu: HashMap::new(),
@@ -729,12 +756,17 @@ impl EngineRunner {
             } else {
                 crossbeam_channel::never()
             };
-            let keepalive_rx =
-                if let Some(deadline) = self.tap_keepalive_until.values().min().copied() {
-                    crossbeam_channel::after(deadline.saturating_duration_since(Instant::now()))
-                } else {
-                    crossbeam_channel::never()
-                };
+            let next_tap_deadline = self
+                .tap_keepalive_until
+                .values()
+                .chain(self.idle_grace_until.values())
+                .copied()
+                .min();
+            let keepalive_rx = if let Some(deadline) = next_tap_deadline {
+                crossbeam_channel::after(deadline.saturating_duration_since(Instant::now()))
+            } else {
+                crossbeam_channel::never()
+            };
 
             let hal_rx = self.hal_rx.clone();
             select! {
@@ -1191,7 +1223,9 @@ impl EngineRunner {
                 let rule = self.config.rule_mut_or_insert(&app_key);
                 rule.output_uid = output_uid;
                 self.save_config_now();
-                self.taps.remove(&app_key);
+                // Keep any existing tap alive through reconciliation so switching between an
+                // explicit device and "Follow System Output" when they resolve to the same live
+                // hardware device never causes an unnecessary teardown/recreate click.
                 self.reconcile_taps(&HashSet::new());
                 self.publish_snapshot();
             }
@@ -1205,6 +1239,7 @@ impl EngineRunner {
                     self.active_volume_drags.remove(&app_key);
                     self.active_denoise_drags.remove(&app_key);
                     self.tap_keepalive_until.remove(&app_key);
+                    self.idle_grace_until.remove(&app_key);
                     self.taps.remove(&app_key);
                 }
                 self.save_config_now();
@@ -2507,10 +2542,62 @@ impl EngineRunner {
         guard.sync_watched_objects(watched_devs, watched_procs);
     }
 
+    /// Ensures macOS default output points to a live eligible output device if Core Audio
+    /// left it dangling after a Bluetooth or USB disconnect.
+    fn ensure_live_default_output(&self) -> bool {
+        if self.pending_default_output_uid.is_some() {
+            return false;
+        }
+        let live_defaults: Vec<&AudioDeviceInfo> = self
+            .devices
+            .iter()
+            .filter(|d| d.output_channels > 0 && d.is_alive && d.can_be_default_output)
+            .collect();
+        if live_defaults.is_empty() {
+            return false;
+        }
+        let cur = default_device_uid(DeviceKind::Output).ok();
+        if let Some(ref cur_uid) = cur
+            && live_defaults.iter().any(|d| d.uid == *cur_uid)
+        {
+            return false;
+        }
+        let fallback_uid = live_defaults
+            .iter()
+            .find(|d| d.uid == "BuiltInSpeakerDevice")
+            .or_else(|| {
+                live_defaults
+                    .iter()
+                    .find(|d| d.transport == TransportKind::BuiltIn)
+            })
+            .or_else(|| {
+                live_defaults
+                    .iter()
+                    .find(|d| d.transport != TransportKind::Virtual && !d.is_soundmix_group())
+            })
+            .or_else(|| live_defaults.first())
+            .map(|d| d.uid.clone());
+        if let Some(uid) = fallback_uid
+            && set_default_device_by_uid(DeviceKind::Output, &uid).is_ok()
+        {
+            info!(
+                uid = %uid,
+                prev = ?cur,
+                "Fell back system default output to live device after disconnect"
+            );
+            return true;
+        }
+        false
+    }
+
     fn reconcile_all(&mut self, force_publish: bool) {
         let (devices_changed, changed_hw_uids) = self.refresh_devices_and_diff();
         let groups_changed = self.reconcile_groups(&changed_hw_uids);
-        let auto_switched = self.reconcile_device_priority_auto_switch(false, false);
+        // Always run user-configured priority auto-switch BEFORE generic dangling-default fallback
+        // so priority ordering is respected without a double-hop rebuild.
+        let prio_switched = self.reconcile_device_priority_auto_switch(false, false);
+        let fallback_switched = self.ensure_live_default_output();
+        let auto_switched = prio_switched || fallback_switched;
 
         let mut apps_changed = false;
         if let Ok(apps) = list_audio_apps() {
@@ -2646,27 +2733,78 @@ impl EngineRunner {
             .retain(|k, deadline| live_app_keys.contains(k.as_str()) && *deadline > now);
         self.tap_keepalive_until
             .retain(|k, deadline| live_app_keys.contains(k.as_str()) && *deadline > now);
+        self.idle_grace_until.retain(|k, deadline| {
+            live_app_keys.contains(k.as_str()) && self.taps.contains_key(k) && *deadline > now
+        });
         for entry in self.taps.values_mut() {
             entry.session.reclaim_retired_denoiser();
         }
 
+        let prev_default_uid = self.prev_reconcile_default_output_uid.clone();
+        let default_switched = default_out_uid.is_some()
+            && prev_default_uid.is_some()
+            && default_out_uid != prev_default_uid;
+        let mut next_playing_apps: HashSet<String> = HashSet::with_capacity(self.apps.len());
+
         for app in &self.apps {
+            let was_playing = self.prev_playing_apps.contains(&app.app_key);
+            if app.is_playing_output {
+                next_playing_apps.insert(app.app_key.clone());
+                self.idle_grace_until.remove(&app.app_key);
+                // If an app failed open during a silent intro / paused tab and genuinely starts
+                // fresh playback (`false -> true`), give it one clean chance to recover.
+                if !was_playing && self.failed_open.remove(&app.app_key) {
+                    self.stall_rebuilds.remove(&app.app_key);
+                }
+            } else if was_playing && self.taps.contains_key(&app.app_key) {
+                // Stamp the full 3s idle grace once on the exact playing -> stopped transition
+                // so transient browser flickers never tear down and recreate the tap mid-playback.
+                self.idle_grace_until
+                    .entry(app.app_key.clone())
+                    .or_insert_with(|| now + TAP_IDLE_GRACE);
+            }
             let rule = self.config.rule_for(&app.app_key);
 
             // Resolve the app's real output target:
-            // - Explicit SoundMix rule route takes precedence.
-            // - Otherwise inspect `app.output_device_ids` (`kAudioProcessPropertyDevices` OUTPUT)
-            //   so turning on Device EQ for Speakers NEVER hijacks a DAW rendering to a USB DAC,
-            //   and multi-device DAWs are never collapsed onto a single output.
+            // - Live explicit SoundMix route takes precedence.
+            // - Offline explicit route (e.g. disconnected Bluetooth) falls back cleanly to system default.
+            // - Otherwise ("Follow System Output"), follow system default transitions promptly,
+            //   preserve unambiguous non-default outputs (DAWs / in-app USB DAC picks), and keep
+            //   a live tap's current target across transient discovery hiccups to prevent clicks.
             let explicit_target = rule.output_uid.as_deref().filter(|uid| {
                 !self
                     .resolve_tap_hw_outputs(uid, &live_output_uids)
                     .is_empty()
             });
+            let (existing_tap_following_system, existing_tap_stale_origin) =
+                match self.taps.get(&app.app_key) {
+                    Some(e) => (
+                        e.following_system_output,
+                        if default_switched && e.following_system_output {
+                            prev_default_uid.clone()
+                        } else {
+                            e.stale_origin_uid.clone()
+                        },
+                    ),
+                    None => (false, None),
+                };
+            let existing_tap_uid: Option<String> = self
+                .taps
+                .get(&app.app_key)
+                .map(|e| e.session.output_uid().to_owned())
+                .filter(|uid| {
+                    !self
+                        .resolve_tap_hw_outputs(uid, &live_output_uids)
+                        .is_empty()
+                });
             let mut unique_observed: Vec<&str> = Vec::new();
             let mut all_observed_resolved = true;
             for &obj_id in &app.output_device_ids {
-                if let Some(dev) = self.devices.iter().find(|d| d.object_id == obj_id) {
+                if let Some(dev) = self
+                    .devices
+                    .iter()
+                    .find(|d| d.object_id == obj_id && d.is_alive && d.output_channels > 0)
+                {
                     if !dev.is_soundmix_private() && !unique_observed.contains(&dev.uid.as_str()) {
                         unique_observed.push(dev.uid.as_str());
                     }
@@ -2676,28 +2814,19 @@ impl EngineRunner {
             }
 
             let (target_uid, device_control_target, is_ambiguous_multi_output) =
-                if let Some(explicit) = explicit_target {
-                    (Some(explicit), Some(explicit), false)
-                } else if app.output_devices_complete
-                    && all_observed_resolved
-                    && unique_observed.len() == 1
-                {
-                    let actual = unique_observed[0];
-                    (Some(actual), Some(actual), false)
-                } else if !app.is_playing_output && app.output_device_ids.is_empty() {
-                    // Idle user app with no explicit route follows default output (used strictly to
-                    // pre-arm software volume/mute before playback onset so no unattenuated burst leaks).
-                    (
-                        default_out_uid.as_deref(),
-                        default_out_uid.as_deref(),
-                        false,
-                    )
-                } else {
-                    // Incomplete discovery or multi-output app (e.g. DAW outputting to multiple
-                    // interfaces): never start a device-level or AU-only tap that could collapse
-                    // multi-interface streams onto a single stereo output.
-                    (default_out_uid.as_deref(), None, unique_observed.len() > 1)
-                };
+                resolve_app_target_output(TargetResolutionInput {
+                    rule_output_uid: rule.output_uid.as_deref(),
+                    explicit_target,
+                    unique_observed: &unique_observed,
+                    output_devices_complete: app.output_devices_complete,
+                    all_observed_resolved,
+                    is_playing_output: app.is_playing_output,
+                    default_out_uid: default_out_uid.as_deref(),
+                    prev_default_out_uid: prev_default_uid.as_deref(),
+                    existing_tap_uid: existing_tap_uid.as_deref(),
+                    existing_tap_following_system,
+                    existing_tap_stale_origin: existing_tap_stale_origin.as_deref(),
+                });
 
             let target_device_has_active_eq = device_control_target.is_some_and(|uid| {
                 self.device_supports_eq(uid) && self.config.device_eq_for(uid).has_active_eq()
@@ -2707,17 +2836,42 @@ impl EngineRunner {
                     && self.config.device_software_volume_for(uid).is_active()
             });
 
-            // Never let an AU-only or denoise-only rule fold a multi-output DAW onto a single
-            // stereo output without an explicit SoundMix route.
+            // When an explicit route is offline (e.g. Bluetooth disconnected), drop the tap for
+            // otherwise unmodified apps ONLY when direct playback already reaches the system
+            // default fallback; preserve an established fallback tap across inconclusive/empty
+            // reports and whenever the app natively outputs to a different device (e.g. USB DAC).
             let mut tap_rule = rule.clone();
-            if is_ambiguous_multi_output && rule.output_uid.is_none() {
+            if explicit_target.is_none() && rule.output_uid.is_some() {
+                let complete_obs = app.output_devices_complete && all_observed_resolved;
+                let native_differs_from_default = complete_obs
+                    && unique_observed.len() == 1
+                    && default_out_uid.as_deref() != Some(unique_observed[0]);
+                let confirmed_native_on_default = complete_obs
+                    && unique_observed.len() == 1
+                    && default_out_uid.as_deref() == Some(unique_observed[0]);
+                let keep_established_fallback_tap =
+                    self.taps.contains_key(&app.app_key) && !confirmed_native_on_default;
+                if !native_differs_from_default && !keep_established_fallback_tap {
+                    tap_rule.output_uid = None;
+                }
+            }
+            let block_ambiguous_multi_output =
+                is_ambiguous_multi_output && rule.output_uid.is_none();
+            if block_ambiguous_multi_output {
                 tap_rule.au_effects.clear();
                 tap_rule.denoise_enabled = false;
             }
 
+            let in_idle_grace = self.taps.contains_key(&app.app_key)
+                && self
+                    .idle_grace_until
+                    .get(&app.app_key)
+                    .is_some_and(|deadline| *deadline > now);
+            let effective_is_playing = app.is_playing_output || in_idle_grace;
+
             let call_bypassed = self.config.auto_bypass_calls && app.is_active_voice_call();
             let hold_existing_tap = self.taps.contains_key(&app.app_key)
-                && app.is_playing_output
+                && effective_is_playing
                 && !rule.ignored
                 && !call_bypassed
                 && !self.failed_open.contains(&app.app_key)
@@ -2725,19 +2879,21 @@ impl EngineRunner {
                     || self.active_volume_drags.contains_key(&app.app_key)
                     || self.active_denoise_drags.contains_key(&app.app_key)
                     || self.tap_keepalive_until.contains_key(&app.app_key));
-            let want_tap = hold_existing_tap
-                || (!self.failed_open.contains(&app.app_key)
-                    && should_tap_app(TapDecisionInput {
-                        rule: &tap_rule,
-                        is_user_app: app.is_user_app,
-                        is_playing_output: app.is_playing_output,
-                        is_active_voice_call: app.is_active_voice_call(),
-                        any_active_call_on_mac: any_active_call,
-                        keep_volume_during_calls: self.config.keep_volume_during_calls,
-                        auto_bypass_calls: self.config.auto_bypass_calls,
-                        target_device_has_active_eq,
-                        target_device_has_active_sw_volume,
-                    }));
+            // Never attach a single-output stereo-mixdown tap onto an unrouted multi-output DAW.
+            let want_tap = !block_ambiguous_multi_output
+                && (hold_existing_tap
+                    || (!self.failed_open.contains(&app.app_key)
+                        && should_tap_app(TapDecisionInput {
+                            rule: &tap_rule,
+                            is_user_app: app.is_user_app,
+                            is_playing_output: effective_is_playing,
+                            is_active_voice_call: app.is_active_voice_call(),
+                            any_active_call_on_mac: any_active_call,
+                            keep_volume_during_calls: self.config.keep_volume_during_calls,
+                            auto_bypass_calls: self.config.auto_bypass_calls,
+                            target_device_has_active_eq,
+                            target_device_has_active_sw_volume,
+                        })));
 
             if !want_tap {
                 if self.taps.remove(&app.app_key).is_some() {
@@ -2745,6 +2901,7 @@ impl EngineRunner {
                     self.last_vu.remove(&app.app_key);
                     self.last_au_statuses.remove(&app.app_key);
                     self.last_denoise_live.remove(&app.app_key);
+                    self.idle_grace_until.remove(&app.app_key);
                 }
                 continue;
             }
@@ -2836,11 +2993,31 @@ impl EngineRunner {
                     Ok(session) => {
                         let statuses = session.au_slot_statuses();
                         self.last_au_statuses.insert(app.app_key.clone(), statuses);
+                        let following_system_output = verified_sw_route
+                            && !is_ambiguous_multi_output
+                            && rule.output_uid.is_none()
+                            && default_out_uid.as_deref() == Some(target_uid);
+                        let next_stale_origin = if following_system_output {
+                            // Retain `stale_origin` across inconclusive/empty reports; clear only
+                            // once complete observations confirm the stream left that origin.
+                            let complete_obs = app.output_devices_complete && all_observed_resolved;
+                            existing_tap_stale_origin
+                                .as_deref()
+                                .filter(|s| {
+                                    *s != target_uid
+                                        && (!complete_obs || unique_observed.contains(s))
+                                })
+                                .map(str::to_owned)
+                        } else {
+                            None
+                        };
                         self.taps.insert(
                             app.app_key.clone(),
                             ActiveTapEntry {
                                 session,
                                 verified_sw_route,
+                                following_system_output,
+                                stale_origin_uid: next_stale_origin,
                                 last_heartbeat: 0,
                                 stalled_ticks: 0,
                                 healthy_ticks: 0,
@@ -2853,6 +3030,22 @@ impl EngineRunner {
                 }
             } else if let Some(entry) = self.taps.get_mut(&app.app_key) {
                 entry.verified_sw_route = verified_sw_route;
+                let following_system_output = verified_sw_route
+                    && !is_ambiguous_multi_output
+                    && rule.output_uid.is_none()
+                    && default_out_uid.as_deref() == Some(target_uid);
+                entry.following_system_output = following_system_output;
+                entry.stale_origin_uid = if following_system_output {
+                    let complete_obs = app.output_devices_complete && all_observed_resolved;
+                    existing_tap_stale_origin
+                        .as_deref()
+                        .filter(|s| {
+                            *s != target_uid && (!complete_obs || unique_observed.contains(s))
+                        })
+                        .map(str::to_owned)
+                } else {
+                    None
+                };
                 entry.session.set_gain_and_mute(eff_gain, eff_muted);
                 entry
                     .session
@@ -2876,6 +3069,8 @@ impl EngineRunner {
             }
         }
 
+        self.prev_playing_apps = next_playing_apps;
+        self.prev_reconcile_default_output_uid = default_out_uid;
         let next_tap_keys: HashSet<String> = self.taps.keys().cloned().collect();
         next_tap_keys != prev_tap_keys
     }
@@ -2893,7 +3088,15 @@ impl EngineRunner {
 
         let (devices_changed, changed_hw_uids) = self.refresh_devices_and_diff();
         let groups_changed = self.reconcile_groups(&changed_hw_uids);
-        let auto_switched = self.reconcile_device_priority_auto_switch(false, false);
+        let prio_switched = self.reconcile_device_priority_auto_switch(false, false);
+        let fallback_switched = self.ensure_live_default_output();
+        let auto_switched = prio_switched || fallback_switched;
+        let live_output_uids: HashSet<String> = self
+            .devices
+            .iter()
+            .filter(|d| d.output_channels > 0 && d.is_alive)
+            .map(|d| d.uid.clone())
+            .collect();
         let mut apps_changed = false;
         if let Ok(apps) = list_audio_apps() {
             let live_keys: HashSet<&str> = apps.iter().map(|a| a.app_key.as_str()).collect();
@@ -2922,6 +3125,17 @@ impl EngineRunner {
 
         for (app_key, entry) in &mut self.taps {
             entry.session.reclaim_retired_denoiser();
+            // If this tap's backing hardware just disconnected or shifted sample rate (e.g.
+            // Bluetooth disconnect), do NOT classify its dying-session telemetry as a permanent
+            // fail-open or TCC denial — let `reconcile_taps` below retarget it cleanly.
+            let backing_hw_stale = entry
+                .session
+                .hw_output_uids()
+                .iter()
+                .any(|u| !live_output_uids.contains(u.as_str()) || changed_hw_uids.contains(u));
+            if backing_hw_stale {
+                continue;
+            }
             let (hb, zeros, unsupported, saw_nonzero) = entry.session.watchdog_counters();
             let statuses = entry.session.au_slot_statuses();
             if self.last_au_statuses.get(app_key) != Some(&statuses) {
@@ -3175,6 +3389,21 @@ impl EngineRunner {
             .iter()
             .map(|(k, entry)| (k.as_str(), entry.session.au_slot_statuses()))
             .collect();
+        let live_output_uids: HashSet<&str> = self
+            .devices
+            .iter()
+            .filter(|d| d.output_channels > 0 && d.is_alive)
+            .map(|d| d.uid.as_str())
+            .collect();
+        let mut live_route_uids: HashSet<&str> = live_output_uids.clone();
+        for g in self.groups.values() {
+            if g.active_member_uids()
+                .iter()
+                .any(|u| live_output_uids.contains(u.as_str()))
+            {
+                live_route_uids.insert(g.uid());
+            }
+        }
         let rows = merge_and_sort_app_rows(
             &self.apps,
             &self.config,
@@ -3182,6 +3411,7 @@ impl EngineRunner {
             &tapped_keys,
             &denoise_live_keys,
             &self.failed_open,
+            &live_route_uids,
             &self.last_vu,
             &au_statuses,
         );
@@ -3228,6 +3458,7 @@ fn merge_and_sort_app_rows(
     tapped_keys: &HashSet<&str>,
     denoise_live_keys: &HashSet<&str>,
     failed_open: &HashSet<String>,
+    live_route_uids: &HashSet<&str>,
     last_vu: &HashMap<String, VuReading>,
     au_statuses: &HashMap<&str, Vec<AuSlotStatus>>,
 ) -> Vec<AppMixerRow> {
@@ -3237,6 +3468,10 @@ fn merge_and_sort_app_rows(
         .map(|info| {
             live_canonical.insert(canonical_app_key(&info.app_key));
             let rule = config.rule_for(&info.app_key);
+            let route_fallback = rule
+                .output_uid
+                .as_deref()
+                .is_some_and(|uid| !live_route_uids.contains(uid));
             let is_tapped = tapped_keys.contains(info.app_key.as_str());
             let denoise_live = denoise_live_keys.contains(info.app_key.as_str());
             let bypassed_for_call = config.auto_bypass_calls && info.is_active_voice_call();
@@ -3266,6 +3501,7 @@ fn merge_and_sort_app_rows(
                 denoise_live,
                 bypassed_for_call,
                 failed_open: is_failed_open,
+                route_fallback,
                 is_pinned,
                 is_live: true,
                 is_running: true,
@@ -3281,6 +3517,10 @@ fn merge_and_sort_app_rows(
             continue;
         }
         let rule = config.rule_for(&pinned.app_key);
+        let route_fallback = rule
+            .output_uid
+            .as_deref()
+            .is_some_and(|uid| !live_route_uids.contains(uid));
         let bundle_id = (!pinned.app_key.starts_with("exec:")).then(|| pinned.app_key.clone());
         let is_running = running_bundle_ids.contains(&canon);
         rows.push(AppMixerRow {
@@ -3304,6 +3544,7 @@ fn merge_and_sort_app_rows(
             denoise_live: false,
             bypassed_for_call: false,
             failed_open: false,
+            route_fallback,
             is_pinned: true,
             is_live: false,
             is_running,
@@ -3336,6 +3577,78 @@ fn merge_and_sort_app_rows(
         }
     });
     rows
+}
+
+/// Pure inputs for resolving an application's target output UID during tap reconciliation.
+#[derive(Clone, Copy)]
+struct TargetResolutionInput<'a> {
+    rule_output_uid: Option<&'a str>,
+    explicit_target: Option<&'a str>,
+    unique_observed: &'a [&'a str],
+    output_devices_complete: bool,
+    all_observed_resolved: bool,
+    is_playing_output: bool,
+    default_out_uid: Option<&'a str>,
+    prev_default_out_uid: Option<&'a str>,
+    existing_tap_uid: Option<&'a str>,
+    existing_tap_following_system: bool,
+    existing_tap_stale_origin: Option<&'a str>,
+}
+
+/// Resolves `(target_uid, device_control_target, is_ambiguous_multi_output)` for one app.
+fn resolve_app_target_output(
+    input: TargetResolutionInput<'_>,
+) -> (Option<&str>, Option<&str>, bool) {
+    if let Some(explicit) = input.explicit_target {
+        return (Some(explicit), Some(explicit), false);
+    }
+    // Explicit saved route is currently offline (e.g. disconnected Bluetooth headset): fall back
+    // cleanly to the live system default output.
+    if input.rule_output_uid.is_some() {
+        return (input.default_out_uid, input.default_out_uid, false);
+    }
+
+    // Multi-output app (e.g. DAW outputting to multiple interfaces): NEVER collapse streams.
+    if input.unique_observed.len() > 1 {
+        return (input.default_out_uid, None, true);
+    }
+
+    let default_switched = input.default_out_uid.is_some()
+        && input.prev_default_out_uid.is_some()
+        && input.default_out_uid != input.prev_default_out_uid;
+
+    if input.output_devices_complete
+        && input.all_observed_resolved
+        && input.unique_observed.len() == 1
+    {
+        let actual = input.unique_observed[0];
+        let is_stale_prev_default = (default_switched
+            && input.prev_default_out_uid == Some(actual))
+            || (input.existing_tap_following_system
+                && input.existing_tap_stale_origin == Some(actual));
+        if is_stale_prev_default && input.default_out_uid.is_some() {
+            return (input.default_out_uid, input.default_out_uid, false);
+        }
+        // Honor fresh, unambiguous single-device observation (including in-app USB DAC / AirPods
+        // switches inside Teams, Zoom, or DAWs).
+        return (Some(actual), Some(actual), false);
+    }
+
+    if input.existing_tap_following_system && input.default_out_uid.is_some() {
+        // Active "Follow System Output" tap with empty/incomplete observation follows the live
+        // system default across Bluetooth switches and transient browser discovery hiccups.
+        return (input.default_out_uid, input.default_out_uid, false);
+    }
+    if default_switched && input.existing_tap_uid == input.prev_default_out_uid {
+        return (input.default_out_uid, input.default_out_uid, false);
+    }
+    if let Some(existing) = input.existing_tap_uid {
+        (Some(existing), Some(existing), false)
+    } else if !input.is_playing_output && input.unique_observed.is_empty() {
+        (input.default_out_uid, input.default_out_uid, false)
+    } else {
+        (input.default_out_uid, None, false)
+    }
 }
 
 #[cfg(test)]
@@ -3396,6 +3709,7 @@ mod tests {
             &HashSet::new(),
             &HashSet::new(),
             &HashSet::new(),
+            &HashSet::new(),
             &HashMap::new(),
             &HashMap::new(),
         );
@@ -3447,6 +3761,7 @@ mod tests {
             &HashSet::new(),
             &HashSet::new(),
             &HashSet::new(),
+            &HashSet::new(),
             &HashMap::new(),
             &HashMap::new(),
         );
@@ -3464,6 +3779,136 @@ mod tests {
         assert!(
             (rows[0].rule.volume - 0.65).abs() < 1e-5,
             "rule saved under alternate bundle ID casing must still apply"
+        );
+    }
+
+    #[test]
+    fn resolve_target_falls_back_on_bluetooth_disconnect_and_follows_default_switches() {
+        // 1. Pinned Bluetooth device disconnected -> falls back to live system default.
+        assert_eq!(
+            resolve_app_target_output(TargetResolutionInput {
+                rule_output_uid: Some("00-00-5E-00-53-01:output"),
+                explicit_target: None,
+                unique_observed: &[],
+                output_devices_complete: false,
+                all_observed_resolved: false,
+                is_playing_output: true,
+                default_out_uid: Some("BuiltInSpeakerDevice"),
+                prev_default_out_uid: Some("00-00-5E-00-53-01:output"),
+                existing_tap_uid: None,
+                existing_tap_following_system: false,
+                existing_tap_stale_origin: None,
+            }),
+            (
+                Some("BuiltInSpeakerDevice"),
+                Some("BuiltInSpeakerDevice"),
+                false
+            )
+        );
+
+        // 2. Follow System Output: system default switched from BT to Built-In Speakers while
+        // app still reports stale BT in `unique_observed` -> immediately follows Built-In Speakers
+        // AND stays on Built-In Speakers on Tick 2 while `stale_origin` matches BT.
+        assert_eq!(
+            resolve_app_target_output(TargetResolutionInput {
+                rule_output_uid: None,
+                explicit_target: None,
+                unique_observed: &["00-00-5E-00-53-01:output"],
+                output_devices_complete: true,
+                all_observed_resolved: true,
+                is_playing_output: true,
+                default_out_uid: Some("BuiltInSpeakerDevice"),
+                prev_default_out_uid: Some("00-00-5E-00-53-01:output"),
+                existing_tap_uid: None,
+                existing_tap_following_system: true,
+                existing_tap_stale_origin: Some("00-00-5E-00-53-01:output"),
+            }),
+            (
+                Some("BuiltInSpeakerDevice"),
+                Some("BuiltInSpeakerDevice"),
+                false
+            )
+        );
+        assert_eq!(
+            resolve_app_target_output(TargetResolutionInput {
+                rule_output_uid: None,
+                explicit_target: None,
+                unique_observed: &["00-00-5E-00-53-01:output"],
+                output_devices_complete: true,
+                all_observed_resolved: true,
+                is_playing_output: true,
+                default_out_uid: Some("BuiltInSpeakerDevice"),
+                prev_default_out_uid: Some("BuiltInSpeakerDevice"),
+                existing_tap_uid: Some("BuiltInSpeakerDevice"),
+                existing_tap_following_system: true,
+                existing_tap_stale_origin: Some("00-00-5E-00-53-01:output"),
+            }),
+            (
+                Some("BuiltInSpeakerDevice"),
+                Some("BuiltInSpeakerDevice"),
+                false
+            )
+        );
+
+        // 3. Follow System Output: active tap on Speakers with transient incomplete discovery
+        // retains Speakers instead of flipping `device_control_target` to None (no rebuild/click).
+        assert_eq!(
+            resolve_app_target_output(TargetResolutionInput {
+                rule_output_uid: None,
+                explicit_target: None,
+                unique_observed: &[],
+                output_devices_complete: false,
+                all_observed_resolved: false,
+                is_playing_output: true,
+                default_out_uid: Some("BuiltInSpeakerDevice"),
+                prev_default_out_uid: Some("BuiltInSpeakerDevice"),
+                existing_tap_uid: Some("BuiltInSpeakerDevice"),
+                existing_tap_following_system: true,
+                existing_tap_stale_origin: None,
+            }),
+            (
+                Some("BuiltInSpeakerDevice"),
+                Some("BuiltInSpeakerDevice"),
+                false
+            )
+        );
+
+        // 4. Deliberate in-app switch to USB DAC while Speakers remains system default is honored
+        // even on an active `following_system_output` tap!
+        assert_eq!(
+            resolve_app_target_output(TargetResolutionInput {
+                rule_output_uid: None,
+                explicit_target: None,
+                unique_observed: &["UsbDacUID"],
+                output_devices_complete: true,
+                all_observed_resolved: true,
+                is_playing_output: true,
+                default_out_uid: Some("BuiltInSpeakerDevice"),
+                prev_default_out_uid: Some("BuiltInSpeakerDevice"),
+                existing_tap_uid: Some("BuiltInSpeakerDevice"),
+                existing_tap_following_system: true,
+                existing_tap_stale_origin: None,
+            }),
+            (Some("UsbDacUID"), Some("UsbDacUID"), false)
+        );
+
+        // 5. Multi-output DAW adding a second interface is flagged ambiguous even if it was
+        // previously following Speakers (never collapsed to single output!).
+        assert_eq!(
+            resolve_app_target_output(TargetResolutionInput {
+                rule_output_uid: None,
+                explicit_target: None,
+                unique_observed: &["BuiltInSpeakerDevice", "UsbDacUID"],
+                output_devices_complete: true,
+                all_observed_resolved: true,
+                is_playing_output: true,
+                default_out_uid: Some("BuiltInSpeakerDevice"),
+                prev_default_out_uid: Some("BuiltInSpeakerDevice"),
+                existing_tap_uid: Some("BuiltInSpeakerDevice"),
+                existing_tap_following_system: true,
+                existing_tap_stale_origin: None,
+            }),
+            (Some("BuiltInSpeakerDevice"), None, true)
         );
     }
 }

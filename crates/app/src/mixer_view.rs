@@ -184,6 +184,9 @@ pub struct SoundMixView {
     add_app_scan_task: Option<Task<()>>,
     /// Brief inline error banner for row-level pin/launch failures.
     app_action_error: Option<String>,
+    /// One-shot flag set when clicking "Open Privacy Settings" so returning focus automatically
+    /// retries failed taps once without interrupting audio on ordinary popover opens.
+    awaiting_tcc_return: bool,
 
     _subs: Vec<Subscription>,
     meter_task: Option<Task<()>>,
@@ -310,7 +313,7 @@ impl SoundMixView {
         );
 
         // Auto-dismiss popover when clicking outside (unless pinned), and refresh Accessibility
-        // trust status when returning focus from System Settings.
+        // trust status + retry failed audio taps when returning focus from System Settings.
         subs.push(cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.cancelled_drag_key = None;
@@ -321,6 +324,11 @@ impl SoundMixView {
                     this.snapshot.output_volume_is_software,
                     uid.as_deref(),
                 );
+                if std::mem::take(&mut this.awaiting_tcc_return)
+                    && this.snapshot.permission_suspected_denied
+                {
+                    this.engine.send(EngineCommand::RetryFailedTaps);
+                }
                 cx.notify();
             } else {
                 if this.cancel_active_drag() {
@@ -380,6 +388,7 @@ impl SoundMixView {
             add_app_error: None,
             add_app_scan_task: None,
             app_action_error: None,
+            awaiting_tcc_return: false,
             _subs: subs,
             meter_task: None,
         };
@@ -659,15 +668,15 @@ impl SoundMixView {
         }
 
         for row in &self.snapshot.apps {
-            let pct = (row.rule.volume * 100.0).round().clamp(0.0, 200.0);
+            let pos = volume_to_slider_pos(row.rule.volume);
             if let Some(entry) = self.app_sliders.get_mut(&row.info.app_key) {
                 if self.dragging_slider.as_deref() != Some(row.info.app_key.as_str())
-                    && (pct - entry.last_synced).abs() >= 1.0
+                    && (pos - entry.last_synced).abs() >= 1.0
                 {
-                    entry.last_synced = pct;
+                    entry.last_synced = pos;
                     entry
                         .slider
-                        .update(cx, |s, cx| s.set_value(pct, window, cx));
+                        .update(cx, |s, cx| s.set_value(pos, window, cx));
                 }
             } else {
                 let app_key = row.info.app_key.clone();
@@ -675,7 +684,7 @@ impl SoundMixView {
                     SliderState::new()
                         .min(0.0)
                         .max(200.0)
-                        .default_value(pct)
+                        .default_value(pos)
                         .step(1.0)
                 });
                 let sub = cx.subscribe(&slider, move |this, _, ev: &SliderEvent, _| match ev {
@@ -692,7 +701,7 @@ impl SoundMixView {
                         }
                         this.cancelled_drag_key = None;
                         this.dragging_slider = Some(app_key.clone());
-                        let linear = (val.start() / 100.0).clamp(0.0, 2.0);
+                        let linear = slider_pos_to_volume(val.start());
                         if let Some(e) = this.app_sliders.get_mut(&app_key) {
                             e.last_synced = val.start();
                         }
@@ -711,7 +720,7 @@ impl SoundMixView {
                             return;
                         }
                         this.dragging_slider = None;
-                        let linear = (val.start() / 100.0).clamp(0.0, 2.0);
+                        let linear = slider_pos_to_volume(val.start());
                         if let Some(e) = this.app_sliders.get_mut(&app_key) {
                             e.last_synced = val.start();
                         }
@@ -727,7 +736,7 @@ impl SoundMixView {
                     AppSliderEntry {
                         slider,
                         _sub: sub,
-                        last_synced: pct,
+                        last_synced: pos,
                     },
                 );
             }
@@ -1575,16 +1584,31 @@ impl SoundMixView {
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child("Tapped audio is streaming silence. Enable SoundMix under Privacy & Security → System Audio Recording."),
+                            .child("Tapped audio is streaming silence. Enable SoundMix under Privacy & Security → System Audio Recording. If already enabled after an update, toggle it off & on, then click Retry."),
                     )
                     .child(
-                        Button::new("open-tcc")
-                            .xsmall()
-                            .primary()
-                            .label("Open Privacy Settings")
-                            .on_click(|_, _, _| {
-                                open_system_pane(SystemPane::AudioCapturePrivacy);
-                            }),
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("open-tcc")
+                                    .xsmall()
+                                    .primary()
+                                    .label("Open Privacy Settings")
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.awaiting_tcc_return = true;
+                                        open_system_pane(SystemPane::AudioCapturePrivacy);
+                                    })),
+                            )
+                            .child(
+                                Button::new("retry-tcc")
+                                    .xsmall()
+                                    .outline()
+                                    .label("Retry")
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.engine.send(EngineCommand::RetryFailedTaps);
+                                    })),
+                            ),
                     ),
             )
     }
@@ -2989,7 +3013,11 @@ impl SoundMixView {
             .as_ref()
             .is_some_and(|d| d.app_key == app_key);
 
-        let route_label = self.device_name(row.rule.output_uid.as_deref(), "Default Output");
+        let route_label = if row.route_fallback {
+            "Default (fallback)".to_owned()
+        } else {
+            self.device_name(row.rule.output_uid.as_deref(), "Default Output")
+        };
 
         let picker_key = OpenPicker::AppOutput(app_key.clone());
         let picker_el = (self.open_picker.as_ref() == Some(&picker_key)).then(|| {
@@ -3293,10 +3321,64 @@ impl SoundMixView {
                                     });
                                 })),
                         )
-                        .child(div().flex_1().children(slider_el))
+                        .child({
+                            let boost_fill_frac =
+                                ((volume_to_slider_pos(row.rule.volume) - 100.0).max(0.0)) / 200.0;
+                            div()
+                                .relative()
+                                .flex_1()
+                                // Unfilled right-half boost-zone track tint (aligned to
+                                // gpui-component Slider's 24 px track, 6 px centered bar y=9..15).
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(gpui_kit::relative(0.5))
+                                        .right_0()
+                                        .top(px(9.0))
+                                        .h(px(6.0))
+                                        .rounded_r_full()
+                                        .bg(warning.opacity(0.18)),
+                                )
+                                // Crisp center 100% unity marker rendered behind the thumb so it
+                                // never slices through the thumb at 100% yet stays visible off-unity.
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(gpui_kit::relative(0.5))
+                                        .top(px(5.0))
+                                        .w(px(1.5))
+                                        .h(px(14.0))
+                                        .rounded_full()
+                                        .bg(if is_boosted {
+                                            warning.opacity(0.90)
+                                        } else {
+                                            muted_fg.opacity(0.55)
+                                        }),
+                                )
+                                .children(slider_el)
+                                // Active amber fill overlay from 100% center up to the left edge
+                                // of the thumb (non-interactive div; pointer events pass through).
+                                .when(is_boosted && boost_fill_frac > 0.0, |el| {
+                                    el.child(
+                                        div()
+                                            .absolute()
+                                            .left(gpui_kit::relative(0.5))
+                                            .w(gpui_kit::relative(boost_fill_frac))
+                                            .top(px(9.0))
+                                            .h(px(6.0))
+                                            .pr(px(8.0))
+                                            .child(
+                                                div()
+                                                    .size_full()
+                                                    .rounded_r_full()
+                                                    .bg(warning.opacity(0.70)),
+                                            ),
+                                    )
+                                })
+                        })
                         .child(
                             div()
-                                .w(px(38.0))
+                                .w(px(42.0))
                                 .text_right()
                                 .text_xs()
                                 .text_color(if is_boosted { warning } else { muted_fg })
@@ -4480,7 +4562,10 @@ impl SoundMixView {
                     .xsmall()
                     .outline()
                     .label("System Audio Recording Privacy…")
-                    .on_click(|_, _, _| open_system_pane(SystemPane::AudioCapturePrivacy)),
+                    .on_click(cx.listener(|this, _, _, _| {
+                        this.awaiting_tcc_return = true;
+                        open_system_pane(SystemPane::AudioCapturePrivacy);
+                    })),
             )
             .child(
                 div()
@@ -5116,6 +5201,39 @@ fn format_au_param_value(val: f32, unit: &str) -> String {
     }
 }
 
+/// Maps persisted app volume (`0.0..=4.0`, where `1.0` = 100% unity) onto the split-scale
+/// slider position (`0.0..=200.0`): left half (`0..=100`) covers `0%..=100%` normal volume,
+/// center (`100`) is exact `100%` unity, and right half (`100..=200`) covers `100%..=400%` boost.
+fn volume_to_slider_pos(volume: f32) -> f32 {
+    let max_boost = sound_mix_dsp::MAX_BOOST_GAIN;
+    let clean = if volume.is_finite() {
+        volume.clamp(0.0, max_boost)
+    } else {
+        1.0
+    };
+    if clean <= 1.0 {
+        (clean * 100.0).round()
+    } else {
+        (100.0 + ((clean - 1.0) / (max_boost - 1.0)) * 100.0).round()
+    }
+}
+
+/// Inverse of [`volume_to_slider_pos`], mapping split-scale slider position (`0.0..=200.0`)
+/// back to persisted app volume (`0.0..=4.0`).
+fn slider_pos_to_volume(pos: f32) -> f32 {
+    let max_boost = sound_mix_dsp::MAX_BOOST_GAIN;
+    let clean = if pos.is_finite() {
+        pos.clamp(0.0, 200.0)
+    } else {
+        100.0
+    };
+    if clean <= 100.0 {
+        clean / 100.0
+    } else {
+        1.0 + ((clean - 100.0) / 100.0) * (max_boost - 1.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5177,6 +5295,7 @@ mod tests {
                 denoise_live: false,
                 bypassed_for_call: false,
                 failed_open: false,
+                route_fallback: false,
                 is_pinned: pinned,
                 is_live: true,
                 is_running: true,
@@ -5197,5 +5316,23 @@ mod tests {
         assert!(should_show_app_row(&mic_active, false, false, false));
         assert!(should_show_app_row(&pinned_silent, false, false, false));
         assert!(should_show_app_row(&tapped_daemon, false, false, false));
+    }
+
+    #[test]
+    fn split_scale_volume_slider_keeps_unity_centered_and_maps_400_percent_boost() {
+        assert_eq!(volume_to_slider_pos(0.0), 0.0);
+        assert_eq!(volume_to_slider_pos(0.5), 50.0);
+        assert_eq!(volume_to_slider_pos(1.0), 100.0);
+        assert_eq!(volume_to_slider_pos(2.5), 150.0);
+        assert_eq!(volume_to_slider_pos(4.0), 200.0);
+        assert_eq!(volume_to_slider_pos(9.0), 200.0);
+        assert_eq!(volume_to_slider_pos(f32::NAN), 100.0);
+
+        assert!((slider_pos_to_volume(0.0) - 0.0).abs() < 1e-6);
+        assert!((slider_pos_to_volume(50.0) - 0.5).abs() < 1e-6);
+        assert!((slider_pos_to_volume(100.0) - 1.0).abs() < 1e-6);
+        assert!((slider_pos_to_volume(150.0) - 2.5).abs() < 1e-6);
+        assert!((slider_pos_to_volume(200.0) - 4.0).abs() < 1e-6);
+        assert!((slider_pos_to_volume(f32::NAN) - 1.0).abs() < 1e-6);
     }
 }

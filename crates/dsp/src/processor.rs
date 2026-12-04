@@ -2,7 +2,7 @@
 
 use crate::eq::{AtomicEqParams, GraphicEq};
 use crate::gain::{AtomicGainParams, GainSmoother, balance_gains};
-use crate::limiter::soft_limit;
+use crate::limiter::EnvelopeLimiter;
 use crate::meter::AtomicVuMeter;
 
 /// Default ramp time constant (ms) for click-free volume, balance, and mute transitions.
@@ -16,6 +16,7 @@ pub struct TapDspProcessor {
     pan_r_smoother: GainSmoother,
     mono_smoother: GainSmoother,
     eq: GraphicEq,
+    limiter: EnvelopeLimiter,
     /// Number of consecutive all-zero input buffers observed (used to detect
     /// silent TCC permission denial without touching the RT thread's timing).
     consecutive_zero_buffers: u32,
@@ -59,6 +60,7 @@ impl TapDspProcessor {
                 DEFAULT_RAMP_MS,
             ),
             eq: GraphicEq::new(sample_rate_hz),
+            limiter: EnvelopeLimiter::new(sample_rate_hz),
             consecutive_zero_buffers: 0,
         }
     }
@@ -75,26 +77,49 @@ impl TapDspProcessor {
         self.smoother.next(target)
     }
 
-    /// Applies channel scaling + smooth boost soft-limiter to an EQ-processed sample.
+    /// Applies stereo-linked envelope gain-reduction limiting + smooth safety `soft_limit`
+    /// to an EQ-processed stereo frame.
     ///
     /// Limiter activation and the `(1.0, 1.15]` crossfade blend are driven by the shared
-    /// `app_gain` and EQ boost state (not per-channel pan) so both stereo channels follow the
-    /// exact same monotonic shaping curve and panning can never make the attenuated channel
-    /// louder than the favored channel.
+    /// `app_gain` and EQ boost state (not per-channel pan) so both stereo channels share
+    /// the exact same gain reduction and panning can never invert channel balance.
     #[inline]
-    fn shape_post_eq(&self, eq_out: f32, app_gain: f32, channel_gain: f32) -> f32 {
-        let scaled = eq_out * channel_gain;
+    fn shape_post_eq_pair(
+        &mut self,
+        eq_l: f32,
+        eq_r: f32,
+        app_gain: f32,
+        gain_l: f32,
+        gain_r: f32,
+    ) -> (f32, f32) {
+        let scaled_l = eq_l * gain_l;
+        let scaled_r = eq_r * gain_r;
         if self.eq.has_positive_boost() {
-            soft_limit(scaled)
+            let gr = self
+                .limiter
+                .next_gain_reduction(scaled_l.abs().max(scaled_r.abs()));
+            (
+                EnvelopeLimiter::safety_ceiling(scaled_l * gr),
+                EnvelopeLimiter::safety_ceiling(scaled_r * gr),
+            )
         } else if app_gain <= 1.0 {
-            scaled.clamp(-1.0, 1.0)
+            self.limiter.decay_idle();
+            (scaled_l.clamp(-1.0, 1.0), scaled_r.clamp(-1.0, 1.0))
         } else {
-            // Smoothly crossfade from linear unity to soft-limiter across (1.0, 1.15] so crossing
-            // 100% -> 101% never causes a step discontinuity on full-scale audio.
+            // Smoothly crossfade from linear unity to envelope-limited output across (1.0, 1.15]
+            // so crossing 100% -> 101% never causes a step discontinuity on full-scale audio.
             let blend = ((app_gain - 1.0) / 0.15).clamp(0.0, 1.0);
-            let linear = scaled.clamp(-1.0, 1.0);
-            let limited = soft_limit(scaled);
-            linear + (limited - linear) * blend
+            let gr = self
+                .limiter
+                .next_gain_reduction(scaled_l.abs().max(scaled_r.abs()));
+            let dry_l = scaled_l.clamp(-1.0, 1.0);
+            let dry_r = scaled_r.clamp(-1.0, 1.0);
+            let limited_l = EnvelopeLimiter::safety_ceiling(scaled_l * gr);
+            let limited_r = EnvelopeLimiter::safety_ceiling(scaled_r * gr);
+            (
+                dry_l + (limited_l - dry_l) * blend,
+                dry_r + (limited_r - dry_r) * blend,
+            )
         }
     }
 
@@ -107,11 +132,12 @@ impl TapDspProcessor {
     pub fn process_sample(&mut self, channel: usize, raw: f32, gain: f32) -> (f32, f32) {
         let clean_in = if raw.is_finite() { raw } else { 0.0 };
         let eq_out = self.eq.process_sample(channel, clean_in);
-        (clean_in.abs(), self.shape_post_eq(eq_out, gain, gain))
+        let (shaped, _) = self.shape_post_eq_pair(eq_out, 0.0, gain, gain, 0.0);
+        (clean_in.abs(), shaped)
     }
 
     /// Processes a stereo pair `(raw_l, raw_r)` through 10-band EQ, click-free smoothed mono
-    /// downmix, smoothed L/R balance, smoothed gain, and soft limiter.
+    /// downmix, smoothed L/R balance, smoothed gain, and stereo-linked limiter.
     ///
     /// Returns `(abs_clean_input_peak, out_l, out_r)`.
     #[inline]
@@ -140,8 +166,7 @@ impl TapDspProcessor {
 
         let pan_l = self.pan_l_smoother.next(target_pan_l);
         let pan_r = self.pan_r_smoother.next(target_pan_r);
-        let out_l = self.shape_post_eq(eq_l, gain, gain * pan_l);
-        let out_r = self.shape_post_eq(eq_r, gain, gain * pan_r);
+        let (out_l, out_r) = self.shape_post_eq_pair(eq_l, eq_r, gain, gain * pan_l, gain * pan_r);
         (in_peak, out_l, out_r)
     }
 
@@ -510,6 +535,62 @@ mod tests {
             assert!(s.is_finite());
             assert!(s > 0.90 && s <= 0.991, "unexpected boosted sample {s}");
         }
+    }
+
+    #[test]
+    fn boost_400_percent_amplifies_quiet_audio_cleanly_and_limits_hot_sine_without_squaring() {
+        let params = AtomicGainParams::new(4.0, false);
+        let eq = AtomicEqParams::default();
+        let meter = AtomicVuMeter::new();
+        let mut proc = TapDspProcessor::new(4.0, 48_000.0);
+
+        // Quiet -24 dBFS audio (0.063) gets a full, undistorted +12 dB (4x) boost.
+        let quiet_in = vec![0.063_f32; 256];
+        let mut quiet_out = vec![0.0_f32; 256];
+        proc.process_interleaved(&quiet_in, &mut quiet_out, 2, &params, &eq, &meter);
+        for &s in &quiet_out {
+            assert!((s - 0.252).abs() < 1e-4, "expected clean 4x boost, got {s}");
+        }
+
+        // Dynamic 1 kHz sine at -6 dBFS (0.5 peak) boosted 400% (2.0 peak): envelope limiter
+        // smoothly reduces gain so waveform preserves its sinusoidal shape (low harmonic
+        // distortion, not flat-topped at 0.99) and never clips past ceiling.
+        let frames = 4096;
+        let mut sine_in = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let s = (2.0 * std::f32::consts::PI * 1000.0 * (i as f32) / 48_000.0).sin() * 0.5;
+            sine_in.push(s);
+            sine_in.push(s);
+        }
+        let mut sine_out = vec![0.0_f32; frames * 2];
+        proc.process_interleaved(&sine_in, &mut sine_out, 2, &params, &eq, &meter);
+
+        // Inspect steady-state tail (second half of buffer after attack settles).
+        let tail_start = frames / 2;
+        let mut peak_out = 0.0_f32;
+        let mut sum_sq = 0.0_f64;
+        let mut dot_ref = 0.0_f64;
+        let mut ref_sq = 0.0_f64;
+        for i in tail_start..frames {
+            let y = sine_out[i * 2];
+            assert!(y.is_finite() && y.abs() <= 0.991, "escaped ceiling: {y}");
+            peak_out = peak_out.max(y.abs());
+            let r = f64::from(sine_in[i * 2]);
+            let yd = f64::from(y);
+            sum_sq += yd * yd;
+            dot_ref += yd * r;
+            ref_sq += r * r;
+        }
+        // Correlation with pure input sine must stay > 0.995 (memoryless tanh clipper squares it!).
+        let corr = dot_ref / (sum_sq.sqrt() * ref_sq.sqrt());
+        assert!(
+            peak_out > 0.88 && peak_out <= 0.991,
+            "unexpected limited peak: {peak_out}"
+        );
+        assert!(
+            corr > 0.995,
+            "boosted 400% sine suffered heavy clipping distortion: corr={corr}"
+        );
     }
 
     #[test]

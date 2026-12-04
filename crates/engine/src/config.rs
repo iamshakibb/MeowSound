@@ -1549,8 +1549,8 @@ mod tests {
             target_device_has_active_sw_volume: true,
         }));
 
-        // Pure software-volume perceptual gain & mute composition (quadratic taper + boost + mute OR).
-        // 150% boost (1.5x) * 50% sw (-12 dB = 0.25x) = 0.375x linear.
+        // Pure software-volume perceptual gain & mute composition (power-2.5 taper + 400% boost + mute OR).
+        // 150% boost (1.5x) * 50% sw (0.5^2.5 = 0.1767767x) = 0.265165x linear.
         let (g1, m1) = compose_effective_gain_and_mute(
             1.5,
             false,
@@ -1559,8 +1559,8 @@ mod tests {
                 muted: false,
             }),
         );
-        assert!((g1 - 0.375).abs() < 1e-6 && !m1);
-        // 80% app (0.64x) * 50% sw (0.25x) = 0.16x linear, muted by device.
+        assert!((g1 - 1.5 * 0.5_f32.powf(2.5)).abs() < 1e-6 && !m1);
+        // 80% app (0.8^2.5) * 50% sw (0.5^2.5), muted by device.
         let (g2, m2) = compose_effective_gain_and_mute(
             0.8,
             false,
@@ -1569,9 +1569,9 @@ mod tests {
                 muted: true,
             }),
         );
-        assert!((g2 - 0.16).abs() < 1e-6 && m2);
-        let (g3, m3) = compose_effective_gain_and_mute(2.0, true, None);
-        assert!((g3 - 2.0).abs() < 1e-6 && m3);
+        assert!((g2 - 0.8_f32.powf(2.5) * 0.5_f32.powf(2.5)).abs() < 1e-6 && m2);
+        let (g3, m3) = compose_effective_gain_and_mute(4.0, true, None);
+        assert!((g3 - 4.0).abs() < 1e-6 && m3);
 
         // Voice Denoise activates lazily when playing (and stays off when strength == 0%).
         let denoise_active = AppRule {

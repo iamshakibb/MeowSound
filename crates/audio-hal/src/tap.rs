@@ -1353,6 +1353,9 @@ impl ProcessTapSession {
             .uid()
             .map_err(|e| HalError::from_status(e.0.get(), "tap.uid"))?;
 
+        // `kAudioAggregateDriftCompensationHighQuality` (0x60) avoids periodic micro-clicks from
+        // Core Audio's default low-quality linear drift resampler on taps and secondary outputs.
+        let drift_quality_high = cf::Number::from_i32(0x60);
         let clock_uid_cf = cf::String::from_str(&hw_output_uids[0]);
         let sub_dicts: Vec<_> = hw_output_uids
             .iter()
@@ -1369,10 +1372,12 @@ impl ProcessTapSession {
                         &[
                             ca::sub_device_keys::uid(),
                             ca::sub_device_keys::drift_compensation(),
+                            ca::sub_device_keys::drift_quality(),
                         ],
                         &[
                             uid_cf.as_type_ref(),
                             cf::Boolean::value_true().as_type_ref(),
+                            drift_quality_high.as_type_ref(),
                         ],
                     )
                 }
@@ -1385,10 +1390,12 @@ impl ProcessTapSession {
             &[
                 ca::sub_device_keys::uid(),
                 ca::sub_device_keys::drift_compensation(),
+                ca::sub_device_keys::drift_quality(),
             ],
             &[
                 tap_uid.as_type_ref(),
                 cf::Boolean::value_true().as_type_ref(),
+                drift_quality_high.as_type_ref(),
             ],
         );
 
