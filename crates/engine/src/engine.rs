@@ -53,6 +53,12 @@ const TAP_IDLE_GRACE: Duration = Duration::from_secs(3);
 /// Applications mixer, filtering out brief notification dings (e.g. Electron/chat alerts).
 const ACTIVE_OUTPUT_DEBOUNCE: Duration = Duration::from_secs(2);
 
+/// Grace period before automatically resetting a disconnected per-app output route back to
+/// "Follow System Output" (`None`), protecting against brief Bluetooth A2DP ↔ HFP profile
+/// re-enumeration blips, login/startup enumeration races, and wake reconnects while resetting
+/// genuine disconnects promptly.
+const OFFLINE_ROUTE_RESET_GRACE: Duration = Duration::from_secs(5);
+
 /// Combined UI/CLI row for one application.
 #[derive(Debug, Clone)]
 pub struct AppMixerRow {
@@ -601,6 +607,9 @@ struct EngineRunner {
     /// paused/seeked so resuming playback within 3s shows them immediately without re-debouncing.
     recently_sustained_until: HashMap<String, Instant>,
     has_initialized_output_visibility: bool,
+    /// Pending reset deadlines (`(offline_uid, deadline)`) for apps whose explicitly routed
+    /// output device is currently absent, cleared back to `Follow System Output` once matured.
+    offline_route_deadlines: HashMap<String, (String, Instant)>,
     /// Previous system default output UID observed by `reconcile_taps` (independent of
     /// `prev_default_output_uid` used by priority auto-switch).
     prev_reconcile_default_output_uid: Option<String>,
@@ -729,6 +738,7 @@ impl EngineRunner {
             sustained_output_keys: HashSet::new(),
             recently_sustained_until: HashMap::new(),
             has_initialized_output_visibility: false,
+            offline_route_deadlines: HashMap::new(),
             prev_reconcile_default_output_uid: None,
             stall_rebuilds: HashMap::new(),
             failed_open: HashSet::new(),
@@ -800,14 +810,17 @@ impl EngineRunner {
                 crossbeam_channel::never()
             };
             let now_loop = Instant::now();
-            let next_visibility_deadline = self
-                .output_visible_at
-                .values()
-                .copied()
-                .filter(|&d| d > now_loop)
-                .min();
-            let visibility_rx = if let Some(deadline) = next_visibility_deadline {
-                crossbeam_channel::after(deadline.saturating_duration_since(now_loop))
+            let deferred_rx = if pending_hal_reconcile.is_none() {
+                let next_deferred = self
+                    .output_visible_at
+                    .values()
+                    .copied()
+                    .chain(self.offline_route_deadlines.values().map(|&(_, d)| d))
+                    .filter(|&d| d > now_loop)
+                    .min();
+                next_deferred.map_or_else(crossbeam_channel::never, |deadline| {
+                    crossbeam_channel::after(deadline.saturating_duration_since(now_loop))
+                })
             } else {
                 crossbeam_channel::never()
             };
@@ -844,10 +857,10 @@ impl EngineRunner {
                         self.publish_snapshot();
                     }
                 }
-                recv(visibility_rx) -> _ => {
+                recv(deferred_rx) -> _ => {
                     if pending_hal_reconcile.is_none() {
-                        // Reconcile fresh from Core Audio so a ding that just ended never flashes
-                        // in from stale cached `self.apps` state.
+                        // Reconcile fresh from Core Audio so matured visibility debounces and
+                        // offline route reset deadlines always act on live HAL state.
                         self.reconcile_all(false);
                     }
                 }
@@ -1270,6 +1283,7 @@ impl EngineRunner {
             } => {
                 self.failed_open.remove(&app_key);
                 self.stall_rebuilds.remove(&app_key);
+                self.offline_route_deadlines.remove(&app_key);
                 self.permission_suspected_denied = false;
                 let rule = self.config.rule_mut_or_insert(&app_key);
                 rule.output_uid = output_uid;
@@ -1742,7 +1756,6 @@ impl EngineRunner {
                     }
                     return;
                 }
-                self.config_dirty_since = None;
                 if let Err(err) = self.config.save_to(&self.config_path) {
                     warn!(path = %self.config_path.display(), error = %err, "Failed to persist pinned app");
                     self.config.pinned_apps = previous_pins;
@@ -1751,6 +1764,7 @@ impl EngineRunner {
                     }
                     return;
                 }
+                self.config_dirty_since = None;
                 self.running_bundle_ids = list_running_gui_bundle_ids();
                 self.publish_snapshot();
                 if let Some(tx) = reply {
@@ -2188,7 +2202,7 @@ impl EngineRunner {
                 }
             }
         }
-        if dirty {
+        if dirty && self.group_owner_lock.is_some() {
             self.mark_config_dirty();
         }
         dirty
@@ -2375,15 +2389,21 @@ impl EngineRunner {
         }
     }
 
-    /// Refreshes devices and returns `(devices_changed, changed_hw_uids)`.
+    /// Refreshes devices and returns `(devices_listed, devices_changed, changed_hw_uids)`.
     ///
     /// Ignores MeowSound's own Output Groups when diffing `device_fingerprints` so creating or
     /// rebuilding a group NEVER self-triggers a `HW_DEVICES` rebuild loop.
-    fn refresh_devices_and_diff(&mut self) -> (bool, HashSet<String>) {
+    fn refresh_devices_and_diff(&mut self) -> (bool, bool, HashSet<String>) {
         let mut changed_hw_uids = HashSet::new();
         let Ok(devs) = list_devices() else {
-            return (false, changed_hw_uids);
+            self.offline_route_deadlines.clear();
+            return (false, false, changed_hw_uids);
         };
+        if !devs.iter().any(|d| d.output_channels > 0 && d.is_alive) {
+            // Invalidate pending offline-route deadlines immediately on an empty scan even if
+            // a subsequent group topology refresh recovers partial devices in the same reconcile.
+            self.offline_route_deadlines.clear();
+        }
 
         let mut next_fps = HashMap::with_capacity(devs.len());
         for d in &devs {
@@ -2420,7 +2440,7 @@ impl EngineRunner {
         let devices_changed = devs != self.devices;
         self.device_fingerprints = next_fps;
         self.devices = devs;
-        (devices_changed, changed_hw_uids)
+        (true, devices_changed, changed_hw_uids)
     }
 
     /// Reconciles public stacked Multi-Device Output Groups against live hardware devices.
@@ -2678,14 +2698,87 @@ impl EngineRunner {
         )
     }
 
+    /// Resets per-app `rule.output_uid` entries pointing at disconnected devices back to
+    /// "Follow System Output" (`None`) after confirming absence for [`OFFLINE_ROUTE_RESET_GRACE`].
+    ///
+    /// Guards:
+    /// - Passive secondary instances (`group_owner_lock.is_none()`) never perform automatic
+    ///   background config resets so they cannot overwrite newer primary-instance config edits.
+    /// - Failed or empty device listings clear pending deadlines so recovery starts a fresh grace.
+    /// - Configured MeowSound Output Groups with any live eligible member stay protected even
+    ///   during a transient `OutputGroupSession::create` retry.
+    fn reset_offline_app_routes(&mut self, devices_listed: bool, now: Instant) -> bool {
+        if self.group_owner_lock.is_none() {
+            self.offline_route_deadlines.clear();
+            return false;
+        }
+        if !devices_listed {
+            self.offline_route_deadlines.clear();
+            return false;
+        }
+        let live_output_uids: HashSet<&str> = self
+            .devices
+            .iter()
+            .filter(|d| d.output_channels > 0 && d.is_alive)
+            .map(|d| d.uid.as_str())
+            .collect();
+        if live_output_uids.is_empty() {
+            self.offline_route_deadlines.clear();
+            return false;
+        }
+        let mut live_group_uids: HashSet<String> = self
+            .groups
+            .values()
+            .filter(|g| {
+                g.active_member_uids()
+                    .iter()
+                    .any(|u| live_output_uids.contains(u.as_str()))
+            })
+            .map(|g| g.uid().to_owned())
+            .collect();
+        // Also treat any configured Output Group with at least one live eligible member as live
+        // so transient aggregate creation/rebuild retries never wipe saved group routes.
+        for gcfg in &self.config.output_groups {
+            if !select_group_members(&self.devices, &gcfg.member_uids)
+                .live_ordered_uids
+                .is_empty()
+            {
+                live_group_uids.insert(group_uid_for_id(&gcfg.id));
+            }
+        }
+        let live_group_refs: HashSet<&str> = live_group_uids.iter().map(String::as_str).collect();
+
+        let reset = reconcile_offline_app_routes(
+            &mut self.config,
+            &live_output_uids,
+            &live_group_refs,
+            now,
+            &mut self.offline_route_deadlines,
+        );
+        if reset.is_empty() {
+            return false;
+        }
+        for (app_key, prev_uid) in &reset {
+            info!(
+                app = %app_key,
+                prev_output_uid = %prev_uid,
+                "Disconnected app output route reset to Follow System Output"
+            );
+        }
+        self.mark_config_dirty();
+        true
+    }
+
     fn reconcile_all(&mut self, force_publish: bool) {
-        let (devices_changed, changed_hw_uids) = self.refresh_devices_and_diff();
+        let now = Instant::now();
+        let (devices_listed, devices_changed, changed_hw_uids) = self.refresh_devices_and_diff();
         let groups_changed = self.reconcile_groups(&changed_hw_uids);
         // Always run user-configured priority auto-switch BEFORE generic dangling-default fallback
         // so priority ordering is respected without a double-hop rebuild.
         let prio_switched = self.reconcile_device_priority_auto_switch(false, false);
         let fallback_switched = self.ensure_live_default_output();
         let auto_switched = prio_switched || fallback_switched;
+        let routes_reset = self.reset_offline_app_routes(devices_listed, now);
 
         let mut apps_changed = false;
         let mut apps_listed = false;
@@ -2698,7 +2791,7 @@ impl EngineRunner {
             apps_changed = apps != self.apps;
             self.apps = apps;
         }
-        let visibility_changed = self.sync_output_visibility(Instant::now(), apps_listed);
+        let visibility_changed = self.sync_output_visibility(now, apps_listed);
         let running_changed = self.refresh_running_and_backfill_pins();
 
         let output_ids = self.live_output_device_ids();
@@ -2712,6 +2805,7 @@ impl EngineRunner {
             || devices_changed
             || groups_changed
             || auto_switched
+            || routes_reset
             || apps_changed
             || visibility_changed
             || running_changed
@@ -2764,7 +2858,7 @@ impl EngineRunner {
                     }
                 }
             }
-            if dirty {
+            if dirty && self.group_owner_lock.is_some() {
                 self.mark_config_dirty();
             }
         }
@@ -3193,11 +3287,13 @@ impl EngineRunner {
             }
         }
 
-        let (devices_changed, changed_hw_uids) = self.refresh_devices_and_diff();
+        let now = Instant::now();
+        let (devices_listed, devices_changed, changed_hw_uids) = self.refresh_devices_and_diff();
         let groups_changed = self.reconcile_groups(&changed_hw_uids);
         let prio_switched = self.reconcile_device_priority_auto_switch(false, false);
         let fallback_switched = self.ensure_live_default_output();
         let auto_switched = prio_switched || fallback_switched;
+        let routes_reset = self.reset_offline_app_routes(devices_listed, now);
         let live_output_uids: HashSet<String> = self
             .devices
             .iter()
@@ -3215,7 +3311,7 @@ impl EngineRunner {
             apps_changed = apps != self.apps;
             self.apps = apps;
         }
-        let visibility_changed = self.sync_output_visibility(Instant::now(), apps_listed);
+        let visibility_changed = self.sync_output_visibility(now, apps_listed);
         let running_changed = self.refresh_running_and_backfill_pins();
 
         let output_ids = self.live_output_device_ids();
@@ -3324,6 +3420,7 @@ impl EngineRunner {
         let mut state_changed = devices_changed
             || groups_changed
             || auto_switched
+            || routes_reset
             || apps_changed
             || visibility_changed
             || running_changed
@@ -3820,6 +3917,56 @@ fn resolve_app_target_output(
     }
 }
 
+/// Resets per-app `output_uid` routes whose target device stays absent for
+/// [`OFFLINE_ROUTE_RESET_GRACE`] back to `None` ("Follow System Output"), returning
+/// `(app_key, cleared_uid)` pairs.
+///
+/// - When `live_output_uids` is empty, clears pending `deadlines` and acts as a strict no-op
+///   so transient `coreaudiod` restarts neither wipe routes nor accumulate stale elapsed time.
+/// - Applies the same [`OFFLINE_ROUTE_RESET_GRACE`] on startup and at runtime so brief
+///   Bluetooth/USB enumeration gaps or A2DP ↔ HFP profile blips preserve explicit routes.
+fn reconcile_offline_app_routes(
+    config: &mut MeowSoundConfig,
+    live_output_uids: &HashSet<&str>,
+    live_group_uids: &HashSet<&str>,
+    now: Instant,
+    deadlines: &mut HashMap<String, (String, Instant)>,
+) -> Vec<(String, String)> {
+    if live_output_uids.is_empty() {
+        deadlines.clear();
+        return Vec::new();
+    }
+
+    let mut reset = Vec::new();
+    let mut still_offline_keys = HashSet::new();
+
+    for (app_key, rule) in &mut config.apps {
+        let Some(uid) = rule.output_uid.as_deref() else {
+            continue;
+        };
+        if live_output_uids.contains(uid) || live_group_uids.contains(uid) {
+            continue;
+        }
+        let deadline = match deadlines.get(app_key) {
+            Some((prev_uid, d)) if prev_uid == uid => *d,
+            _ => {
+                let d = now + OFFLINE_ROUTE_RESET_GRACE;
+                deadlines.insert(app_key.clone(), (uid.to_owned(), d));
+                d
+            }
+        };
+        if now >= deadline {
+            let prev = rule.output_uid.take().unwrap_or_default();
+            reset.push((app_key.clone(), prev));
+        } else {
+            still_offline_keys.insert(app_key.clone());
+        }
+    }
+
+    deadlines.retain(|k, _| still_offline_keys.contains(k));
+    reset
+}
+
 /// Returns true when a tap has emitted enough consecutive zero buffers AND existed long enough
 /// to suspect macOS TCC audio capture denial rather than a short silent intro or low-latency buffer.
 fn tap_exceeded_silent_tcc_threshold(consecutive_zeros: u32, tap_age: Duration) -> bool {
@@ -4261,5 +4408,106 @@ mod tests {
         assert!(!changed);
         assert!(!fail_open);
         assert!(!suspected2);
+    }
+
+    #[test]
+    fn offline_app_routes_reset_to_follow_system_after_disconnect_grace() {
+        let t0 = Instant::now();
+        let bt_uid = "00-00-5E-00-53-01:output";
+        let spk_uid = "BuiltInSpeakerDevice";
+        let group_uid = group_uid_for_id("desk");
+
+        let mut cfg = MeowSoundConfig::default();
+        cfg.rule_mut_or_insert("app.zen-browser.zen").output_uid = Some(bt_uid.into());
+        cfg.rule_mut_or_insert("com.spotify.client").output_uid = Some(spk_uid.into());
+        cfg.rule_mut_or_insert("com.apple.Music").output_uid = Some(group_uid.clone());
+
+        let mut deadlines = HashMap::new();
+        let empty = HashSet::new();
+        let live_spk: HashSet<&str> = [spk_uid].into_iter().collect();
+        let live_both: HashSet<&str> = [spk_uid, bt_uid].into_iter().collect();
+        let live_groups: HashSet<&str> = [group_uid.as_str()].into_iter().collect();
+
+        // 1. First scan with missing BT arms grace rather than wiping immediately (protects
+        //    startup/login BT enumeration races).
+        assert_eq!(
+            reconcile_offline_app_routes(&mut cfg, &live_spk, &live_groups, t0, &mut deadlines),
+            Vec::new()
+        );
+        assert_eq!(
+            cfg.rule_for("app.zen-browser.zen").output_uid.as_deref(),
+            Some(bt_uid)
+        );
+        assert!(deadlines.contains_key("app.zen-browser.zen"));
+
+        // 2. Empty live device list (coreaudiod restart) clears pending deadlines so time spent
+        //    without valid device evidence cannot cause immediate wipe on recovery.
+        let t_outage = t0 + Duration::from_secs(1);
+        assert_eq!(
+            reconcile_offline_app_routes(&mut cfg, &empty, &empty, t_outage, &mut deadlines),
+            Vec::new()
+        );
+        assert!(deadlines.is_empty());
+
+        // Recovery after outage starts a fresh grace window even past `t0 + grace`.
+        let t_recover = t0 + OFFLINE_ROUTE_RESET_GRACE + Duration::from_secs(1);
+        assert_eq!(
+            reconcile_offline_app_routes(
+                &mut cfg,
+                &live_spk,
+                &live_groups,
+                t_recover,
+                &mut deadlines
+            ),
+            Vec::new()
+        );
+        assert_eq!(
+            cfg.rule_for("app.zen-browser.zen").output_uid.as_deref(),
+            Some(bt_uid)
+        );
+
+        // 3. Reconnect within grace cancels pending reset.
+        let t_blip = t_recover + Duration::from_secs(2);
+        assert_eq!(
+            reconcile_offline_app_routes(
+                &mut cfg,
+                &live_both,
+                &live_groups,
+                t_blip,
+                &mut deadlines
+            ),
+            Vec::new()
+        );
+        assert!(deadlines.is_empty());
+
+        // 4. Genuine disconnect starts fresh grace and resets to Follow System Output at maturity.
+        let t_disc = t_blip + Duration::from_secs(1);
+        assert_eq!(
+            reconcile_offline_app_routes(&mut cfg, &live_spk, &live_groups, t_disc, &mut deadlines),
+            Vec::new()
+        );
+        let t_mature = t_disc + OFFLINE_ROUTE_RESET_GRACE;
+        let reset = reconcile_offline_app_routes(
+            &mut cfg,
+            &live_spk,
+            &live_groups,
+            t_mature,
+            &mut deadlines,
+        );
+        assert_eq!(
+            reset,
+            vec![("app.zen-browser.zen".to_owned(), bt_uid.to_owned())]
+        );
+        assert_eq!(cfg.rule_for("app.zen-browser.zen").output_uid, None);
+        assert!(deadlines.is_empty());
+        // Live speaker route and live group route stay intact.
+        assert_eq!(
+            cfg.rule_for("com.spotify.client").output_uid.as_deref(),
+            Some(spk_uid)
+        );
+        assert_eq!(
+            cfg.rule_for("com.apple.Music").output_uid.as_deref(),
+            Some(group_uid.as_str())
+        );
     }
 }
