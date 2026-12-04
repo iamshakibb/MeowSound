@@ -2503,7 +2503,7 @@ impl MeowSoundView {
                         if denoise_paused_hint {
                             "Paused on >2ch, multi-output, or unsupported rate"
                         } else {
-                            "Cancels fan, wind, AC & background room noise on output"
+                            "Isolates speech & cancels clicks, traffic, water & room noise"
                         },
                     ))
                     .when(denoise_enabled, |el| {

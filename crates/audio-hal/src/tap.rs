@@ -28,7 +28,8 @@ use meow_sound_dsp::{
 use tracing::{debug, warn};
 
 use crate::au::{
-    AuComponentId, AuEffectChain, AuSlotHandle, AuSlotSpec, AuSlotStatus, MAX_AU_FRAMES,
+    AppleSoundIsolationDenoiser, AuComponentId, AuEffectChain, AuSlotHandle, AuSlotSpec,
+    AuSlotStatus, MAX_AU_FRAMES,
 };
 use crate::device::{is_meowsound_group_uid, resolve_device_by_uid};
 use crate::error::{HalError, Result};
@@ -68,17 +69,80 @@ pub struct TapTelemetry {
     pub vu: VuReading,
 }
 
+/// Real-time voice denoiser backend owned by `IoProcContext` (allocated & dropped off-RT).
+///
+/// Prefers Apple's native Neural Engine `AUSoundIsolation` (`aufx/vois/appl`), which cancels
+/// mouse clicks, running water, traffic, and non-stationary room noise while preserving speech,
+/// and automatically falls back to pure-Rust RNNoise (`VoiceDenoiser`) if unavailable.
+#[derive(Debug)]
+enum RtDenoiser {
+    AppleSoundIsolation(AppleSoundIsolationDenoiser),
+    Rnnoise(VoiceDenoiser),
+}
+
+impl RtDenoiser {
+    fn new(sample_rate_hz: f32, initial_strength: f32, staging_frames: usize) -> Self {
+        if let Some(iso) = AppleSoundIsolationDenoiser::try_new(sample_rate_hz, initial_strength) {
+            Self::AppleSoundIsolation(iso)
+        } else {
+            Self::Rnnoise(VoiceDenoiser::new(
+                sample_rate_hz,
+                true,
+                initial_strength,
+                staging_frames,
+            ))
+        }
+    }
+
+    #[inline]
+    fn staging_buffers_mut(&mut self) -> (&mut [f32], &mut [f32]) {
+        match self {
+            Self::AppleSoundIsolation(d) => d.staging_buffers_mut(),
+            Self::Rnnoise(d) => d.staging_buffers_mut(),
+        }
+    }
+
+    #[inline]
+    fn is_active_or_fading(&self, params: &AtomicDenoiseParams) -> bool {
+        match self {
+            Self::AppleSoundIsolation(d) => d.is_active_or_fading(params),
+            Self::Rnnoise(d) => d.is_active_or_fading(params),
+        }
+    }
+
+    #[inline]
+    fn note_bypassed(&mut self, frames: usize) {
+        match self {
+            Self::AppleSoundIsolation(d) => d.note_bypassed(frames),
+            Self::Rnnoise(d) => d.note_bypassed(),
+        }
+    }
+
+    #[inline]
+    fn process_staged_in_place(
+        &mut self,
+        frames: usize,
+        mono_source: bool,
+        params: &AtomicDenoiseParams,
+    ) {
+        match self {
+            Self::AppleSoundIsolation(d) => d.process_staged_in_place(frames, params),
+            Self::Rnnoise(d) => d.process_staged_in_place(frames, mono_source, params),
+        }
+    }
+}
+
 /// Shared atomic state bridging the control/UI thread and the real-time audio `IOProc`.
 struct RtShared {
     params: AtomicGainParams,
     eq_params: AtomicEqParams,
     denoise_params: AtomicDenoiseParams,
-    /// Control->RT lock-free mailbox for hot-installing a pre-allocated `VoiceDenoiser`
+    /// Control->RT lock-free mailbox for hot-installing a pre-allocated `RtDenoiser`
     /// onto an already-running tap without tearing down the Core Audio session.
-    pending_denoiser: AtomicPtr<VoiceDenoiser>,
-    /// RT->Control lock-free mailbox for retiring a disabled `VoiceDenoiser` so its memory is
+    pending_denoiser: AtomicPtr<RtDenoiser>,
+    /// RT->Control lock-free mailbox for retiring a disabled `RtDenoiser` so its memory/AU is
     /// reclaimed strictly off the real-time thread.
-    retired_denoiser: AtomicPtr<VoiceDenoiser>,
+    retired_denoiser: AtomicPtr<RtDenoiser>,
     /// True when Voice Denoise is actively processing audio on the RT topology.
     denoise_live: AtomicBool,
     meter: AtomicVuMeter,
@@ -109,7 +173,7 @@ struct IoProcContext {
     shared: Arc<RtShared>,
     dsp: TapDspProcessor,
     /// Optional real-time neural voice denoiser (allocated off-RT and hot-swapped lock-free).
-    denoiser: Option<Box<VoiceDenoiser>>,
+    denoiser: Option<Box<RtDenoiser>>,
     /// Optional real-time Audio Unit effect chain (pre-allocated on control thread).
     au_chain: Option<AuEffectChain>,
     /// First input buffer index belonging to our process tap (after any disabled hardware inputs).
@@ -321,7 +385,7 @@ unsafe extern "C" fn tap_io_proc(
         // Keep the AU chain's sample clock advancing and mark effects bypassed while using the
         // zero-overhead dry fast path so re-enabling later resets stale state cleanly.
         if let Some(ref mut d) = ctx.denoiser {
-            d.note_bypassed();
+            d.note_bypassed(est_frames);
         }
         if let Some(ref mut au) = ctx.au_chain {
             au.note_bypassed_frames(est_frames);
@@ -495,7 +559,7 @@ fn process_with_stereo_effects(
     };
 
     if !denoise_active && let Some(ref mut d) = ctx.denoiser {
-        d.note_bypassed();
+        d.note_bypassed(total_frames);
     }
     if !au_active && let Some(ref mut au) = ctx.au_chain {
         au.note_bypassed_frames(total_frames);
@@ -1488,11 +1552,10 @@ impl ProcessTapSession {
             }
             _ => AuEffectChain::build(&initial.au_effects, f64::from(primary_sample_rate)),
         };
-        // Lazy RAM: allocate RNNoise state ONLY when Voice Denoise is actively enabled (>1% strength).
+        // Lazy RAM: allocate neural Voice Denoise ONLY when actively enabled (>1% strength).
         let denoiser = denoise_is_active.then(|| {
-            Box::new(VoiceDenoiser::new(
+            Box::new(RtDenoiser::new(
                 primary_sample_rate,
-                true,
                 clean_denoise_strength,
                 MAX_AU_FRAMES,
             ))
@@ -1762,9 +1825,8 @@ impl ProcessTapSession {
         self.shared.denoise_params.set(enabled, clean);
         self.reclaim_retired_denoiser();
         if active && !self.has_denoiser {
-            let fresh = Box::into_raw(Box::new(VoiceDenoiser::new(
+            let fresh = Box::into_raw(Box::new(RtDenoiser::new(
                 self.sample_rate_hz,
-                true,
                 clean,
                 MAX_AU_FRAMES,
             )));
@@ -2040,7 +2102,9 @@ mod tests {
         let mut ctx = IoProcContext {
             shared: Arc::clone(&shared),
             dsp: TapDspProcessor::new(1.0, 48_000.0),
-            denoiser: Some(Box::new(VoiceDenoiser::new(48_000.0, false, 1.0, 512))),
+            denoiser: Some(Box::new(RtDenoiser::Rnnoise(VoiceDenoiser::new(
+                48_000.0, false, 1.0, 512,
+            )))),
             au_chain: None,
             tap_input_start: 0,
             tap_input_count: 1,
@@ -2097,7 +2161,9 @@ mod tests {
         let mut ctx = IoProcContext {
             shared: Arc::clone(&shared),
             dsp: TapDspProcessor::new(1.0, 48_000.0),
-            denoiser: Some(Box::new(VoiceDenoiser::new(48_000.0, true, 1.0, 512))),
+            denoiser: Some(Box::new(RtDenoiser::Rnnoise(VoiceDenoiser::new(
+                48_000.0, true, 1.0, 512,
+            )))),
             au_chain: None,
             tap_input_start: 0,
             tap_input_count: 2,

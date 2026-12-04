@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use cidre::{cf, os};
+use meow_sound_dsp::AtomicDenoiseParams;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
@@ -37,6 +38,17 @@ const BYPASS_FADE_FRAMES: usize = 256;
 
 const K_AUDIO_UNIT_TYPE_EFFECT: u32 = u32::from_be_bytes(*b"aufx");
 const K_AUDIO_UNIT_TYPE_MUSIC_EFFECT: u32 = u32::from_be_bytes(*b"aumf");
+
+/// Apple's built-in macOS Neural Engine Voice Isolation Audio Unit (`aufx/vois/appl`).
+pub const APPLE_SOUND_ISOLATION_ID: AuComponentId = AuComponentId {
+    component_type: K_AUDIO_UNIT_TYPE_EFFECT,
+    component_subtype: u32::from_be_bytes(*b"vois"),
+    component_manufacturer: u32::from_be_bytes(*b"appl"),
+};
+const SOUND_ISOLATION_PARAM_MIX: u32 = 0;
+const SOUND_ISOLATION_PARAM_MODE: u32 = 1;
+/// Mode `1` ("Voice") — real-time speech isolation canceling clicks, water, traffic & room noise.
+const SOUND_ISOLATION_MODE_VOICE: f32 = 1.0;
 
 /// `kAudioComponentFlag_RequiresAsyncInstantiation` (requires `AudioComponentInstantiate`).
 const K_AUDIO_COMPONENT_FLAG_REQUIRES_ASYNC_INSTANTIATION: u32 = 1 << 3;
@@ -1328,6 +1340,14 @@ impl AuEffectChain {
             .any(|s| !s.faulted && s.handle.is_enabled())
     }
 
+    /// True if at least one non-faulted slot is enabled OR still finishing a smooth fade-out.
+    #[must_use]
+    pub fn is_active_or_fading(&self) -> bool {
+        self.slots.iter().any(|s| {
+            !s.faulted && (s.handle.is_enabled() || s.was_enabled || s.fade_out_remaining > 0)
+        })
+    }
+
     /// Advances the chain's monotonic sample clock while all slots are bypassed and marks each
     /// slot as bypassed so the next re-enable triggers `AudioUnitReset` + smooth fade-in.
     pub fn note_bypassed_frames(&mut self, frames: usize) {
@@ -1384,6 +1404,85 @@ impl AuEffectChain {
             right[offset..offset + chunk].copy_from_slice(&self.scratch_a_r[..chunk]);
             offset += chunk;
         }
+    }
+}
+
+/// Real-time speech isolation backed by Apple's built-in Neural Engine `AUSoundIsolation`
+/// (`aufx/vois/appl`), initialized and disposed strictly off the RT thread.
+#[derive(Debug)]
+pub struct AppleSoundIsolationDenoiser {
+    chain: AuEffectChain,
+    handle: Arc<AuSlotHandle>,
+    last_mix_pct: f32,
+}
+
+impl AppleSoundIsolationDenoiser {
+    /// Attempts to instantiate and initialize Apple's native `AUSoundIsolation` Audio Unit at
+    /// `sample_rate_hz` (`16–96 kHz` supported). Returns `None` if unavailable so callers can
+    /// fall back seamlessly to pure-Rust RNNoise.
+    #[must_use]
+    pub fn try_new(sample_rate_hz: f32, initial_strength: f32) -> Option<Self> {
+        let init_mix_pct = (initial_strength.clamp(0.0, 1.0) * 100.0).clamp(0.0, 100.0);
+        let spec = AuSlotSpec {
+            instance_id: 1,
+            id: APPLE_SOUND_ISOLATION_ID,
+            enabled: true,
+            params: vec![
+                (SOUND_ISOLATION_PARAM_MODE, SOUND_ISOLATION_MODE_VOICE),
+                (SOUND_ISOLATION_PARAM_MIX, init_mix_pct),
+            ],
+        };
+        let (chain, handles) = AuEffectChain::build(&[spec], f64::from(sample_rate_hz));
+        let chain = chain?;
+        let handle = handles.into_iter().next().flatten()?;
+        if handle.faulted.load(Ordering::Acquire) {
+            return None;
+        }
+        debug!(
+            sample_rate_hz,
+            init_mix_pct, "Initialized native Apple AUSoundIsolation Voice Denoise"
+        );
+        Some(Self {
+            chain,
+            handle,
+            last_mix_pct: init_mix_pct,
+        })
+    }
+
+    #[inline]
+    pub fn staging_buffers_mut(&mut self) -> (&mut [f32], &mut [f32]) {
+        self.chain.staging_buffers_mut()
+    }
+
+    /// True while non-faulted and either enabled or completing its click-free fade-out back to dry.
+    #[inline]
+    #[must_use]
+    pub fn is_active_or_fading(&self, params: &AtomicDenoiseParams) -> bool {
+        if self.handle.faulted.load(Ordering::Acquire) {
+            return false;
+        }
+        params.effective_mix() > 0.0 || self.chain.is_active_or_fading()
+    }
+
+    #[inline]
+    pub fn note_bypassed(&mut self, frames: usize) {
+        self.handle.set_enabled(false);
+        self.chain.note_bypassed_frames(frames);
+    }
+
+    pub fn process_staged_in_place(&mut self, frames: usize, params: &AtomicDenoiseParams) {
+        let mix = params.effective_mix();
+        if mix > 0.0 {
+            self.handle.set_enabled(true);
+            let mix_pct = (mix * 100.0).clamp(0.0, 100.0);
+            if (mix_pct - self.last_mix_pct).abs() > 0.05 {
+                self.handle.set_param(SOUND_ISOLATION_PARAM_MIX, mix_pct);
+                self.last_mix_pct = mix_pct;
+            }
+        } else {
+            self.handle.set_enabled(false);
+        }
+        self.chain.process_staged_in_place(frames);
     }
 }
 
@@ -1731,5 +1830,77 @@ mod tests {
             )
         };
         assert_eq!(st_bus1, K_AUDIO_PARAM_ERR);
+    }
+
+    #[test]
+    fn hosted_apple_sound_isolation_eliminates_clicks_water_and_traffic() {
+        let Some(mut iso) = AppleSoundIsolationDenoiser::try_new(48_000.0, 1.0) else {
+            return;
+        };
+        let params = AtomicDenoiseParams::new(true, 1.0);
+        assert!(iso.is_active_or_fading(&params));
+
+        // 2.5 seconds of synthetic mouse clicks + running water + traffic rumble at 48 kHz.
+        let total = 120_000usize;
+        let mut seed: u32 = 0xCAFE_BABE;
+        let mut next_rand = || -> f32 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 8) as f32) / 16_777_216.0 * 2.0 - 1.0
+        };
+        let mut input = vec![0.0_f32; total];
+        let mut prev = 0.0_f32;
+        let mut lp = 0.0_f32;
+        for sample in &mut input {
+            let w = next_rand();
+            let hp = w - 0.7 * prev;
+            prev = w;
+            lp = 0.92 * lp + 0.08 * w;
+            *sample = hp * 0.08 + lp * 0.35;
+        }
+        let mut t = 4_800usize;
+        while t + 192 < total {
+            for k in 0..192 {
+                input[t + k] += next_rand() * (-(k as f32) / 35.0).exp() * 0.4;
+            }
+            t += 12_000;
+        }
+
+        let mut output = vec![0.0_f32; total];
+        let mut pos = 0;
+        while pos < total {
+            let n = 512.min(total - pos);
+            {
+                let (l, r) = iso.staging_buffers_mut();
+                l[..n].copy_from_slice(&input[pos..pos + n]);
+                r[..n].copy_from_slice(&input[pos..pos + n]);
+            }
+            iso.process_staged_in_place(n, &params);
+            let (l, _) = iso.staging_buffers_mut();
+            output[pos..pos + n].copy_from_slice(&l[..n]);
+            pos += n;
+        }
+
+        assert!(output.iter().all(|s| s.is_finite()));
+        let rms = |slice: &[f32]| -> f32 {
+            let sum: f64 = slice.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+            (sum / slice.len() as f64).sqrt() as f32
+        };
+        let in_rms = rms(&input[24_000..total - 4_096]);
+        let out_rms = rms(&output[24_000..total - 4_096]);
+        let atten_db = 20.0 * (out_rms.max(1e-7) / in_rms.max(1e-7)).log10();
+        assert!(
+            atten_db < -25.0,
+            "expected >25 dB clicks/water/traffic cancellation from AUSoundIsolation, got {atten_db:.1} dB"
+        );
+
+        // Disabling fades out cleanly to dry and clears `is_active_or_fading`.
+        params.set(false, 1.0);
+        for _ in 0..3 {
+            let (l, r) = iso.staging_buffers_mut();
+            l[..512].fill(0.0);
+            r[..512].fill(0.0);
+            iso.process_staged_in_place(512, &params);
+        }
+        assert!(!iso.is_active_or_fading(&params));
     }
 }
