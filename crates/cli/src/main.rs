@@ -255,6 +255,7 @@ fn cmd_apps(active_only: bool, json: bool) -> Result<()> {
                 process_obj_ids: Vec::new(),
                 output_device_ids: Vec::new(),
                 output_devices_complete: false,
+                output_activity_complete: true,
                 is_playing_output: false,
                 is_capturing_input: false,
                 is_user_app: true,

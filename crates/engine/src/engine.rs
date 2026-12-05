@@ -59,6 +59,140 @@ const ACTIVE_OUTPUT_DEBOUNCE: Duration = Duration::from_secs(2);
 /// genuine disconnects promptly.
 const OFFLINE_ROUTE_RESET_GRACE: Duration = Duration::from_secs(5);
 
+/// Fast coalesce window for process start/pause/spawn HAL events (`pir?` + `pdv#` arrive ~2 ms apart).
+const HAL_DEBOUNCE_FAST: Duration = Duration::from_millis(15);
+
+/// Trailing coalesce window for hardware topology and volume/mute HAL churn.
+const HAL_DEBOUNCE_NORMAL: Duration = Duration::from_millis(120);
+
+/// Maximum wait from the first event in a HAL burst before forcing reconciliation.
+const HAL_DEBOUNCE_MAX_WAIT: Duration = Duration::from_millis(400);
+
+/// Retry backoff for expired `idle_grace_until` entries when `list_audio_apps()` fails transiently,
+/// avoiding both stale tap teardown and tight-looping on `idle_grace_rx`.
+const IDLE_GRACE_RETRY_ON_ERROR: Duration = Duration::from_millis(250);
+
+/// Two-speed, max-wait-capped coalescer for Core Audio HAL listener bursts.
+///
+/// Tracks fast (process activity / process list) and normal (device topology / control) deadlines
+/// separately so trailing hardware chatter can never push out an urgent playback start/pause
+/// reconcile, and continuous bursts always flush within [`HAL_DEBOUNCE_MAX_WAIT`].
+#[derive(Debug, Default)]
+struct HalReconcileDebounce {
+    fast_due: Option<Instant>,
+    normal_due: Option<Instant>,
+    burst_start: Option<Instant>,
+}
+
+impl HalReconcileDebounce {
+    fn is_pending(&self) -> bool {
+        self.fast_due.is_some() || self.normal_due.is_some()
+    }
+
+    fn next_due(&self) -> Option<Instant> {
+        match (self.fast_due, self.normal_due) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn on_event(&mut self, ev: HalEvent, now: Instant) {
+        let start = *self.burst_start.get_or_insert(now);
+        let cap = start + HAL_DEBOUNCE_MAX_WAIT;
+        match ev {
+            HalEvent::ProcessActivityChanged | HalEvent::ProcessesChanged => {
+                let target = (now + HAL_DEBOUNCE_FAST).min(cap);
+                self.fast_due = Some(match self.fast_due {
+                    Some(d) => d.min(target),
+                    None => target,
+                });
+            }
+            _ => {
+                let target = (now + HAL_DEBOUNCE_NORMAL).min(cap);
+                self.normal_due = Some(match self.normal_due {
+                    Some(d) => d.max(target).min(cap),
+                    None => target,
+                });
+            }
+        }
+    }
+
+    fn schedule_fast(&mut self, now: Instant) {
+        self.on_event(HalEvent::ProcessActivityChanged, now);
+    }
+
+    fn clear(&mut self) {
+        self.fast_due = None;
+        self.normal_due = None;
+        self.burst_start = None;
+    }
+}
+
+/// Schedules a single fast follow-up reconcile whenever `sync_watched_objects` reports newly
+/// covered process objects, catching playback that began before registration completed.
+fn schedule_followup_for_added_procs(
+    debounce: &mut HalReconcileDebounce,
+    added_procs: &[u32],
+    now: Instant,
+) {
+    if !added_procs.is_empty() {
+        debounce.schedule_fast(now);
+    }
+}
+
+/// Returns true while an idle-grace deadline has not yet passed, OR the latest `list_audio_apps()`
+/// observation for this app was inconclusive (`!output_activity_complete`), OR no fresh
+/// `list_audio_apps()` observation has started at or after `deadline` yet.
+fn idle_grace_is_active(
+    deadline: Instant,
+    now: Instant,
+    last_apps_refresh_at: Option<Instant>,
+    output_activity_complete: bool,
+) -> bool {
+    deadline > now
+        || !output_activity_complete
+        || last_apps_refresh_at.is_none_or(|refreshed| refreshed < deadline)
+}
+
+/// Rearms any already-expired idle-grace deadlines after a transient `list_audio_apps()` failure
+/// so `idle_grace_rx` neither tight-loops nor tears down a live tap on stale state.
+fn rearm_expired_idle_grace_on_error(idle_grace_until: &mut HashMap<String, Instant>, now: Instant) {
+    let retry_at = now + IDLE_GRACE_RETRY_ON_ERROR;
+    for deadline in idle_grace_until.values_mut() {
+        if *deadline <= now {
+            *deadline = retry_at;
+        }
+    }
+}
+
+/// Rearms expired idle-grace entries whose latest app observation had an inconclusive
+/// `is_running_output()` / process-enumeration read (`!output_activity_complete`).
+fn rearm_inconclusive_idle_graces(
+    idle_grace_until: &mut HashMap<String, Instant>,
+    apps: &[AudioAppInfo],
+    now: Instant,
+) {
+    let retry_at = now + IDLE_GRACE_RETRY_ON_ERROR;
+    for app in apps {
+        if !app.output_activity_complete
+            && let Some(deadline) = idle_grace_until.get_mut(&app.app_key)
+            && *deadline <= now
+        {
+            *deadline = retry_at;
+        }
+    }
+}
+
+fn should_watch_process_app(app: &AudioAppInfo, config: &MeowSoundConfig) -> bool {
+    if app.is_user_app || app.is_system_call_daemon {
+        return true;
+    }
+    let rule = config.rule_for(&app.app_key);
+    !rule.ignored && rule.is_modified()
+}
+
 /// Combined UI/CLI row for one application.
 #[derive(Debug, Clone)]
 pub struct AppMixerRow {
@@ -650,6 +784,12 @@ struct EngineRunner {
     has_initialized_device_sets: bool,
     listener_guard: Option<HalListenerGuard>,
     hal_rx: Receiver<HalEvent>,
+    hal_debounce: HalReconcileDebounce,
+    /// Timestamp when the latest successful `list_audio_apps()` observation started.
+    last_apps_refresh_at: Option<Instant>,
+    /// Last sorted process object ID set pushed to `listener_guard` so rule edits on non-user
+    /// apps immediately sync listeners without adding Core Audio syscalls to normal user-app drags.
+    last_watched_procs: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -766,6 +906,9 @@ impl EngineRunner {
             has_initialized_device_sets: false,
             listener_guard,
             hal_rx,
+            hal_debounce: HalReconcileDebounce::default(),
+            last_apps_refresh_at: None,
+            last_watched_procs: Vec::new(),
         }
     }
 
@@ -784,33 +927,35 @@ impl EngineRunner {
         self.reconcile_all(true);
 
         let watchdog_tick = tick(Duration::from_secs(2));
-        let mut pending_hal_reconcile: Option<Instant> = None;
 
         loop {
-            let debounce_rx = if let Some(deadline) = pending_hal_reconcile {
-                crossbeam_channel::after(deadline.saturating_duration_since(Instant::now()))
+            let now_loop = Instant::now();
+            let debounce_rx = if let Some(deadline) = self.hal_debounce.next_due() {
+                crossbeam_channel::after(deadline.saturating_duration_since(now_loop))
             } else {
                 crossbeam_channel::never()
             };
             let save_rx = if let Some(since) = self.config_dirty_since {
                 let target = since + Duration::from_millis(400);
-                crossbeam_channel::after(target.saturating_duration_since(Instant::now()))
+                crossbeam_channel::after(target.saturating_duration_since(now_loop))
             } else {
                 crossbeam_channel::never()
             };
-            let next_tap_deadline = self
-                .tap_keepalive_until
-                .values()
-                .chain(self.idle_grace_until.values())
-                .copied()
-                .min();
-            let keepalive_rx = if let Some(deadline) = next_tap_deadline {
-                crossbeam_channel::after(deadline.saturating_duration_since(Instant::now()))
+            let idle_grace_rx = if let Some(deadline) = self.idle_grace_until.values().copied().min()
+            {
+                crossbeam_channel::after(deadline.saturating_duration_since(now_loop))
             } else {
                 crossbeam_channel::never()
             };
-            let now_loop = Instant::now();
-            let deferred_rx = if pending_hal_reconcile.is_none() {
+            let fade_keepalive_rx =
+                if let Some(deadline) = self.tap_keepalive_until.values().copied().min() {
+                    crossbeam_channel::after(deadline.saturating_duration_since(now_loop))
+                } else {
+                    crossbeam_channel::never()
+                };
+            let deferred_rx = if self.hal_debounce.is_pending() {
+                crossbeam_channel::never()
+            } else {
                 let next_deferred = self
                     .output_visible_at
                     .values()
@@ -821,8 +966,6 @@ impl EngineRunner {
                 next_deferred.map_or_else(crossbeam_channel::never, |deadline| {
                     crossbeam_channel::after(deadline.saturating_duration_since(now_loop))
                 })
-            } else {
-                crossbeam_channel::never()
             };
 
             let hal_rx = self.hal_rx.clone();
@@ -839,26 +982,36 @@ impl EngineRunner {
                 recv(hal_rx) -> ev => {
                     if let Ok(event) = ev {
                         debug!(?event, "Received Core Audio HAL event");
-                        pending_hal_reconcile = Some(Instant::now() + Duration::from_millis(120));
+                        self.hal_debounce.on_event(event, Instant::now());
                     } else {
                         self.listener_guard = None;
                         self.hal_rx = crossbeam_channel::never();
+                        self.last_watched_procs.clear();
                     }
                 }
                 recv(debounce_rx) -> _ => {
-                    pending_hal_reconcile = None;
+                    self.hal_debounce.clear();
                     self.reconcile_all(false);
                 }
                 recv(save_rx) -> _ => {
                     self.flush_config();
                 }
-                recv(keepalive_rx) -> _ => {
-                    if self.reconcile_taps(&HashSet::new()) {
+                recv(idle_grace_rx) -> _ => {
+                    // Always refresh live Core Audio app activity before expiring idle grace so
+                    // resuming playback near the 3s boundary never drops a live tap on stale state.
+                    self.hal_debounce.clear();
+                    self.reconcile_all(false);
+                }
+                recv(fade_keepalive_rx) -> _ => {
+                    if self.hal_debounce.is_pending() {
+                        self.hal_debounce.clear();
+                        self.reconcile_all(false);
+                    } else if self.reconcile_taps(&HashSet::new()) {
                         self.publish_snapshot();
                     }
                 }
                 recv(deferred_rx) -> _ => {
-                    if pending_hal_reconcile.is_none() {
+                    if !self.hal_debounce.is_pending() {
                         // Reconcile fresh from Core Audio so matured visibility debounces and
                         // offline route reset deadlines always act on live HAL state.
                         self.reconcile_all(false);
@@ -2593,10 +2746,22 @@ impl EngineRunner {
         topology_changed || statuses_changed
     }
 
+    fn desired_watched_procs(&self) -> Vec<u32> {
+        let mut procs: Vec<u32> = self
+            .apps
+            .iter()
+            .filter(|a| should_watch_process_app(a, &self.config))
+            .flat_map(|a| a.process_obj_ids.iter().copied())
+            .collect();
+        procs.sort_unstable();
+        procs.dedup();
+        procs
+    }
+
     fn sync_object_listeners(&mut self) {
-        let Some(ref mut guard) = self.listener_guard else {
+        if self.listener_guard.is_none() {
             return;
-        };
+        }
         let mut watched_devs = Vec::new();
         if let Ok(uid) = default_device_uid(DeviceKind::Output)
             && let Some(d) = self.devices.iter().find(|d| d.uid == uid)
@@ -2623,13 +2788,13 @@ impl EngineRunner {
                 }
             }
         }
-        let watched_procs: Vec<u32> = self
-            .apps
-            .iter()
-            .filter(|a| a.is_user_app || a.is_system_call_daemon)
-            .flat_map(|a| a.process_obj_ids.iter().copied())
-            .collect();
-        guard.sync_watched_objects(watched_devs, watched_procs);
+        let watched_procs = self.desired_watched_procs();
+        let Some(ref mut guard) = self.listener_guard else {
+            return;
+        };
+        let added_procs = guard.sync_watched_objects(watched_devs, watched_procs.clone());
+        self.last_watched_procs = watched_procs;
+        schedule_followup_for_added_procs(&mut self.hal_debounce, &added_procs, Instant::now());
     }
 
     /// Ensures macOS default output points to a live eligible output device if Core Audio
@@ -2770,7 +2935,8 @@ impl EngineRunner {
     }
 
     fn reconcile_all(&mut self, force_publish: bool) {
-        let now = Instant::now();
+        let started_at = Instant::now();
+        let now = started_at;
         let (devices_listed, devices_changed, changed_hw_uids) = self.refresh_devices_and_diff();
         let groups_changed = self.reconcile_groups(&changed_hw_uids);
         // Always run user-configured priority auto-switch BEFORE generic dangling-default fallback
@@ -2782,14 +2948,19 @@ impl EngineRunner {
 
         let mut apps_changed = false;
         let mut apps_listed = false;
+        let apps_refresh_started = Instant::now();
         if let Ok(apps) = list_audio_apps() {
             apps_listed = true;
+            self.last_apps_refresh_at = Some(apps_refresh_started);
             let live_keys: HashSet<&str> = apps.iter().map(|a| a.app_key.as_str()).collect();
             self.failed_open.retain(|k| live_keys.contains(k.as_str()));
             self.stall_rebuilds
                 .retain(|k, _| live_keys.contains(k.as_str()));
             apps_changed = apps != self.apps;
             self.apps = apps;
+            rearm_inconclusive_idle_graces(&mut self.idle_grace_until, &self.apps, Instant::now());
+        } else {
+            rearm_expired_idle_grace_on_error(&mut self.idle_grace_until, Instant::now());
         }
         let visibility_changed = self.sync_output_visibility(now, apps_listed);
         let running_changed = self.refresh_running_and_backfill_pins();
@@ -2814,6 +2985,12 @@ impl EngineRunner {
         {
             self.publish_snapshot();
         }
+        debug!(
+            elapsed_us = started_at.elapsed().as_micros() as u64,
+            apps = self.apps.len(),
+            taps = self.taps.len(),
+            "Completed reconcile_all"
+        );
     }
 
     /// Refreshes macOS running GUI bundle IDs (detecting launches/quits of pinned apps) and
@@ -2933,8 +3110,20 @@ impl EngineRunner {
             .retain(|k, deadline| live_app_keys.contains(k.as_str()) && *deadline > now);
         self.tap_keepalive_until
             .retain(|k, deadline| live_app_keys.contains(k.as_str()) && *deadline > now);
+        let app_activity_complete: HashMap<&str, bool> = self
+            .apps
+            .iter()
+            .map(|a| (a.app_key.as_str(), a.output_activity_complete))
+            .collect();
+        let last_apps_refresh_at = self.last_apps_refresh_at;
         self.idle_grace_until.retain(|k, deadline| {
-            live_app_keys.contains(k.as_str()) && self.taps.contains_key(k) && *deadline > now
+            let complete = app_activity_complete
+                .get(k.as_str())
+                .copied()
+                .unwrap_or(false);
+            live_app_keys.contains(k.as_str())
+                && self.taps.contains_key(k)
+                && idle_grace_is_active(*deadline, now, last_apps_refresh_at, complete)
         });
         for entry in self.taps.values_mut() {
             entry.session.reclaim_retired_denoiser();
@@ -3066,7 +3255,14 @@ impl EngineRunner {
                 && self
                     .idle_grace_until
                     .get(&app.app_key)
-                    .is_some_and(|deadline| *deadline > now);
+                    .is_some_and(|deadline| {
+                        idle_grace_is_active(
+                            *deadline,
+                            now,
+                            last_apps_refresh_at,
+                            app.output_activity_complete,
+                        )
+                    });
             let effective_is_playing = app.is_playing_output || in_idle_grace;
 
             let call_bypassed = self.config.auto_bypass_calls && app.is_active_voice_call();
@@ -3272,16 +3468,22 @@ impl EngineRunner {
 
         self.prev_playing_apps = next_playing_apps;
         self.prev_reconcile_default_output_uid = default_out_uid;
+        if self.listener_guard.is_some() && self.desired_watched_procs() != self.last_watched_procs
+        {
+            self.sync_object_listeners();
+        }
         let next_tap_keys: HashSet<String> = self.taps.keys().cloned().collect();
         next_tap_keys != prev_tap_keys || permission_cleared
     }
 
     fn watchdog_step(&mut self) {
+        self.hal_debounce.clear();
         if self.listener_guard.is_none() {
             let (guard, rx) = Self::try_register_listeners();
             if guard.is_some() {
                 self.listener_guard = guard;
                 self.hal_rx = rx;
+                self.last_watched_procs.clear();
                 let output_ids = self.live_output_device_ids();
                 self.duck_guard.force_reapply(&output_ids);
             }
@@ -3302,14 +3504,19 @@ impl EngineRunner {
             .collect();
         let mut apps_changed = false;
         let mut apps_listed = false;
+        let apps_refresh_started = Instant::now();
         if let Ok(apps) = list_audio_apps() {
             apps_listed = true;
+            self.last_apps_refresh_at = Some(apps_refresh_started);
             let live_keys: HashSet<&str> = apps.iter().map(|a| a.app_key.as_str()).collect();
             self.failed_open.retain(|k| live_keys.contains(k.as_str()));
             self.stall_rebuilds
                 .retain(|k, _| live_keys.contains(k.as_str()));
             apps_changed = apps != self.apps;
             self.apps = apps;
+            rearm_inconclusive_idle_graces(&mut self.idle_grace_until, &self.apps, Instant::now());
+        } else {
+            rearm_expired_idle_grace_on_error(&mut self.idle_grace_until, Instant::now());
         }
         let visibility_changed = self.sync_output_visibility(now, apps_listed);
         let running_changed = self.refresh_running_and_backfill_pins();
@@ -3751,6 +3958,7 @@ fn merge_and_sort_app_rows(
                 process_obj_ids: Vec::new(),
                 output_device_ids: Vec::new(),
                 output_devices_complete: false,
+                output_activity_complete: true,
                 is_playing_output: false,
                 is_capturing_input: false,
                 is_user_app: true,
@@ -4023,6 +4231,7 @@ mod tests {
             process_obj_ids: vec![10],
             output_device_ids: Vec::new(),
             output_devices_complete: true,
+            output_activity_complete: true,
             is_playing_output: playing,
             is_capturing_input: capturing,
             is_user_app: true,
@@ -4509,5 +4718,164 @@ mod tests {
             cfg.rule_for("com.apple.Music").output_uid.as_deref(),
             Some(group_uid.as_str())
         );
+    }
+
+    #[test]
+    fn hal_debounce_prioritizes_process_activity_and_caps_sustained_bursts() {
+        let t0 = Instant::now();
+        let mut d = HalReconcileDebounce::default();
+        assert!(!d.is_pending());
+        assert_eq!(d.next_due(), None);
+
+        // Activity event schedules fast lane (~15 ms), and near-simultaneous burst events do not push it out.
+        d.on_event(HalEvent::ProcessActivityChanged, t0);
+        assert_eq!(d.next_due(), Some(t0 + HAL_DEBOUNCE_FAST));
+        d.on_event(
+            HalEvent::ProcessActivityChanged,
+            t0 + Duration::from_millis(2),
+        );
+        assert_eq!(d.next_due(), Some(t0 + HAL_DEBOUNCE_FAST));
+
+        // Normal topology event arriving after fast event must NOT delay the fast deadline.
+        d.on_event(HalEvent::DevicesChanged, t0 + Duration::from_millis(5));
+        assert_eq!(d.next_due(), Some(t0 + HAL_DEBOUNCE_FAST));
+
+        // Clear resets burst state cleanly.
+        d.clear();
+        assert!(!d.is_pending());
+
+        // Normal event followed by fast event pulls deadline in to fast lane.
+        d.on_event(HalEvent::DevicesChanged, t0);
+        assert_eq!(d.next_due(), Some(t0 + HAL_DEBOUNCE_NORMAL));
+        d.on_event(
+            HalEvent::ProcessActivityChanged,
+            t0 + Duration::from_millis(5),
+        );
+        assert_eq!(
+            d.next_due(),
+            Some(t0 + Duration::from_millis(5) + HAL_DEBOUNCE_FAST)
+        );
+
+        // Continuous normal device chatter every 50 ms is capped at burst_start + MAX_WAIT (400 ms).
+        d.clear();
+        for step in 0..20u64 {
+            d.on_event(HalEvent::DevicesChanged, t0 + Duration::from_millis(step * 50));
+        }
+        assert_eq!(d.next_due(), Some(t0 + HAL_DEBOUNCE_MAX_WAIT));
+    }
+
+    #[test]
+    fn idle_grace_requires_fresh_observation_at_or_after_deadline_and_rearms_on_error() {
+        let t0 = Instant::now();
+        let deadline = t0 + TAP_IDLE_GRACE;
+        let after_deadline = deadline + Duration::from_millis(10);
+
+        // Before deadline: always active.
+        assert!(idle_grace_is_active(deadline, t0, Some(t0), true));
+        // Past deadline, but cached observation predates deadline (e.g. slider drag command):
+        // must stay active so stale cached paused state never tears down a newly resumed tap.
+        assert!(idle_grace_is_active(deadline, after_deadline, None, true));
+        assert!(idle_grace_is_active(
+            deadline,
+            after_deadline,
+            Some(t0 + TAP_IDLE_GRACE.saturating_sub(Duration::from_millis(5))),
+            true
+        ));
+        // Fresh observation started at/after deadline, but `is_running_output()` was inconclusive:
+        // must stay active rather than treating read failure as confirmed idle.
+        assert!(idle_grace_is_active(
+            deadline,
+            after_deadline,
+            Some(after_deadline),
+            false
+        ));
+        // Fresh conclusive observation started at or after deadline allows clean expiration.
+        assert!(!idle_grace_is_active(
+            deadline,
+            after_deadline,
+            Some(deadline),
+            true
+        ));
+        assert!(!idle_grace_is_active(
+            deadline,
+            after_deadline,
+            Some(after_deadline),
+            true
+        ));
+
+        // Transient `list_audio_apps()` failure rearms expired deadlines without shifting future ones.
+        let future_deadline = after_deadline + Duration::from_secs(2);
+        let mut graces = HashMap::from([
+            ("app.zen-browser.zen".to_owned(), deadline),
+            ("com.spotify.client".to_owned(), future_deadline),
+        ]);
+        rearm_expired_idle_grace_on_error(&mut graces, after_deadline);
+        assert_eq!(
+            graces["app.zen-browser.zen"],
+            after_deadline + IDLE_GRACE_RETRY_ON_ERROR
+        );
+        assert_eq!(graces["com.spotify.client"], future_deadline);
+
+        // Inconclusive per-app activity read rearms only that app's expired deadline.
+        let mut zen = fake_app("app.zen-browser.zen", "Zen", false, false);
+        zen.output_activity_complete = false;
+        let mut spotify = fake_app("com.spotify.client", "Spotify", false, false);
+        spotify.output_activity_complete = true;
+        let mut per_app_graces = HashMap::from([
+            ("app.zen-browser.zen".to_owned(), deadline),
+            ("com.spotify.client".to_owned(), deadline),
+        ]);
+        rearm_inconclusive_idle_graces(&mut per_app_graces, &[zen, spotify], after_deadline);
+        assert_eq!(
+            per_app_graces["app.zen-browser.zen"],
+            after_deadline + IDLE_GRACE_RETRY_ON_ERROR
+        );
+        assert_eq!(per_app_graces["com.spotify.client"], deadline);
+    }
+
+    #[test]
+    fn added_process_followup_schedules_once_and_settles_on_empty_pass() {
+        let t0 = Instant::now();
+        let mut debounce = HalReconcileDebounce::default();
+
+        schedule_followup_for_added_procs(&mut debounce, &[148], t0);
+        assert_eq!(debounce.next_due(), Some(t0 + HAL_DEBOUNCE_FAST));
+
+        // Subsequent pass after reconcile clears debounce and sees no newly added processes -> settles.
+        debounce.clear();
+        schedule_followup_for_added_procs(&mut debounce, &[], t0 + HAL_DEBOUNCE_FAST);
+        assert!(!debounce.is_pending());
+        assert_eq!(debounce.next_due(), None);
+    }
+
+    #[test]
+    fn watched_process_filter_includes_modified_non_user_apps_and_excludes_unmodified_daemons() {
+        let mut cfg = MeowSoundConfig::default();
+        cfg.rule_mut_or_insert("exec:mpv").volume = 0.5;
+        cfg.rule_mut_or_insert("exec:ignored-cli").volume = 0.5;
+        cfg.rule_mut_or_insert("exec:ignored-cli").ignored = true;
+
+        let mk_app = |key: &str, is_user: bool, is_call_daemon: bool| AudioAppInfo {
+            app_key: key.to_owned(),
+            display_name: key.to_owned(),
+            bundle_id: None,
+            bundle_path: None,
+            root_pid: 100,
+            pids: vec![100],
+            process_obj_ids: vec![500],
+            output_device_ids: Vec::new(),
+            output_devices_complete: true,
+            output_activity_complete: true,
+            is_playing_output: false,
+            is_capturing_input: false,
+            is_user_app: is_user,
+            is_system_call_daemon: is_call_daemon,
+        };
+
+        assert!(should_watch_process_app(&mk_app("app.zen-browser.zen", true, false), &cfg));
+        assert!(should_watch_process_app(&mk_app("com.apple.avconferenced", false, true), &cfg));
+        assert!(should_watch_process_app(&mk_app("exec:mpv", false, false), &cfg));
+        assert!(!should_watch_process_app(&mk_app("exec:ignored-cli", false, false), &cfg));
+        assert!(!should_watch_process_app(&mk_app("exec:helperd", false, false), &cfg));
     }
 }

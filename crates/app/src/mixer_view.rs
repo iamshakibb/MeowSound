@@ -5300,6 +5300,7 @@ mod tests {
                 process_obj_ids: vec![10],
                 output_device_ids: Vec::new(),
                 output_devices_complete: false,
+                output_activity_complete: true,
                 is_playing_output: playing,
                 is_capturing_input: capturing,
                 is_user_app: user,

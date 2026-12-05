@@ -16,6 +16,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{HalError, Result};
 
+fn default_true() -> bool {
+    true
+}
+
 /// Grouped application currently registered with Core Audio.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioAppInfo {
@@ -41,6 +45,10 @@ pub struct AudioAppInfo {
     /// output device list cleanly (false if any playing process failed discovery).
     #[serde(default)]
     pub output_devices_complete: bool,
+    /// True iff `is_running_output()` (and overall process PID enumeration) succeeded cleanly for
+    /// this app group without transient Core Audio errors.
+    #[serde(default = "default_true")]
+    pub output_activity_complete: bool,
     /// True if any process in this group is actively rendering output audio.
     pub is_playing_output: bool,
     /// True if any process in this group is actively capturing microphone/input audio.
@@ -112,7 +120,8 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-const SEL_PROCESS_DEVICES: ca::PropSelector = ca::PropSelector(u32::from_be_bytes(*b"pdv#"));
+pub(crate) const SEL_PROCESS_DEVICES: ca::PropSelector = ca::PropSelector(u32::from_be_bytes(*b"pdv#"));
+const K_AUDIO_HARDWARE_BAD_OBJECT_ERROR: i32 = u32::from_be_bytes(*b"!obj") as i32;
 
 /// Reads Core Audio `kAudioProcessPropertyDevices` on `OUTPUT` scope for one process object.
 /// Returns `None` if Core Audio returns an error or an empty device list while playing.
@@ -275,10 +284,17 @@ fn list_audio_apps_inner() -> Result<Vec<AudioAppInfo>> {
         .map_err(|e| HalError::from_status(e.0.get(), "System::processes"))?;
 
     let mut groups: BTreeMap<String, AudioAppInfo> = BTreeMap::new();
+    let mut any_transient_pid_error = false;
 
     for proc_obj in procs {
-        let Ok(pid) = proc_obj.pid() else {
-            continue;
+        let pid = match proc_obj.pid() {
+            Ok(pid) => pid,
+            Err(err) => {
+                if err.0.get() != K_AUDIO_HARDWARE_BAD_OBJECT_ERROR {
+                    any_transient_pid_error = true;
+                }
+                continue;
+            }
         };
         if pid == self_pid || pid <= 0 {
             continue;
@@ -295,7 +311,10 @@ fn list_audio_apps_inner() -> Result<Vec<AudioAppInfo>> {
             .map(|s| s.to_string())
             .filter(|s| !s.is_empty());
 
-        let is_playing_output = proc_obj.is_running_output().unwrap_or(false);
+        let (is_playing_output, output_activity_ok) = match proc_obj.is_running_output() {
+            Ok(running) => (running, true),
+            Err(err) => (false, err.0.get() == K_AUDIO_HARDWARE_BAD_OBJECT_ERROR),
+        };
         let is_capturing_input = proc_obj.is_running_input().unwrap_or(false);
 
         let resp_meta = running_app_meta(resp_pid);
@@ -358,6 +377,7 @@ fn list_audio_apps_inner() -> Result<Vec<AudioAppInfo>> {
                 process_obj_ids: Vec::new(),
                 output_device_ids: Vec::new(),
                 output_devices_complete: true,
+                output_activity_complete: true,
                 is_playing_output: false,
                 is_capturing_input: false,
                 is_user_app,
@@ -383,11 +403,17 @@ fn list_audio_apps_inner() -> Result<Vec<AudioAppInfo>> {
             }
         }
         entry.is_playing_output |= is_playing_output;
+        entry.output_activity_complete &= output_activity_ok;
         entry.is_capturing_input |= is_capturing_input;
         entry.is_user_app |= is_user_app;
     }
 
     let mut apps: Vec<AudioAppInfo> = groups.into_values().collect();
+    if any_transient_pid_error {
+        for app in &mut apps {
+            app.output_activity_complete = false;
+        }
+    }
     apps.sort_by(|a, b| {
         b.is_playing_output
             .cmp(&a.is_playing_output)
