@@ -3,3 +3,7 @@
 .DS_Store
 *.log
 *.swp
+.env
+.env.*
+*.p12
+*.pem

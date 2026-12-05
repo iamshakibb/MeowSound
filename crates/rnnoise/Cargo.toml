@@ -2,7 +2,9 @@
 name = "meow-sound-rnnoise"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license = "BSD-3-Clause"
+publish = false
 description = "Allocation-free real-time RNNoise voice denoiser derived from nnnoiseless 0.5.2 (BSD-3-Clause)"
 
 [dependencies]
