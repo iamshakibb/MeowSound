@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::InputState;
@@ -18,9 +18,9 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Context, Entity, FocusHandle, FontWeight, Image,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseDownEvent, MouseUpEvent,
+    ImageFormat, InteractiveElement, IntoElement, KeyDownEvent, MouseDownEvent, MouseUpEvent,
     ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement, Styled as _,
-    Subscription, Task, Window, div, px,
+    Subscription, Task, Window, div, img, px,
 };
 use meow_sound_engine::{
     EngineClient, EngineCommand, HotkeyBinding, HotkeySlot, MixerSnapshot,
@@ -52,6 +52,15 @@ use self::widgets::{
     PillTone, UiIcon, render_footer, render_icon_button, render_section_header, render_status_pill,
     render_status_pill_with_dot,
 };
+
+const APP_LOGO_PNG: &[u8] = include_bytes!("../../../../assets/MeowSoundLogo64.png");
+
+fn app_logo_image() -> Arc<Image> {
+    static LOGO: OnceLock<Arc<Image>> = OnceLock::new();
+    Arc::clone(
+        LOGO.get_or_init(|| Arc::new(Image::from_bytes(ImageFormat::Png, APP_LOGO_PNG.to_vec()))),
+    )
+}
 
 const MAX_CACHED_ICONS: usize = 64;
 const PIN_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
@@ -798,16 +807,10 @@ impl MeowSoundView {
                 .child(
                     div()
                         .size(px(22.0))
-                        .flex()
                         .flex_shrink_0()
-                        .items_center()
-                        .justify_center()
                         .rounded(px(if pal.is_native { 6.0 } else { 5.0 }))
-                        .bg(pal.accent)
-                        .text_color(pal.accent_fg)
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::BOLD)
-                        .child("M"),
+                        .overflow_hidden()
+                        .child(img(app_logo_image()).size(px(22.0))),
                 )
                 .child(
                     div()
