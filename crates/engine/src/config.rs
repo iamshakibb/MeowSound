@@ -927,6 +927,28 @@ pub struct OwnedConfigLoad {
     pub preserved: bool,
 }
 
+/// Visual style of the popover UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UiTheme {
+    #[default]
+    MacOsNative,
+    SoftMinimal,
+}
+
+impl<'de> Deserialize<'de> for UiTheme {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Ok(match raw.as_str() {
+            "soft-minimal" => Self::SoftMinimal,
+            _ => Self::MacOsNative,
+        })
+    }
+}
+
 /// Top-level persisted MeowSound configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MeowSoundConfig {
@@ -991,6 +1013,9 @@ pub struct MeowSoundConfig {
     /// and pinned apps. When true, also lists idle Core Audio clients.
     #[serde(default)]
     pub show_inactive_apps: bool,
+    /// Visual style of the popover UI (default: macOS native).
+    #[serde(default)]
+    pub ui_theme: UiTheme,
     /// Remembers if a MeowSound Output Group was the user's chosen default macOS output
     /// so it seamlessly re-selects after quit/relaunch or Login Item startup.
     #[serde(default)]
@@ -1020,6 +1045,7 @@ impl Default for MeowSoundConfig {
             hidden_device_uids: Vec::new(),
             pinned_apps: Vec::new(),
             show_inactive_apps: false,
+            ui_theme: UiTheme::default(),
             preferred_default_output_group_id: None,
         }
     }
@@ -3248,6 +3274,37 @@ shift = false
         assert!((reloaded.rule_for("com.case.app").volume - 0.5).abs() < 1e-6);
         assert!(reloaded.rule_for("com.custom.app").muted);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_config_without_ui_theme_defaults_to_mac_os_native() {
+        let legacy: MeowSoundConfig = toml::from_str("show_inactive_apps = true\n").unwrap();
+        assert_eq!(legacy.ui_theme, UiTheme::MacOsNative);
+    }
+
+    #[test]
+    fn ui_theme_round_trips_through_toml() {
+        for (ui_theme, name) in [
+            (UiTheme::MacOsNative, "mac-os-native"),
+            (UiTheme::SoftMinimal, "soft-minimal"),
+        ] {
+            let cfg = MeowSoundConfig {
+                ui_theme,
+                ..Default::default()
+            };
+            let body = toml::to_string(&cfg).unwrap();
+            assert!(body.contains(&format!("ui_theme = \"{name}\"")), "{body}");
+            let loaded: MeowSoundConfig = toml::from_str(&body).unwrap();
+            assert_eq!(loaded.ui_theme, ui_theme);
+        }
+    }
+
+    #[test]
+    fn unknown_ui_theme_falls_back_to_mac_os_native() {
+        let cfg: MeowSoundConfig =
+            toml::from_str("ui_theme = \"future-theme\"\nshow_inactive_apps = true\n").unwrap();
+        assert_eq!(cfg.ui_theme, UiTheme::MacOsNative);
+        assert!(cfg.show_inactive_apps);
     }
 
     #[test]

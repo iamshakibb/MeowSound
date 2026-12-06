@@ -1,21 +1,24 @@
 use std::collections::HashMap;
 
-use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::slider::Slider;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Context, InteractiveElement, IntoElement, ParentElement as _, Role, SharedString,
-    StatefulInteractiveElement, Styled as _, div, px,
+    AnyElement, App, ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement,
+    ParentElement as _, Role, SharedString, Stateful, StatefulInteractiveElement, Styled as _,
+    Window, div, px,
 };
 use meow_sound_engine::{DevicePriorityEdit, EngineCommand};
 use meow_sound_hal::{AudioDeviceInfo, DeviceKind};
 
-use super::MeowSoundView;
-use super::app_rows::truncate_label;
 use super::drag::DragKey;
-use super::theme::{AccessibleControl, Palette};
+use super::theme::{AccessibleControl, UiPalette};
+use super::widgets::{
+    PillTone, UiIcon, render_card, render_mute_circle, render_section_header, render_status_pill,
+    render_themed_slider_wrap,
+};
+use super::{ActiveScreen, MeowSoundView};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum OpenPicker {
@@ -100,29 +103,6 @@ impl MeowSoundView {
             .collect()
     }
 
-    fn render_radio_indicator(selected: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let ring_color = if selected {
-            theme.accent_foreground
-        } else {
-            theme.muted_foreground
-        };
-        let dot_color = theme.accent_foreground;
-
-        div()
-            .flex()
-            .items_center()
-            .justify_center()
-            .flex_shrink_0()
-            .size(px(14.0))
-            .rounded_full()
-            .border_1()
-            .border_color(ring_color)
-            .when(selected, |el| {
-                el.child(div().size(px(6.0)).rounded_full().bg(dot_color))
-            })
-    }
-
     pub(super) fn render_device_picker_list(
         picker: &OpenPicker,
         devices: &[AudioDeviceInfo],
@@ -130,58 +110,39 @@ impl MeowSoundView {
         allow_default_option: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let theme = cx.theme();
-        let border = theme.border;
-        let secondary = theme.secondary;
-        let accent = theme.accent;
-        let accent_fg = theme.accent_foreground;
-        let fg = theme.foreground;
-        let ring = theme.ring;
+        let pal = UiPalette::current(cx);
         let picker_clone = picker.clone();
 
         v_flex()
             .mt_1()
             .p_1()
-            .rounded_md()
+            .rounded(px(8.0))
             .border_1()
-            .border_color(border)
-            .bg(secondary)
+            .border_color(pal.border)
+            .bg(pal.surface_alt)
             .gap_0p5()
             .when(allow_default_option, |el| {
                 let is_sel = selected_uid.is_none();
                 let pk = picker_clone.clone();
-                let radio = Self::render_radio_indicator(is_sel, cx);
                 el.child(
-                    h_flex()
-                        .id("pick-default-route")
-                        .accessible_toggle(Role::RadioButton, "Follow System Output", is_sel, ring)
-                        .items_center()
-                        .gap_2()
-                        .px_2()
-                        .py_1()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .text_xs()
-                        .when(is_sel, |d| d.bg(accent).text_color(accent_fg))
-                        .when(!is_sel, |d| d.text_color(fg))
-                        .child(radio)
-                        .child(
-                            div()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .truncate()
-                                .child("Follow System Output"),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let OpenPicker::AppOutput(ref app_key) = pk {
-                                this.engine.send(EngineCommand::SetAppOutput {
-                                    app_key: app_key.clone(),
-                                    output_uid: None,
-                                });
-                            }
-                            this.open_picker = None;
-                            cx.notify();
-                        })),
+                    picker_option_row(
+                        "pick-default-route".into(),
+                        "Follow System Output".into(),
+                        "Follow System Output",
+                        None,
+                        is_sel,
+                        &pal,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let OpenPicker::AppOutput(ref app_key) = pk {
+                            this.engine.send(EngineCommand::SetAppOutput {
+                                app_key: app_key.clone(),
+                                output_uid: None,
+                            });
+                        }
+                        this.open_picker = None;
+                        cx.notify();
+                    })),
                 )
             })
             .children(devices.iter().map(|dev| {
@@ -201,63 +162,51 @@ impl MeowSoundView {
                 } else {
                     ""
                 };
-                let label = format!(
-                    "{} ({:.0} kHz){extra_tag}",
-                    dev.name,
-                    dev.sample_rate / 1000.0
-                );
-                let radio = Self::render_radio_indicator(is_sel, cx);
-                h_flex()
-                    .id(SharedString::from(format!("dev-opt-{picker_scope}-{uid}")))
-                    .accessible_toggle(Role::RadioButton, label.clone(), is_sel, ring)
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .text_xs()
-                    .when(is_sel, |d| d.bg(accent).text_color(accent_fg))
-                    .when(!is_sel, |d| d.text_color(fg))
-                    .child(radio)
-                    .child(div().min_w_0().overflow_hidden().truncate().child(label))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        match &pk {
-                            OpenPicker::SystemOutput => {
-                                this.engine.send(EngineCommand::SetDefaultDevice {
-                                    kind: DeviceKind::Output,
-                                    uid: uid.clone(),
-                                });
-                            }
-                            OpenPicker::SystemInput => {
-                                this.engine.send(EngineCommand::SetDefaultDevice {
-                                    kind: DeviceKind::Input,
-                                    uid: uid.clone(),
-                                });
-                            }
-                            OpenPicker::SystemAlert => {
-                                this.engine.send(EngineCommand::SetDefaultDevice {
-                                    kind: DeviceKind::SystemAlert,
-                                    uid: uid.clone(),
-                                });
-                            }
-                            OpenPicker::AppOutput(app_key) => {
-                                this.engine.send(EngineCommand::SetAppOutput {
-                                    app_key: app_key.clone(),
-                                    output_uid: Some(uid.clone()),
-                                });
-                            }
+                let meta = format!("{:.0} kHz{extra_tag}", dev.sample_rate / 1000.0);
+                let label = format!("{} ({meta})", dev.name);
+                picker_option_row(
+                    SharedString::from(format!("dev-opt-{picker_scope}-{uid}")),
+                    label.into(),
+                    &dev.name,
+                    Some(meta),
+                    is_sel,
+                    &pal,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    match &pk {
+                        OpenPicker::SystemOutput => {
+                            this.engine.send(EngineCommand::SetDefaultDevice {
+                                kind: DeviceKind::Output,
+                                uid: uid.clone(),
+                            });
                         }
-                        this.open_picker = None;
-                        cx.notify();
-                    }))
+                        OpenPicker::SystemInput => {
+                            this.engine.send(EngineCommand::SetDefaultDevice {
+                                kind: DeviceKind::Input,
+                                uid: uid.clone(),
+                            });
+                        }
+                        OpenPicker::SystemAlert => {
+                            this.engine.send(EngineCommand::SetDefaultDevice {
+                                kind: DeviceKind::SystemAlert,
+                                uid: uid.clone(),
+                            });
+                        }
+                        OpenPicker::AppOutput(app_key) => {
+                            this.engine.send(EngineCommand::SetAppOutput {
+                                app_key: app_key.clone(),
+                                output_uid: Some(uid.clone()),
+                            });
+                        }
+                    }
+                    this.open_picker = None;
+                    cx.notify();
+                }))
             }))
     }
 
     pub(super) fn render_system_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let border = cx.theme().border;
-        let fg = cx.theme().foreground;
-        let muted = Palette::new(cx).muted;
+        let pal = UiPalette::current(cx);
         let out_name = self.device_name(
             self.snapshot.default_output_uid.as_deref(),
             "No Output Device",
@@ -272,11 +221,11 @@ impl MeowSoundView {
         );
         let out_muted = self.snapshot.output_muted.unwrap_or(false);
         let in_muted = self.snapshot.input_muted.unwrap_or(false);
-        let out_pct = format!("{:.0}%", self.last_out_vol);
-        let in_pct = format!("{:.0}%", self.last_in_vol);
-        let alert_pct = format!("{:.0}%", self.last_alert_vol);
+        let out_open = self.open_picker == Some(OpenPicker::SystemOutput);
+        let in_open = self.open_picker == Some(OpenPicker::SystemInput);
+        let alert_open = self.open_picker == Some(OpenPicker::SystemAlert);
 
-        let out_picker = (self.open_picker == Some(OpenPicker::SystemOutput)).then(|| {
+        let out_picker = out_open.then(|| {
             let outputs = self.output_devices_for(self.snapshot.default_output_uid.as_deref());
             Self::render_device_picker_list(
                 &OpenPicker::SystemOutput,
@@ -287,7 +236,7 @@ impl MeowSoundView {
             )
             .into_any_element()
         });
-        let in_picker = (self.open_picker == Some(OpenPicker::SystemInput)).then(|| {
+        let in_picker = in_open.then(|| {
             let inputs = self.input_devices_for(self.snapshot.default_input_uid.as_deref());
             Self::render_device_picker_list(
                 &OpenPicker::SystemInput,
@@ -298,7 +247,7 @@ impl MeowSoundView {
             )
             .into_any_element()
         });
-        let alert_picker = (self.open_picker == Some(OpenPicker::SystemAlert)).then(|| {
+        let alert_picker = alert_open.then(|| {
             let outputs = self.output_devices_for(self.snapshot.default_system_uid.as_deref());
             Self::render_device_picker_list(
                 &OpenPicker::SystemAlert,
@@ -322,301 +271,238 @@ impl MeowSoundView {
             && out_uid
                 .as_deref()
                 .is_some_and(|u| self.snapshot.config.device_eq_for(u).has_active_eq());
-        let dev_eq_open = out_supports_eq
-            && out_uid.as_deref().is_some_and(|u| {
-                self.device_eq_drawer
-                    .as_ref()
-                    .is_some_and(|d| d.device_uid == u)
-            });
-        let dev_eq_drawer_el = out_supports_eq
-            .then(|| {
-                self.device_eq_drawer
-                    .as_ref()
-                    .filter(|d| Some(d.device_uid.as_str()) == out_uid.as_deref())
-                    .map(|d| {
-                        self.render_device_eq_drawer(&out_name, d, cx)
-                            .into_any_element()
-                    })
-            })
-            .flatten();
         let out_uid_for_eq = out_supports_eq.then_some(out_uid).flatten();
 
-        v_flex()
-            .px_3()
-            .py_2()
+        let header = h_flex()
+            .items_center()
+            .justify_between()
             .gap_2()
-            .border_b_1()
-            .border_color(border)
+            .px_1()
+            .child(render_section_header(
+                "system-heading",
+                "System audio",
+                2,
+                "SYSTEM AUDIO",
+                &pal,
+            ))
+            .when_some(out_uid_for_eq, |el, eq_uid| {
+                let (bg, fg) = if dev_eq_active {
+                    (pal.accent_soft, pal.accent_text)
+                } else {
+                    (pal.surface_alt, pal.muted)
+                };
+                let hover_border = pal.border;
+                el.child(
+                    h_flex()
+                        .id("sys-out-eq-btn")
+                        .accessible_control(
+                            Role::Button,
+                            if dev_eq_active {
+                                "Output device EQ (active)"
+                            } else {
+                                "Output device EQ"
+                            },
+                            pal.ring,
+                        )
+                        .text_tooltip("Equalizer for the current output device")
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_1()
+                        .px_2()
+                        .py(px(2.0))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(gpui_kit::transparent_black())
+                        .bg(bg)
+                        .cursor_pointer()
+                        .hover(move |s| s.border_color(hover_border))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(fg)
+                        .child(UiIcon::Sliders.render(11.0, fg))
+                        .child("Device EQ")
+                        .when(dev_eq_active, |el| {
+                            el.child(div().size(px(5.0)).rounded_full().bg(pal.accent))
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.navigate_to(ActiveScreen::DeviceEq(eq_uid.clone()), window, cx);
+                        })),
+                )
+            });
+
+        // Output row
+        let out_row = system_row(false, &pal)
             .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        row_label("Output", &pal)
+                            .when(self.snapshot.output_volume_is_software, |el| {
+                                el.child(render_status_pill("SW", PillTone::Neutral, &pal))
+                            }),
+                    )
+                    .child(render_device_selector(
+                        "pick-sys-out",
+                        &out_name,
+                        format!("Output device: {out_name}"),
+                        out_open,
+                        &pal,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_picker(OpenPicker::SystemOutput, cx);
+                        }),
+                    )),
+            )
+            .children(out_picker)
+            .child(volume_line(
+                render_mute_circle(
+                    "mute-sys-out",
+                    out_muted,
+                    false,
+                    "Mute output volume",
+                    &pal,
+                    cx.listener(move |this, _, _, _| {
+                        if let Some(uid) = this.snapshot.default_output_uid.clone() {
+                            this.engine.send(EngineCommand::SetDeviceMute {
+                                uid,
+                                is_input: false,
+                                muted: !out_muted,
+                            });
+                        }
+                    }),
+                )
+                .into_any_element(),
+                render_themed_slider_wrap(
+                    Slider::new(&self.out_slider)
+                        .accessibility_label(format!("Output volume, {out_name}")),
+                    self.last_out_vol,
+                    false,
+                    &pal,
+                ),
+                self.last_out_vol,
+                &pal,
+            ));
+
+        // Input row (default-device switch + gain only — NEVER tapped)
+        let in_row = system_row(true, &pal)
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(row_label("Input", &pal).child(render_status_pill(
+                        "Direct",
+                        PillTone::Neutral,
+                        &pal,
+                    )))
+                    .child(render_device_selector(
+                        "pick-sys-in",
+                        &in_name,
+                        format!("Input device: {in_name}"),
+                        in_open,
+                        &pal,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_picker(OpenPicker::SystemInput, cx);
+                        }),
+                    )),
+            )
+            .children(in_picker)
+            .child(volume_line(
+                render_mute_circle(
+                    "mute-sys-in",
+                    in_muted,
+                    true,
+                    "Mute mic",
+                    &pal,
+                    cx.listener(move |this, _, _, _| {
+                        if let Some(uid) = this.snapshot.default_input_uid.clone() {
+                            this.engine.send(EngineCommand::SetDeviceMute {
+                                uid,
+                                is_input: true,
+                                muted: !in_muted,
+                            });
+                        }
+                    }),
+                )
+                .into_any_element(),
+                render_themed_slider_wrap(
+                    Slider::new(&self.in_slider)
+                        .accessibility_label(format!("Input volume, {in_name}")),
+                    self.last_in_vol,
+                    false,
+                    &pal,
+                ),
+                self.last_in_vol,
+                &pal,
+            ));
+
+        // Sound Effects / Alerts row
+        let alert_row = system_row(true, &pal)
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(row_label("Sound Effects", &pal))
+                    .child(render_device_selector(
+                        "pick-sys-alert",
+                        &sys_name,
+                        format!("Sound effects device: {sys_name}"),
+                        alert_open,
+                        &pal,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_picker(OpenPicker::SystemAlert, cx);
+                        }),
+                    )),
+            )
+            .children(alert_picker)
+            .child(volume_line(
+                // Decorative: the slider below carries the "Alert volume" label.
                 div()
-                    .id("system-heading")
-                    .accessible_heading("System audio", 2)
-                    .text_xs()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(muted)
-                    .child("SYSTEM AUDIO"),
-            )
-            // Output row
+                    .size(px(24.0))
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(pal.surface_alt)
+                    .child(UiIcon::Bell.render(12.0, pal.muted))
+                    .into_any_element(),
+                render_themed_slider_wrap(
+                    Slider::new(&self.alert_slider).accessibility_label("Alert volume"),
+                    self.last_alert_vol,
+                    false,
+                    &pal,
+                ),
+                self.last_alert_vol,
+                &pal,
+            ));
+
+        v_flex()
+            .flex_shrink_0()
+            .px_3()
+            .pt_2p5()
+            .pb_1()
+            .gap_1p5()
+            .child(header)
             .child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                h_flex()
-                                    .flex_shrink_0()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                            .text_color(fg)
-                                            .child("Output"),
-                                    )
-                                    .when(self.snapshot.output_volume_is_software, |el| {
-                                        el.child(
-                                            div()
-                                                .px_1()
-                                                .rounded_sm()
-                                                .bg(cx.theme().secondary)
-                                                .text_xs()
-                                                .text_color(muted)
-                                                .child("SW"),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                h_flex()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .items_center()
-                                    .gap_1()
-                                    .when_some(out_uid_for_eq, |el, eq_uid| {
-                                        el.child(
-                                            Button::new("sys-out-eq-btn")
-                                                .xsmall()
-                                                .when(
-                                                    dev_eq_open || dev_eq_active,
-                                                    ButtonVariants::primary,
-                                                )
-                                                .when(
-                                                    !dev_eq_open && !dev_eq_active,
-                                                    ButtonVariants::ghost,
-                                                )
-                                                .label("EQ")
-                                                .accessibility_label(if dev_eq_active {
-                                                    "Output device EQ (active)"
-                                                } else {
-                                                    "Output device EQ"
-                                                })
-                                                .aria_expanded(dev_eq_open)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.toggle_device_eq_drawer(&eq_uid, cx);
-                                                })),
-                                        )
-                                    })
-                                    .child(
-                                        Button::new("pick-sys-out")
-                                            .xsmall()
-                                            .ghost()
-                                            .label(format!(
-                                                "{} ▾",
-                                                truncate_label(&out_name, 22)
-                                            ))
-                                            .accessibility_label(format!(
-                                                "Output device: {out_name}"
-                                            ))
-                                            .aria_expanded(
-                                                self.open_picker == Some(OpenPicker::SystemOutput),
-                                            )
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.toggle_picker(OpenPicker::SystemOutput, cx);
-                                            })),
-                                    ),
-                            ),
-                    )
-                    .children(out_picker)
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Button::new("mute-sys-out")
-                                    .xsmall()
-                                    .ghost()
-                                    .label(if out_muted { "Muted" } else { "Vol" })
-                                    .accessibility_label("Mute output volume")
-                                    .toggled(out_muted)
-                                    .on_click(cx.listener(move |this, _, _, _| {
-                                        if let Some(uid) = this.snapshot.default_output_uid.clone()
-                                        {
-                                            this.engine.send(EngineCommand::SetDeviceMute {
-                                                uid,
-                                                is_input: false,
-                                                muted: !out_muted,
-                                            });
-                                        }
-                                    })),
-                            )
-                            .child(
-                                div().flex_1().child(
-                                    Slider::new(&self.out_slider)
-                                        .accessibility_label(format!("Output volume, {out_name}")),
-                                ),
-                            )
-                            .child(
-                                div()
-                                    .w(px(36.0))
-                                    .text_right()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(out_pct),
-                            ),
-                    )
-                    .children(dev_eq_drawer_el),
-            )
-            // Input row (default-device switch + gain only — NEVER tapped)
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                    .text_color(fg)
-                                    .child("Input (Direct)"),
-                            )
-                            .child(
-                                Button::new("pick-sys-in")
-                                    .xsmall()
-                                    .ghost()
-                                    .label(format!("{in_name} ▾"))
-                                    .accessibility_label(format!("Input device: {in_name}"))
-                                    .aria_expanded(self.open_picker == Some(OpenPicker::SystemInput))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_picker(OpenPicker::SystemInput, cx);
-                                    })),
-                            ),
-                    )
-                    .children(in_picker)
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Button::new("mute-sys-in")
-                                    .xsmall()
-                                    .ghost()
-                                    .label(if in_muted { "Muted" } else { "Mic" })
-                                    .accessibility_label("Mute mic")
-                                    .toggled(in_muted)
-                                    .on_click(cx.listener(move |this, _, _, _| {
-                                        if let Some(uid) = this.snapshot.default_input_uid.clone()
-                                        {
-                                            this.engine.send(EngineCommand::SetDeviceMute {
-                                                uid,
-                                                is_input: true,
-                                                muted: !in_muted,
-                                            });
-                                        }
-                                    })),
-                            )
-                            .child(
-                                div().flex_1().child(
-                                    Slider::new(&self.in_slider)
-                                        .accessibility_label(format!("Input volume, {in_name}")),
-                                ),
-                            )
-                            .child(
-                                div()
-                                    .w(px(36.0))
-                                    .text_right()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(in_pct),
-                            ),
-                    ),
-            )
-            // Sound Effects / Alerts row
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                    .text_color(fg)
-                                    .child("Sound Effects"),
-                            )
-                            .child(
-                                Button::new("pick-sys-alert")
-                                    .xsmall()
-                                    .ghost()
-                                    .label(format!("{sys_name} ▾"))
-                                    .accessibility_label(format!("Sound effects device: {sys_name}"))
-                                    .aria_expanded(self.open_picker == Some(OpenPicker::SystemAlert))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_picker(OpenPicker::SystemAlert, cx);
-                                    })),
-                            ),
-                    )
-                    .children(alert_picker)
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .w(px(44.0))
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child("Alert"),
-                            )
-                            .child(
-                                div().flex_1().child(
-                                    Slider::new(&self.alert_slider)
-                                        .accessibility_label("Alert volume"),
-                                ),
-                            )
-                            .child(
-                                div()
-                                    .w(px(36.0))
-                                    .text_right()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(alert_pct),
-                            ),
-                    ),
+                render_card(&pal)
+                    .overflow_hidden()
+                    .child(out_row)
+                    .child(in_row)
+                    .child(alert_row),
             )
     }
 
-    fn render_device_priority_list(
+    pub(super) fn render_device_priority_list(
         &self,
         is_input: bool,
         auto_switch: bool,
         priority_uids: &[String],
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let pal = Palette::new(cx);
-        let theme = cx.theme();
-        let border = theme.border;
-        let secondary = theme.secondary;
-        let fg = theme.foreground;
-        let muted = pal.muted;
+        let pal = UiPalette::current(cx);
 
         let scope = if is_input { "in" } else { "out" };
         // A Bluetooth headset is in both lists under one name.
@@ -651,12 +537,14 @@ impl MeowSoundView {
 
         let total = priority_uids.len();
 
-        v_flex()
+        render_card(&pal)
+            .p_2()
             .gap_1p5()
             .child(
                 Switch::new(SharedString::from(format!("sw-autoswitch-{scope}")))
                     .small()
                     .checked(auto_switch)
+                    .color(pal.accent)
                     .label(switch_label)
                     .on_change(cx.listener(move |this, checked: &bool, _, _| {
                         this.engine.send(EngineCommand::SetDeviceAutoSwitch {
@@ -665,6 +553,15 @@ impl MeowSoundView {
                         });
                     })),
             )
+            .when(priority_uids.is_empty(), |el| {
+                el.child(
+                    div()
+                        .px_1()
+                        .text_xs()
+                        .text_color(pal.muted)
+                        .child("No devices in this list yet. Add one below."),
+                )
+            })
             .when(!priority_uids.is_empty(), |el| {
                 el.child(
                     v_flex()
@@ -690,31 +587,47 @@ impl MeowSoundView {
                             let remove_label =
                                 format!("Remove {display_name} from {list} priority list");
                             let uid_key = uid.clone();
+                            let spoken_name = if is_live {
+                                format!("{}. {display_name}", idx + 1)
+                            } else {
+                                format!("{}. {display_name} (Offline)", idx + 1)
+                            };
 
                             h_flex()
                                 .id(SharedString::from(format!("prio-{scope}-{uid_key}")))
                                 .items_center()
                                 .justify_between()
                                 .gap_1()
-                                .px_2()
-                                .py_1()
-                                .rounded_sm()
-                                .border_1()
-                                .border_color(border)
-                                .bg(secondary)
+                                .pl_1p5()
+                                .pr_0p5()
+                                .py_0p5()
+                                .min_h(px(30.0))
+                                .rounded(px(7.0))
+                                .bg(pal.surface_alt)
                                 .child(
                                     h_flex()
+                                        .id("prio-name")
+                                        .accessible_text(spoken_name)
                                         .flex_1()
                                         .min_w_0()
                                         .overflow_hidden()
                                         .items_center()
-                                        .gap_1()
+                                        .gap_1p5()
                                         .child(
                                             div()
                                                 .flex_shrink_0()
-                                                .text_xs()
-                                                .text_color(muted)
-                                                .child(format!("#{}", idx + 1)),
+                                                .min_w(px(18.0))
+                                                .h(px(18.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded_full()
+                                                .border_1()
+                                                .border_color(pal.border)
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(pal.muted)
+                                                .child(format!("{}", idx + 1)),
                                         )
                                         .child(
                                             div()
@@ -722,13 +635,20 @@ impl MeowSoundView {
                                                 .overflow_hidden()
                                                 .truncate()
                                                 .text_xs()
-                                                .text_color(if is_live { fg } else { muted })
-                                                .child(if is_live {
-                                                    display_name
+                                                .text_color(if is_live {
+                                                    pal.fg
                                                 } else {
-                                                    format!("{display_name} (Offline)")
-                                                }),
-                                        ),
+                                                    pal.muted
+                                                })
+                                                .child(display_name),
+                                        )
+                                        .when(!is_live, |el| {
+                                            el.child(render_status_pill(
+                                                "Offline",
+                                                PillTone::Neutral,
+                                                &pal,
+                                            ))
+                                        }),
                                 )
                                 .child(
                                     h_flex()
@@ -737,38 +657,36 @@ impl MeowSoundView {
                                         .gap_0p5()
                                         .when(idx > 0, |btns| {
                                             let uid_up = uid_key.clone();
-                                            btns.child(
-                                                Button::new(SharedString::from(format!(
+                                            btns.child(render_compact_button(
+                                                SharedString::from(format!(
                                                     "prio-up-{scope}-{uid_up}"
-                                                )))
-                                                .xsmall()
-                                                .ghost()
-                                                .min_w(px(24.0))
-                                                .label("↑")
-                                                .accessibility_label(up_label)
-                                                .tooltip("Move up")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                )),
+                                                div().child("↑").into_any_element(),
+                                                up_label,
+                                                "Move up",
+                                                false,
+                                                &pal,
+                                                cx.listener(move |this, _, _, cx| {
                                                     this.edit_device_priority(
                                                         is_input,
                                                         &DevicePriorityEdit::MoveUp(uid_up.clone()),
                                                         cx,
                                                     );
-                                                })),
-                                            )
+                                                }),
+                                            ))
                                         })
                                         .when(idx + 1 < total, |btns| {
                                             let uid_dn = uid_key.clone();
-                                            btns.child(
-                                                Button::new(SharedString::from(format!(
+                                            btns.child(render_compact_button(
+                                                SharedString::from(format!(
                                                     "prio-dn-{scope}-{uid_dn}"
-                                                )))
-                                                .xsmall()
-                                                .ghost()
-                                                .min_w(px(24.0))
-                                                .label("↓")
-                                                .accessibility_label(down_label)
-                                                .tooltip("Move down")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                )),
+                                                div().child("↓").into_any_element(),
+                                                down_label,
+                                                "Move down",
+                                                false,
+                                                &pal,
+                                                cx.listener(move |this, _, _, cx| {
                                                     this.edit_device_priority(
                                                         is_input,
                                                         &DevicePriorityEdit::MoveDown(
@@ -776,27 +694,28 @@ impl MeowSoundView {
                                                         ),
                                                         cx,
                                                     );
-                                                })),
-                                            )
+                                                }),
+                                            ))
                                         })
-                                        .child(
-                                            Button::new(SharedString::from(format!(
+                                        .child(render_compact_button(
+                                            SharedString::from(format!(
                                                 "prio-rm-{scope}-{uid_key}"
-                                            )))
-                                            .xsmall()
-                                            .ghost()
-                                            .min_w(px(24.0))
-                                            .label("×")
-                                            .accessibility_label(remove_label)
-                                            .tooltip("Remove from list")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                            )),
+                                            UiIcon::Close
+                                                .render(12.0, pal.muted)
+                                                .into_any_element(),
+                                            remove_label,
+                                            "Remove from list",
+                                            true,
+                                            &pal,
+                                            cx.listener(move |this, _, _, cx| {
                                                 this.edit_device_priority(
                                                     is_input,
                                                     &DevicePriorityEdit::Remove(uid_key.clone()),
                                                     cx,
                                                 );
-                                            })),
-                                        ),
+                                            }),
+                                        )),
                                 )
                         })),
                 )
@@ -808,22 +727,28 @@ impl MeowSoundView {
                         .gap_1()
                         .children(addable.into_iter().map(|(uid, name)| {
                             let uid_add = uid.clone();
-                            div()
+                            let hover_bg = pal.surface_alt;
+                            h_flex()
                                 .id(SharedString::from(format!("prio-add-{scope}-{uid}")))
                                 .accessible_control(
                                     Role::Button,
                                     format!("Add {name} to {list} priority list"),
                                     pal.ring,
                                 )
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
+                                .max_w_full()
+                                .items_center()
+                                .gap_1()
+                                .px_2()
+                                .py(px(2.0))
+                                .rounded_full()
                                 .border_1()
-                                .border_color(border)
+                                .border_color(pal.border)
                                 .cursor_pointer()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(format!("+ {name}"))
+                                .hover(move |s| s.bg(hover_bg))
+                                .text_size(px(11.0))
+                                .text_color(pal.muted)
+                                .child(UiIcon::Plus.render(11.0, pal.muted))
+                                .child(div().min_w_0().truncate().child(name))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.edit_device_priority(
                                         is_input,
@@ -840,25 +765,19 @@ impl MeowSoundView {
         &self,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let border = cx.theme().border;
-        let muted = Palette::new(cx).muted;
+        let pal = UiPalette::current(cx);
         let prio = &self.snapshot.config.device_priority;
 
         v_flex()
-            .pt_2()
-            .border_t_1()
-            .border_color(border)
             .gap_2()
-            .child(
-                div()
-                    .id("settings-priority-heading")
-                    .accessible_heading("Device auto-switch priority", 2)
-                    .text_xs()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(muted)
-                    .child("DEVICE AUTO-SWITCH PRIORITY"),
-            )
-            .child(div().text_xs().text_color(muted).child(
+            .child(render_section_header(
+                "settings-priority-heading",
+                "Device auto-switch priority",
+                2,
+                "Device auto-switch priority",
+                &pal,
+            ))
+            .child(div().text_xs().text_color(pal.muted).child(
                 "Automatically switch on connect/disconnect without overriding manual picks.",
             ))
             .child(self.render_device_priority_list(
@@ -874,6 +793,180 @@ impl MeowSoundView {
                 cx,
             ))
     }
+}
+
+/// One option in a device picker: the device name, optional muted metadata and a check mark
+/// on the selected row. VoiceOver reads it as a radio button named `a11y_label`.
+fn picker_option_row(
+    id: SharedString,
+    a11y_label: SharedString,
+    name: &str,
+    meta: Option<String>,
+    is_sel: bool,
+    pal: &UiPalette,
+) -> Stateful<Div> {
+    let hover_bg = pal.surface;
+    let text = if is_sel { pal.accent_text } else { pal.fg };
+    h_flex()
+        .id(id)
+        .accessible_toggle(Role::RadioButton, a11y_label, is_sel, pal.ring)
+        .items_center()
+        .gap_2()
+        .px_2()
+        .py_1()
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .text_xs()
+        .text_color(text)
+        .when(is_sel, |d| {
+            d.bg(pal.accent_soft).font_weight(FontWeight::MEDIUM)
+        })
+        .when(!is_sel, |d| d.hover(move |s| s.bg(hover_bg)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .truncate()
+                .child(name.to_owned()),
+        )
+        .when_some(meta, |el, meta| {
+            el.child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(10.5))
+                    .text_color(text)
+                    .opacity(if is_sel { 1.0 } else { 0.8 })
+                    .child(meta),
+            )
+        })
+        .child(
+            div()
+                .size(px(14.0))
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .when(is_sel, |el| {
+                    el.child(UiIcon::Check.render(13.0, pal.accent_text))
+                }),
+        )
+}
+
+/// One row of the system-audio card; every row after the first draws a soft divider above.
+fn system_row(divider: bool, pal: &UiPalette) -> Div {
+    v_flex()
+        .px_3()
+        .py_2()
+        .gap_1p5()
+        .when(divider, |el| el.border_t_1().border_color(pal.border_soft))
+}
+
+/// The row's title, with room for trailing pills.
+fn row_label(text: &'static str, pal: &UiPalette) -> Div {
+    h_flex().flex_shrink_0().items_center().gap_1p5().child(
+        div()
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(pal.fg)
+            .child(text),
+    )
+}
+
+/// Compact pill showing the current device; clicking it toggles the device picker.
+fn render_device_selector(
+    id: &'static str,
+    name: &str,
+    a11y_label: String,
+    open: bool,
+    pal: &UiPalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let hover_border = pal.border;
+    h_flex()
+        .id(id)
+        .accessible_control(Role::Button, a11y_label, pal.ring)
+        .aria_expanded(open)
+        .min_w_0()
+        .max_w(px(210.0))
+        .items_center()
+        .gap_1()
+        .pl_2()
+        .pr_1p5()
+        .py(px(3.0))
+        .rounded_full()
+        .border_1()
+        .border_color(if open {
+            pal.border
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .bg(pal.surface_alt)
+        .cursor_pointer()
+        .hover(move |s| s.border_color(hover_border))
+        .text_size(px(11.5))
+        .text_color(pal.fg)
+        .child(
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .truncate()
+                .child(name.to_owned()),
+        )
+        .child(UiIcon::ChevronDown.render(12.0, pal.muted))
+        .on_click(on_click)
+}
+
+/// The mute control, themed slider and a right-aligned percentage on one line.
+fn volume_line(lead: AnyElement, slider: Div, pct: f32, pal: &UiPalette) -> Div {
+    h_flex()
+        .items_center()
+        .gap_2()
+        .child(lead)
+        .child(div().flex_1().min_w_0().child(slider))
+        .child(
+            div()
+                .w(px(36.0))
+                .flex_shrink_0()
+                .text_right()
+                .text_xs()
+                .text_color(pal.muted)
+                .child(format!("{pct:.0}%")),
+        )
+}
+
+/// 22×22 borderless button for list reordering, with a VoiceOver label and tooltip.
+/// `destructive` tints its hover in the danger colour.
+fn render_compact_button(
+    id: SharedString,
+    glyph: AnyElement,
+    a11y_label: String,
+    tooltip: &'static str,
+    destructive: bool,
+    pal: &UiPalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let hover_bg = if destructive {
+        pal.danger_soft
+    } else {
+        pal.surface
+    };
+    div()
+        .id(id)
+        .accessible_control(Role::Button, a11y_label, pal.ring)
+        .text_tooltip(tooltip)
+        .size(px(22.0))
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .text_xs()
+        .text_color(pal.muted)
+        .hover(move |s| s.bg(hover_bg))
+        .child(glyph)
+        .on_click(on_click)
 }
 
 /// A device's name for its controls' accessible labels, with the direction of a device that

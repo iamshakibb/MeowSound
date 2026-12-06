@@ -8,7 +8,9 @@ use meow_sound_hal::{
     DeviceKind,
 };
 
-use crate::config::{AppRule, HotkeyBinding, HotkeySlot, MeowSoundConfig, OutputGroupConfig};
+use crate::config::{
+    AppRule, HotkeyBinding, HotkeySlot, MeowSoundConfig, OutputGroupConfig, UiTheme,
+};
 
 /// Combined UI/CLI row for one application.
 #[derive(Debug, Clone)]
@@ -306,6 +308,7 @@ pub enum EngineCommand {
         app_key: String,
     },
     SetShowInactiveApps(bool),
+    SetUiTheme(UiTheme),
     SetGlobalHotkeysEnabled(bool),
     SetHotkeyBinding {
         slot: HotkeySlot,

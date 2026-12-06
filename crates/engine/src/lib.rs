@@ -13,7 +13,7 @@ pub mod engine;
 pub use config::{
     AppRule, AuEffectSlot, CustomEqPreset, DeviceEqConfig, DevicePriorityConfig,
     DeviceSoftwareVolume, HotkeyBinding, HotkeySlot, MAX_PINNED_APPS, MeowSoundConfig,
-    OutputGroupConfig, OwnedConfigLoad, PinnedAppConfig, TapDecisionInput,
+    OutputGroupConfig, OwnedConfigLoad, PinnedAppConfig, TapDecisionInput, UiTheme,
     allocate_unique_group_id, allocate_unique_preset_id, app_keys_match, canonical_app_key,
     clean_display_label, compose_effective_gain_and_mute, hotkey_code_from_key_name,
     hotkey_label_for_code, is_unpinnable_app_key, is_valid_app_bundle_path,

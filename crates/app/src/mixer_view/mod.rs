@@ -12,15 +12,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Context, Entity, FocusHandle, Image, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseDownEvent, MouseUpEvent, ParentElement as _, Render, Role,
-    StatefulInteractiveElement, Styled as _, Subscription, Task, Window, div,
+    AnyWindowHandle, App, AppContext as _, Context, Entity, FocusHandle, FontWeight, Image,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseDownEvent, MouseUpEvent,
+    ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement, Styled as _,
+    Subscription, Task, Window, div, px,
 };
 use meow_sound_engine::{
     EngineClient, EngineCommand, HotkeyBinding, HotkeySlot, MixerSnapshot,
@@ -38,6 +38,7 @@ mod eq_drawer;
 mod groups;
 mod settings;
 mod theme;
+mod widgets;
 
 use self::app_rows::AppSliderEntry;
 use self::au_drawer::AuDrawerState;
@@ -46,7 +47,11 @@ use self::drag::DragKey;
 use self::eq_drawer::{DeviceEqDrawerState, EqDrawerState};
 use self::groups::GroupEditorState;
 pub use self::settings::{HotkeyStatusGlobal, MediaKeyStatusGlobal};
-use self::theme::{AccessibleControl, Palette};
+use self::theme::{AccessibleControl, ActiveUiTheme, UiPalette};
+use self::widgets::{
+    PillTone, UiIcon, render_footer, render_icon_button, render_section_header, render_status_pill,
+    render_status_pill_with_dot,
+};
 
 const MAX_CACHED_ICONS: usize = 64;
 const PIN_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
@@ -72,15 +77,55 @@ enum PinFeedback {
     AddPicker,
 }
 
+/// The screen the popover shows below its header. Sub-views own their lazy slider state:
+/// [`MeowSoundView::navigate_to`] builds it on entry and drops it on leaving.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(super) enum ActiveScreen {
+    #[default]
+    Mixer,
+    /// Per-app EQ & balance, keyed by `app_key`.
+    AppEq(String),
+    /// Output device EQ, keyed by device UID.
+    DeviceEq(String),
+    /// Per-app Audio Unit effects & voice denoise, keyed by `app_key`.
+    AppFx(String),
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum SettingsTab {
+    #[default]
+    General,
+    Shortcuts,
+    Groups,
+    Devices,
+}
+
+impl SettingsTab {
+    const ALL: [Self; 4] = [Self::General, Self::Shortcuts, Self::Groups, Self::Devices];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Shortcuts => "Shortcuts",
+            Self::Groups => "Groups",
+            Self::Devices => "Devices",
+        }
+    }
+}
+
 /// Root view inside the MeowSound menu bar popover window.
 pub struct MeowSoundView {
     engine: EngineClient,
     snapshot: MixerSnapshot,
     visible: bool,
     pinned: bool,
-    show_settings: bool,
+    active_screen: ActiveScreen,
+    settings_tab: SettingsTab,
     show_daemons: bool,
     open_picker: Option<OpenPicker>,
+    /// `app_key` of the app row whose `⋯` overflow menu is open.
+    open_app_menu: Option<String>,
 
     // Launch at Login & Shortcut Recorder state
     launch_at_login: bool,
@@ -320,15 +365,18 @@ impl MeowSoundView {
         }
 
         let focus_handle = cx.focus_handle();
+        cx.set_global(ActiveUiTheme(snapshot.config.ui_theme));
 
         let mut view = Self {
             engine,
             snapshot,
             visible: initially_visible,
             pinned: false,
-            show_settings: false,
+            active_screen: ActiveScreen::Mixer,
+            settings_tab: SettingsTab::General,
             show_daemons: false,
             open_picker: None,
+            open_app_menu: None,
             launch_at_login: is_launch_at_login_enabled(),
             login_item_error: None,
             focus_handle,
@@ -431,11 +479,12 @@ impl MeowSoundView {
             window.focus(&self.focus_handle, cx);
         } else {
             self.open_picker = None;
+            self.open_app_menu = None;
             self.saving_preset = false;
             self.app_action_error = None;
             self.clear_pending_confirm();
             if let Some(ref mut d) = self.au_drawer {
-                d.adding = false;
+                d.close_adding();
             }
             self.close_add_app_picker();
             self.stop_hotkey_recording(cx);
@@ -494,26 +543,161 @@ impl MeowSoundView {
         }
 
         self.snapshot = next;
+        let ui_theme = self.snapshot.config.ui_theme;
+        if cx.try_global::<ActiveUiTheme>().map(|t| t.0) != Some(ui_theme) {
+            cx.set_global(ActiveUiTheme(ui_theme));
+        }
         // Clear any stale per-app route picker if its app disappeared, was ignored, or entered bypass.
-        if let Some(OpenPicker::AppOutput(ref key)) = self.open_picker {
-            let picker_valid = self
-                .snapshot
-                .apps
-                .iter()
-                .any(|a| a.info.app_key == *key && !a.rule.ignored && !a.bypassed_for_call);
-            if !picker_valid {
-                self.open_picker = None;
-            }
+        if let Some(OpenPicker::AppOutput(ref key)) = self.open_picker
+            && !self.app_is_mixable(key)
+        {
+            self.open_picker = None;
+        }
+        if let Some(ref key) = self.open_app_menu
+            && !self.snapshot.apps.iter().any(|a| a.info.app_key == *key)
+        {
+            self.open_app_menu = None;
         }
         self.sync_app_sliders(window, cx);
         self.sync_eq_sliders(window, cx);
         self.sync_au_drawer_sliders(window, cx);
         self.sync_device_eq_sliders(window, cx);
+        if let ActiveScreen::DeviceEq(ref current_uid) = self.active_screen
+            && let Some(ref d) = self.device_eq_drawer
+            && d.device_uid != *current_uid
+        {
+            self.active_screen = ActiveScreen::DeviceEq(d.device_uid.clone());
+            window.focus(&self.focus_handle, cx);
+        }
+        if !self.active_screen_still_valid() {
+            self.navigate_back(window, cx);
+        }
         self.cache_visible_app_icons(cx);
         if self.add_app_open && !self.add_app_loading {
             self.refresh_add_picker_running_flags(false);
         }
         self.update_meter_loop(cx);
+        cx.notify();
+    }
+
+    /// The palette for the engine's current [`meow_sound_engine::UiTheme`].
+    fn palette(&self, cx: &App) -> UiPalette {
+        UiPalette::new(self.snapshot.config.ui_theme, cx)
+    }
+
+    /// Whether `app_key` names a listed app the mixer can adjust: not ignored and not
+    /// bypassed for a call.
+    fn app_is_mixable(&self, app_key: &str) -> bool {
+        self.snapshot
+            .apps
+            .iter()
+            .any(|a| a.info.app_key == app_key && !a.rule.ignored && !a.bypassed_for_call)
+    }
+
+    /// Whether `screen` can be shown for the current snapshot. Device EQ follows the default
+    /// output, so it is only valid for that device when it supports EQ.
+    fn screen_is_valid(&self, screen: &ActiveScreen) -> bool {
+        match screen {
+            ActiveScreen::Mixer | ActiveScreen::Settings => true,
+            ActiveScreen::AppEq(key) | ActiveScreen::AppFx(key) => self.app_is_mixable(key),
+            ActiveScreen::DeviceEq(uid) => {
+                self.snapshot.default_output_uid.as_deref() == Some(uid.as_str())
+                    && self
+                        .snapshot
+                        .devices
+                        .iter()
+                        .find(|d| d.uid == *uid)
+                        .is_some_and(meow_sound_hal::AudioDeviceInfo::supports_device_eq)
+            }
+        }
+    }
+
+    /// After a snapshot sync: a sub-view stays only while the drawer the sync kept still
+    /// belongs to it (the drawer syncs drop drawers for vanished, ignored or bypassed apps
+    /// and re-key the device drawer when the default output changes).
+    fn active_screen_still_valid(&self) -> bool {
+        match &self.active_screen {
+            ActiveScreen::Mixer | ActiveScreen::Settings => true,
+            ActiveScreen::AppEq(key) => self.eq_drawer.as_ref().is_some_and(|d| d.app_key == *key),
+            ActiveScreen::AppFx(key) => self.au_drawer.as_ref().is_some_and(|d| d.app_key == *key),
+            ActiveScreen::DeviceEq(uid) => self
+                .device_eq_drawer
+                .as_ref()
+                .is_some_and(|d| d.device_uid == *uid),
+        }
+    }
+
+    /// Switches the popover to `screen`.
+    ///
+    /// Ends any slider drag, hotkey recording, pending confirm, picker, overflow menu and
+    /// add-app search first, then drops every sub-view drawer and builds the one `screen`
+    /// needs. A sub-view whose app or device is no longer valid falls back to the mixer.
+    pub(super) fn navigate_to(
+        &mut self,
+        screen: ActiveScreen,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let screen = if self.screen_is_valid(&screen) {
+            screen
+        } else {
+            ActiveScreen::Mixer
+        };
+        self.cancel_active_drag();
+        // Dropping sub-view sliders unmounts their Release listeners, so retire any
+        // drawer-scoped cancellation key before a replacement slider reuses the same key.
+        if self
+            .cancelled_drag_key
+            .as_ref()
+            .is_some_and(|k| k.is_app_drawer() || matches!(k, DragKey::DeviceEqBand(_)))
+        {
+            self.cancelled_drag_key = None;
+        }
+        self.stop_hotkey_recording(cx);
+        self.clear_pending_confirm();
+        self.open_picker = None;
+        self.open_app_menu = None;
+        self.close_add_app_picker();
+        self.group_editor = None;
+        self.saving_preset = false;
+        self.preset_save_error = None;
+        self.app_action_error = None;
+        self.eq_drawer = None;
+        self.au_drawer = None;
+        self.device_eq_drawer = None;
+        match &screen {
+            ActiveScreen::AppEq(key) => self.toggle_eq_drawer(key, cx),
+            ActiveScreen::AppFx(key) => self.toggle_au_drawer(key, cx),
+            ActiveScreen::DeviceEq(uid) => self.toggle_device_eq_drawer(uid, cx),
+            ActiveScreen::Mixer | ActiveScreen::Settings => {}
+        }
+        self.active_screen = screen;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    /// Returns to the mixer from any sub-view.
+    pub(super) fn navigate_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate_to(ActiveScreen::Mixer, window, cx);
+    }
+
+    pub(super) fn set_settings_tab(
+        &mut self,
+        tab: SettingsTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings_tab == tab {
+            return;
+        }
+        self.cancel_active_drag();
+        self.stop_hotkey_recording(cx);
+        self.clear_pending_confirm();
+        self.open_picker = None;
+        if self.group_editor.take().is_some() {
+            window.focus(&self.focus_handle, cx);
+        }
+        self.settings_tab = tab;
         cx.notify();
     }
 
@@ -567,123 +751,348 @@ impl MeowSoundView {
         }));
     }
 
+    /// Title of a sub-view header, e.g. `"Safari · EQ & Balance"`.
+    fn screen_title(&self) -> String {
+        let app_name = |key: &str| {
+            self.snapshot
+                .apps
+                .iter()
+                .find(|a| a.info.app_key == key)
+                .map_or_else(|| key.to_owned(), |a| a.info.display_name.clone())
+        };
+        match &self.active_screen {
+            ActiveScreen::Mixer => "MeowSound".to_owned(),
+            ActiveScreen::AppEq(key) => format!("{} · EQ & Balance", app_name(key)),
+            ActiveScreen::DeviceEq(uid) => {
+                format!("{} · Device EQ", self.device_name(Some(uid), "Output"))
+            }
+            ActiveScreen::AppFx(key) => format!("{} · Effects", app_name(key)),
+            ActiveScreen::Settings => "Settings".to_owned(),
+        }
+    }
+
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let pal = Palette::new(cx);
-        let theme = cx.theme();
-        let active_taps = self.snapshot.apps.iter().filter(|a| a.is_tapped).count();
-        let call_exempt =
-            self.snapshot.active_call_detected && self.snapshot.config.keep_volume_during_calls;
+        let pal = self.palette(cx);
+        let on_settings = self.active_screen == ActiveScreen::Settings;
+
+        let leading = if self.active_screen == ActiveScreen::Mixer {
+            let active_taps = self.snapshot.apps.iter().filter(|a| a.is_tapped).count();
+            let call_exempt =
+                self.snapshot.active_call_detected && self.snapshot.config.keep_volume_during_calls;
+            let status = if call_exempt {
+                render_status_pill("Call Un-Duck", PillTone::Warning, &pal)
+            } else {
+                let tone = if active_taps > 0 {
+                    PillTone::Success
+                } else {
+                    PillTone::Neutral
+                };
+                render_status_pill_with_dot(format!("{active_taps} active"), tone, &pal)
+            };
+            h_flex()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .size(px(22.0))
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(if pal.is_native { 6.0 } else { 5.0 }))
+                        .bg(pal.accent)
+                        .text_color(pal.accent_fg)
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::BOLD)
+                        .child("M"),
+                )
+                .child(
+                    div()
+                        .id("app-title")
+                        .accessible_heading("MeowSound", 1)
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.fg)
+                        .child("MeowSound"),
+                )
+                .child(status)
+        } else {
+            let title = self.screen_title();
+            h_flex()
+                .min_w_0()
+                .items_center()
+                .gap_1p5()
+                .child(render_icon_button(
+                    "back-btn",
+                    UiIcon::Back,
+                    "Back to mixer",
+                    "Back (Esc)",
+                    false,
+                    &pal,
+                    cx.listener(|this, _, window, cx| this.navigate_back(window, cx)),
+                ))
+                .child(
+                    div()
+                        .id("screen-title")
+                        .accessible_heading(title.clone(), 1)
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.fg)
+                        .child(title),
+                )
+        };
 
         h_flex()
+            .flex_shrink_0()
             .items_center()
             .justify_between()
+            .gap_2()
+            .h(px(44.0))
             .px_3()
-            .py_2()
             .border_b_1()
-            .border_color(theme.border)
+            .border_color(pal.border_soft)
+            .child(leading)
             .child(
                 h_flex()
+                    .flex_shrink_0()
                     .items_center()
-                    .gap_2()
+                    .gap_0p5()
+                    .child(render_icon_button(
+                        "pin-btn",
+                        UiIcon::Pin,
+                        "Pin popover",
+                        if self.pinned {
+                            "Unpin: close when clicking elsewhere"
+                        } else {
+                            "Pin: keep the popover open when clicking elsewhere"
+                        },
+                        self.pinned,
+                        &pal,
+                        cx.listener(|this, _, window, cx| {
+                            this.pinned = !this.pinned;
+                            configure_popover_window(window, this.pinned);
+                            cx.notify();
+                        }),
+                    ))
                     .child(
-                        div()
-                            .id("app-title")
-                            .accessible_heading("MeowSound", 1)
-                            .text_sm()
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(theme.foreground)
-                            .child("MeowSound"),
-                    )
-                    .when(call_exempt, |el| {
-                        el.child(
-                            div()
-                                .id("call-unduck-badge")
-                                .spoken_text("Call Un-Duck")
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(theme.warning)
-                                .text_xs()
-                                .text_color(pal.on_status),
-                        )
-                    })
-                    .when(!call_exempt && active_taps > 0, |el| {
-                        el.child(
-                            div()
-                                .id("active-taps-badge")
-                                .spoken_text(format!("{active_taps} active"))
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(theme.secondary)
-                                .text_xs()
-                                .text_color(pal.muted),
-                        )
-                    }),
-            )
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        Button::new("pin-btn")
-                            .xsmall()
-                            .ghost()
-                            .label(if self.pinned { "Pinned" } else { "Pin" })
-                            .accessibility_label("Pin popover")
-                            .toggled(self.pinned)
-                            .tooltip("Keep the popover open when clicking elsewhere")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.pinned = !this.pinned;
-                                configure_popover_window(window, this.pinned);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("settings-btn")
-                            .xsmall()
-                            .ghost()
-                            .label(if self.show_settings {
-                                "Done"
+                        render_icon_button(
+                            "settings-btn",
+                            UiIcon::Settings,
+                            "Settings",
+                            if on_settings {
+                                "Close settings"
                             } else {
                                 "Settings"
-                            })
-                            .aria_expanded(self.show_settings)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cancel_active_drag();
-                                this.stop_hotkey_recording(cx);
-                                this.clear_pending_confirm();
-                                this.show_settings = !this.show_settings;
-                                this.open_picker = None;
-                                this.group_editor = None;
-                                this.close_add_app_picker();
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("quit-btn")
-                            .xsmall()
-                            .ghost()
-                            .label("Quit")
-                            .on_click(|_, _, cx: &mut App| {
-                                cx.quit();
+                            },
+                            on_settings,
+                            &pal,
+                            cx.listener(|this, _, window, cx| {
+                                if this.active_screen == ActiveScreen::Settings {
+                                    this.navigate_back(window, cx);
+                                } else {
+                                    this.navigate_to(ActiveScreen::Settings, window, cx);
+                                }
                             }),
-                    ),
+                        )
+                        .aria_expanded(on_settings),
+                    )
+                    .child(render_icon_button(
+                        "quit-btn",
+                        UiIcon::Power,
+                        "Quit MeowSound",
+                        "Quit MeowSound",
+                        false,
+                        &pal,
+                        |_, _, cx: &mut App| cx.quit(),
+                    )),
             )
+    }
+
+    fn render_settings_tabs(&self, pal: &UiPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let tabs = SettingsTab::ALL.map(|tab| {
+            let selected = self.settings_tab == tab;
+            div()
+                .id(SharedString::from(format!("settings-tab-{}", tab.label())))
+                .accessible_toggle(
+                    Role::RadioButton,
+                    format!("{} settings", tab.label()),
+                    selected,
+                    pal.ring,
+                )
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .py_1()
+                .rounded(px(if pal.is_native { 6.0 } else { 5.0 }))
+                .cursor_pointer()
+                .text_size(px(12.0))
+                .when(selected, |el| {
+                    el.bg(pal.surface)
+                        .text_color(pal.fg)
+                        .font_weight(FontWeight::SEMIBOLD)
+                })
+                .when(!selected, |el| el.text_color(pal.muted))
+                .child(tab.label())
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.set_settings_tab(tab, window, cx)),
+                )
+        });
+        h_flex()
+            .id("settings-tabs")
+            .role(Role::Group)
+            .aria_label("Settings sections")
+            .flex_shrink_0()
+            .mx_3()
+            .mt_2()
+            .p_0p5()
+            .gap_0p5()
+            .rounded(px(if pal.is_native { 8.0 } else { 7.0 }))
+            .bg(pal.surface_alt)
+            .children(tabs)
+    }
+
+    /// The mixer screen: system devices, then app rows.
+    fn render_mixer(&self, pal: &UiPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let apps = self.visible_apps();
+        let sys_section = self.render_system_section(cx).into_any_element();
+        let app_rows: Vec<_> = apps
+            .iter()
+            .map(|row| self.render_app_row(row, cx).into_any_element())
+            .collect();
+        let is_empty = app_rows.is_empty();
+
+        let add_picker_el = self
+            .add_app_open
+            .then(|| self.render_add_app_picker(cx).into_any_element());
+        let app_err_el = self.app_action_error.clone().map(|msg| {
+            div()
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .text_xs()
+                .text_color(pal.danger_text)
+                .child(msg)
+                .into_any_element()
+        });
+
+        v_flex()
+            .id("apps-scroll")
+            .flex_1()
+            .overflow_y_scroll()
+            .child(sys_section)
+            .child(
+                v_flex()
+                    .flex_shrink_0()
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(render_section_header(
+                                "apps-heading",
+                                "Applications",
+                                2,
+                                "Applications",
+                                pal,
+                            ))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_0p5()
+                                    .child(
+                                        render_icon_button(
+                                            "add-app-btn",
+                                            UiIcon::Plus,
+                                            if self.add_app_open {
+                                                "Done adding apps"
+                                            } else {
+                                                "Add app"
+                                            },
+                                            if self.add_app_open {
+                                                "Done adding apps"
+                                            } else {
+                                                "Pin or launch any app"
+                                            },
+                                            self.add_app_open,
+                                            pal,
+                                            cx.listener(|this, _, window, cx| {
+                                                if this.add_app_open {
+                                                    this.close_add_app_picker();
+                                                } else {
+                                                    this.open_add_app_picker(window, cx);
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .aria_expanded(self.add_app_open),
+                                    )
+                                    .child(render_icon_button(
+                                        "refresh-apps",
+                                        UiIcon::Refresh,
+                                        "Refresh apps",
+                                        "Retry failed audio taps",
+                                        false,
+                                        pal,
+                                        cx.listener(|this, _, _, _| {
+                                            this.engine.send(EngineCommand::RetryFailedTaps);
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .children(add_picker_el)
+                    .children(app_err_el)
+                    .when(is_empty && !self.add_app_open, |list| {
+                        list.child(
+                            div()
+                                .p_4()
+                                .rounded(px(pal.card_radius))
+                                .bg(pal.surface_alt)
+                                .text_xs()
+                                .text_color(pal.muted)
+                                .child("No active audio or pinned apps. Play audio, join a call, or click + to pin an app here."),
+                        )
+                    })
+                    .children(app_rows),
+            )
+    }
+
+    /// The body of the current sub-view, or `None` while its drawer is momentarily missing.
+    fn render_sub_view_body(&self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
+        let app_row = |key: &str| self.snapshot.apps.iter().find(|a| a.info.app_key == key);
+        match &self.active_screen {
+            ActiveScreen::Mixer | ActiveScreen::Settings => None,
+            ActiveScreen::AppEq(key) => {
+                let row = app_row(key)?;
+                let drawer = self.eq_drawer.as_ref()?;
+                Some(self.render_eq_drawer(row, drawer, cx).into_any_element())
+            }
+            ActiveScreen::AppFx(key) => {
+                let row = app_row(key)?;
+                let drawer = self.au_drawer.as_ref()?;
+                Some(self.render_au_drawer(row, drawer, cx).into_any_element())
+            }
+            ActiveScreen::DeviceEq(uid) => {
+                let drawer = self.device_eq_drawer.as_ref()?;
+                let name = self.device_name(Some(uid), "Output");
+                Some(
+                    self.render_device_eq_drawer(&name, drawer, cx)
+                        .into_any_element(),
+                )
+            }
+        }
     }
 }
 
 impl Render for MeowSoundView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.release_held_steps(window, cx);
-        let bg = cx.theme().background;
-        let fg = cx.theme().foreground;
-        let border = cx.theme().border;
-        let secondary = cx.theme().secondary;
-        let pal = Palette::new(cx);
-        let muted_fg = pal.muted;
-
-        let apps = self.visible_apps();
+        let pal = self.palette(cx);
 
         let header = self.render_header(cx).into_any_element();
         let perm_banner = self
@@ -691,110 +1100,34 @@ impl Render for MeowSoundView {
             .permission_suspected_denied
             .then(|| Self::render_permission_banner(cx).into_any_element());
 
-        let body = if self.show_settings {
-            self.render_settings(cx).into_any_element()
-        } else {
-            let sys_section = self.render_system_section(cx).into_any_element();
-            let app_rows: Vec<_> = apps
-                .iter()
-                .map(|row| self.render_app_row(row, cx).into_any_element())
-                .collect();
-            let is_empty = app_rows.is_empty();
-
-            let add_picker_el = self
-                .add_app_open
-                .then(|| self.render_add_app_picker(cx).into_any_element());
-            let app_err_el = self.app_action_error.clone().map(|msg| {
-                div()
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .text_xs()
-                    .text_color(pal.danger_text)
-                    .child(msg)
-                    .into_any_element()
-            });
-
-            v_flex()
-                .id("apps-scroll")
+        let body = match &self.active_screen {
+            ActiveScreen::Mixer => self.render_mixer(&pal, cx).into_any_element(),
+            ActiveScreen::Settings => v_flex()
                 .flex_1()
+                .min_h_0()
+                .child(self.render_settings_tabs(&pal, cx))
+                .child(self.render_settings(self.settings_tab, cx))
+                .into_any_element(),
+            ActiveScreen::AppEq(_) | ActiveScreen::DeviceEq(_) | ActiveScreen::AppFx(_) => v_flex()
+                .id("sub-view-scroll")
+                .flex_1()
+                .min_h_0()
                 .overflow_y_scroll()
-                .child(sys_section)
-                .child(
-                    v_flex()
-                        .px_3()
-                        .py_2()
-                        .gap_2()
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .id("apps-heading")
-                                        .accessible_heading("Applications", 2)
-                                        .text_xs()
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(muted_fg)
-                                        .child("APPLICATIONS"),
-                                )
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(
-                                            Button::new("add-app-btn")
-                                                .xsmall()
-                                                .ghost()
-                                                .label(if self.add_app_open {
-                                                    "Done"
-                                                } else {
-                                                    "+ Add"
-                                                })
-                                                .accessibility_label(if self.add_app_open {
-                                                    "Done adding apps"
-                                                } else {
-                                                    "Add app"
-                                                })
-                                                .aria_expanded(self.add_app_open)
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    if this.add_app_open {
-                                                        this.close_add_app_picker();
-                                                    } else {
-                                                        this.open_add_app_picker(window, cx);
-                                                    }
-                                                    cx.notify();
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("refresh-apps")
-                                                .xsmall()
-                                                .ghost()
-                                                .label("Refresh")
-                                                .on_click(cx.listener(|this, _, _, _| {
-                                                    this.engine
-                                                        .send(EngineCommand::RetryFailedTaps);
-                                                })),
-                                        ),
-                                ),
-                        )
-                        .children(add_picker_el)
-                        .children(app_err_el)
-                        .when(is_empty && !self.add_app_open, |list| {
-                            list.child(
-                                div()
-                                    .p_4()
-                                    .rounded_md()
-                                    .bg(secondary)
-                                    .text_xs()
-                                    .text_color(muted_fg)
-                                    .child("No active audio or pinned apps. Play audio, join a call, or click + Add to pin an app here."),
-                            )
-                        })
-                        .children(app_rows),
-                )
-                .into_any_element()
+                .px_3()
+                .pb_3()
+                .children(self.render_sub_view_body(cx))
+                .into_any_element(),
         };
+        let footer = (self.active_screen == ActiveScreen::Mixer).then(|| {
+            let shown = self.visible_apps().len();
+            let active = self.snapshot.apps.iter().filter(|a| a.is_tapped).count();
+            render_footer(
+                format!("{shown} apps · {active} tapped"),
+                concat!("v", env!("CARGO_PKG_VERSION")),
+                &pal,
+            )
+            .into_any_element()
+        });
 
         v_flex()
             .id("meowsound-root")
@@ -802,11 +1135,11 @@ impl Render for MeowSoundView {
             .aria_label("MeowSound")
             .track_focus(&self.focus_handle)
             .size_full()
-            .bg(bg)
-            .text_color(fg)
+            .bg(pal.bg)
+            .text_color(pal.fg)
             .border_1()
-            .border_color(border)
-            .rounded_lg()
+            .border_color(pal.border)
+            .rounded(px(pal.card_radius))
             .overflow_hidden()
             .capture_key_down(cx.listener(|this, _: &KeyDownEvent, _, _| this.note_input()))
             .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, _| this.note_input()))
@@ -945,12 +1278,15 @@ impl Render for MeowSoundView {
                     if this.pending_confirm.is_some() {
                         this.clear_pending_confirm();
                         cx.notify();
+                    } else if this.open_app_menu.is_some() {
+                        this.open_app_menu = None;
+                        cx.notify();
                     } else if this.add_app_open {
                         this.close_add_app_picker();
                         cx.notify();
                     } else if this.au_drawer.as_ref().is_some_and(|d| d.adding) {
                         if let Some(ref mut d) = this.au_drawer {
-                            d.adding = false;
+                            d.close_adding();
                         }
                         cx.notify();
                     } else if this.saving_preset {
@@ -962,6 +1298,8 @@ impl Render for MeowSoundView {
                     } else if this.group_editor.is_some() {
                         this.group_editor = None;
                         cx.notify();
+                    } else if this.active_screen != ActiveScreen::Mixer {
+                        this.navigate_back(window, cx);
                     } else if !this.pinned {
                         this.set_visible(false, window, cx);
                     }
@@ -970,6 +1308,7 @@ impl Render for MeowSoundView {
             .child(header)
             .children(perm_banner)
             .child(body)
+            .children(footer)
     }
 }
 

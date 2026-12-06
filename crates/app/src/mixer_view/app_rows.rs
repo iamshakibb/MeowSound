@@ -3,15 +3,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Context, Entity, Focusable as _, Image, ImageFormat, InteractiveElement,
-    IntoElement, Orientation, ParentElement as _, Role, SharedString, StatefulInteractiveElement,
-    Styled as _, Subscription, Window, div, img, px,
+    AppContext as _, Context, Div, Entity, Focusable as _, FontWeight, Hsla, Image, ImageFormat,
+    InteractiveElement, IntoElement, Orientation, ParentElement as _, Role, SharedString, Stateful,
+    StatefulInteractiveElement, Styled as _, Subscription, Window, div, img, px, relative,
 };
 use meow_sound_engine::{AppMixerRow, EngineCommand, canonical_app_key};
 
@@ -22,10 +21,14 @@ use crate::macos_tray::{
 
 use super::devices::OpenPicker;
 use super::drag::DragKey;
-use super::theme::{AccessibleControl, Palette};
+use super::theme::{AccessibleControl, UiPalette};
+use super::widgets::{
+    PillTone, UiIcon, render_card, render_icon_button, render_mute_circle,
+    render_themed_slider_wrap,
+};
 use super::{
-    ENGINE_BUSY_MSG, MAX_CACHED_ICONS, MeowSoundView, PIN_REPLY_POLL, PIN_REPLY_TIMEOUT,
-    PendingConfirm, PinFeedback, RUNNING_APPS_REFRESH,
+    ActiveScreen, ENGINE_BUSY_MSG, MAX_CACHED_ICONS, MeowSoundView, PIN_REPLY_POLL,
+    PIN_REPLY_TIMEOUT, PendingConfirm, PinFeedback, RUNNING_APPS_REFRESH,
 };
 
 /// App-row header badges shrink this much faster than the app name, so a
@@ -254,6 +257,9 @@ impl MeowSoundView {
             });
             if !still_mountable {
                 self.cancel_active_drag();
+                // Unmounting the slider drops its Release listener, so retire its
+                // cancellation key so a remounted slider can start a fresh gesture.
+                self.cancelled_drag_key = None;
             }
         }
 
@@ -337,6 +343,7 @@ impl MeowSoundView {
                         .is_some_and(|d| d.app_key == a.info.app_key)
                     || self.open_picker.as_ref()
                         == Some(&OpenPicker::AppOutput(a.info.app_key.clone()))
+                    || self.open_app_menu.as_deref() == Some(a.info.app_key.as_str())
                     || matches!(&self.dragging_slider, Some(DragKey::AppVolume(k)) if *k == a.info.app_key);
                 should_show_app_row(a, show_inactive, self.show_daemons, is_editing)
             })
@@ -344,8 +351,8 @@ impl MeowSoundView {
             .collect()
     }
 
-    fn render_app_icon(&self, row: &AppMixerRow, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+    fn render_app_icon(&self, row: &AppMixerRow, pal: &UiPalette) -> impl IntoElement {
+        const SIZE: f32 = 24.0;
         let cached = row
             .info
             .bundle_path
@@ -355,12 +362,11 @@ impl MeowSoundView {
 
         if let Some(icon) = cached {
             div()
-                .w(px(20.0))
-                .h(px(20.0))
+                .size(px(SIZE))
                 .flex_shrink_0()
-                .rounded_sm()
+                .rounded(px(6.0))
                 .overflow_hidden()
-                .child(img(icon).w(px(20.0)).h(px(20.0)))
+                .child(img(icon).size(px(SIZE)))
                 .into_any_element()
         } else {
             let initial = row
@@ -370,19 +376,18 @@ impl MeowSoundView {
                 .next()
                 .map_or('?', |c| c.to_ascii_uppercase());
             div()
-                .w(px(20.0))
-                .h(px(20.0))
+                .size(px(SIZE))
                 .flex_shrink_0()
-                .rounded_sm()
-                .bg(theme.background)
+                .rounded(px(6.0))
+                .bg(pal.surface_alt)
                 .border_1()
-                .border_color(theme.border)
+                .border_color(pal.border)
                 .flex()
                 .items_center()
                 .justify_center()
                 .text_xs()
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(theme.muted_foreground)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.muted)
                 .child(initial.to_string())
                 .into_any_element()
         }
@@ -393,28 +398,27 @@ impl MeowSoundView {
         row: &AppMixerRow,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let pal = Palette::new(cx);
-        let border = cx.theme().border;
-        let bg = cx.theme().background;
-        let secondary = cx.theme().secondary;
-        let fg = cx.theme().foreground;
-        let muted_fg = pal.muted;
-        let marker_muted = cx.theme().muted_foreground;
-        let warning = cx.theme().warning;
-        let danger = cx.theme().danger;
-        let success = cx.theme().success;
+        let pal = UiPalette::current(cx);
 
         let app_key = row.info.app_key.clone();
         let muted = row.rule.muted;
         let ignored = row.rule.ignored;
-        let pct = (row.rule.volume * 100.0).round();
+        let mixable = !ignored && !row.bypassed_for_call;
+        let slider_pos = self.app_sliders.get(&app_key).map_or_else(
+            || volume_to_slider_pos(row.rule.volume),
+            |e| e.slider.read(cx).value().start(),
+        );
+        let dragging_this =
+            matches!(&self.dragging_slider, Some(DragKey::AppVolume(k)) if *k == app_key);
+        let displayed_volume = if dragging_this {
+            slider_pos_to_volume(slider_pos)
+        } else {
+            row.rule.volume
+        };
+        let pct = (displayed_volume * 100.0).round();
         let is_boosted = pct > 100.5 && !muted;
         let has_fx =
             row.rule.has_active_eq() || row.rule.balance.abs() > 0.01 || row.rule.mono_downmix;
-        let eq_open = self
-            .eq_drawer
-            .as_ref()
-            .is_some_and(|d| d.app_key == app_key);
         let has_denoise = row.rule.has_active_denoise();
         let has_au = row.rule.has_active_au_effects() || has_denoise;
         let au_failed = row.rule.au_effects.iter().enumerate().any(|(idx, slot)| {
@@ -425,10 +429,6 @@ impl MeowSoundView {
                         .get(idx)
                         .is_some_and(|status| status.is_failed()))
         });
-        let au_open = self
-            .au_drawer
-            .as_ref()
-            .is_some_and(|d| d.app_key == app_key);
 
         let route_label = if row.route_fallback {
             "Default (fallback)".to_owned()
@@ -437,7 +437,8 @@ impl MeowSoundView {
         };
 
         let picker_key = OpenPicker::AppOutput(app_key.clone());
-        let picker_el = (self.open_picker.as_ref() == Some(&picker_key)).then(|| {
+        let route_open = self.open_picker.as_ref() == Some(&picker_key);
+        let picker_el = route_open.then(|| {
             let outputs = self.output_devices_for(row.rule.output_uid.as_deref());
             Self::render_device_picker_list(
                 &picker_key,
@@ -448,25 +449,15 @@ impl MeowSoundView {
             )
             .into_any_element()
         });
-        let eq_drawer_el = self
-            .eq_drawer
-            .as_ref()
-            .filter(|d| d.app_key == app_key)
-            .map(|d| self.render_eq_drawer(row, d, cx).into_any_element());
-        let au_drawer_el = self
-            .au_drawer
-            .as_ref()
-            .filter(|d| d.app_key == app_key)
-            .map(|d| self.render_au_drawer(row, d, cx).into_any_element());
 
         let peak = row.vu.mono_peak().clamp(0.0, 1.0);
         let clipping = peak > 0.85;
         let meter_color = if clipping {
-            danger
+            pal.danger
         } else if peak > 0.65 {
-            warning
+            pal.warning
         } else {
-            success
+            pal.success
         };
 
         let launchable_bid = (!row.is_running)
@@ -474,33 +465,34 @@ impl MeowSoundView {
             .flatten()
             .filter(|b| !b.is_empty() && !b.starts_with("exec:"));
         let can_launch = launchable_bid.is_some();
+        let is_offline = row.is_pinned && !row.is_running && can_launch;
 
-        let status_badge: Option<(&'static str, bool)> = if row.failed_open {
-            Some(("FAIL-OPEN", true))
+        let status_badge: Option<&'static str> = if row.failed_open {
+            Some("FAIL-OPEN")
         } else if row.bypassed_for_call {
-            Some(("CALL BYPASS", false))
+            Some("CALL BYPASS")
         } else if ignored {
-            Some(("IGNORED", false))
+            Some("IGNORED")
         } else if row.is_tapped {
-            Some(("MIXING", false))
+            Some("MIXING")
         } else if row.info.is_active_voice_call() {
-            Some(("CALL", false))
+            Some("CALL")
         } else if row.info.is_playing_output {
-            Some(("DIRECT", false))
+            Some("DIRECT")
         } else if row.info.is_capturing_input {
-            Some(("MIC", false))
-        } else if row.is_pinned && !row.is_running && can_launch {
-            Some(("OFFLINE", false))
+            Some("MIC")
+        } else if is_offline {
+            Some("OFFLINE")
         } else if row.is_pinned {
-            Some(("PINNED", false))
+            Some("PINNED")
         } else {
             None
         };
 
-        let denoise_badge = row.denoise_live && !ignored && !row.bypassed_for_call;
+        let denoise_badge = row.denoise_live && mixable;
         // The badges are folded into the name VoiceOver reads ("Zen, mixing, denoise").
         let mut spoken_name = row.info.display_name.clone();
-        if let Some((txt, _)) = status_badge {
+        if let Some(txt) = status_badge {
             spoken_name.push_str(", ");
             spoken_name.extend(txt.chars().map(|c| c.to_ascii_lowercase()));
         }
@@ -508,372 +500,448 @@ impl MeowSoundView {
             spoken_name.push_str(", denoise");
         }
 
+        // Visible pills: the row's state that changes what the user can do, most urgent first.
+        let state_pill: Option<(&'static str, PillTone)> = if row.failed_open {
+            Some(("FAIL-OPEN", PillTone::Warning))
+        } else if row.bypassed_for_call {
+            Some(("CALL BYPASS", PillTone::Neutral))
+        } else if ignored {
+            Some(("IGNORED", PillTone::Neutral))
+        } else if row.is_tapped {
+            Some(("MIXING", PillTone::Accent))
+        } else if row.info.is_active_voice_call() {
+            Some(("CALL", PillTone::Neutral))
+        } else if row.info.is_playing_output {
+            Some(("DIRECT", PillTone::Neutral))
+        } else if row.info.is_capturing_input {
+            Some(("MIC", PillTone::Neutral))
+        } else if is_offline {
+            Some(("OFFLINE", PillTone::Neutral))
+        } else if row.is_pinned {
+            Some(("★ Pinned", PillTone::Neutral))
+        } else {
+            None
+        };
+        let boost_pill = is_boosted && mixable;
+
         let slider_el = self.app_sliders.get(&app_key).map(|e| {
             Slider::new(&e.slider).accessibility_label(format!("{} volume", row.info.display_name))
         });
-        let icon_el = self.render_app_icon(row, cx);
+        let icon_el = self.render_app_icon(row, &pal);
         let is_pinned = row.is_pinned;
         let launch_target = launchable_bid.map(|bid| (bid, row.info.bundle_path.clone()));
-        let pin_key = app_key.clone();
         let app_name = row.info.display_name.clone();
-        let (fx_label, fx_a11y_label, fx_tooltip) = if au_failed {
+        let (fx_label, fx_tone, fx_a11y_label, fx_tooltip) = if au_failed {
             (
                 "FX !",
+                PillTone::Danger,
                 format!("Effects for {app_name} (an effect failed)"),
                 "An Audio Unit effect failed and is bypassed; open for details",
             )
         } else if has_au {
             (
-                "FX ●",
+                "FX",
+                PillTone::Success,
                 format!("Effects for {app_name} (active)"),
                 "Denoise & Audio Unit effects (active)",
-            )
-        } else if au_open {
-            (
-                "FX ▴",
-                format!("Effects for {app_name}"),
-                "Denoise & Audio Unit effects",
             )
         } else {
             (
                 "FX",
+                PillTone::Neutral,
                 format!("Effects for {app_name}"),
                 "Denoise & Audio Unit effects",
             )
         };
-        let pin_name = app_name.clone();
-        let pin_bundle = row.info.bundle_path.clone();
         let reset_pending = matches!(
             &self.pending_confirm,
             Some(PendingConfirm::ResetApp(k)) if *k == app_key
         );
-        let route_open = self.open_picker.as_ref() == Some(&picker_key);
+        let can_reset = row.rule.has_any_customization() || ignored;
+        let menu_open = self.open_app_menu.as_deref() == Some(app_key.as_str());
 
-        v_flex()
-            .id(SharedString::from(format!("app-row-{app_key}")))
-            .px_2p5()
-            .py_1p5()
-            .rounded_md()
-            .border_1()
-            .border_color(border)
-            .bg(secondary)
+        // Header, left: icon, then name + pills over the route selector.
+        let name_line = h_flex()
+            .min_w_0()
+            .overflow_hidden()
+            .items_center()
+            .gap_1p5()
+            .child(
+                div()
+                    .id("app-name")
+                    .accessible_text(spoken_name)
+                    .min_w_0()
+                    .overflow_hidden()
+                    .truncate()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.fg)
+                    .child(row.info.display_name.clone()),
+            )
+            .when_some(state_pill, |el, (txt, tone)| {
+                el.child(row_badge(txt, tone, &pal))
+            })
+            .when(boost_pill, |el| {
+                el.child(row_badge("BOOST", PillTone::Warning, &pal))
+            })
+            .when(denoise_badge, |el| {
+                el.child(row_badge("DENOISE", PillTone::Success, &pal))
+            });
+
+        let route_line = mixable.then(|| {
+            let k_route = picker_key.clone();
+            let hover_fg = pal.fg;
+            h_flex()
+                .id(SharedString::from(format!("route-app-{app_key}")))
+                .accessible_control(
+                    Role::Button,
+                    format!("{app_name} route: {route_label}"),
+                    pal.ring,
+                )
+                .aria_expanded(route_open)
+                .text_tooltip("Choose output device")
+                .max_w_full()
+                .min_w_0()
+                .items_center()
+                .gap_0p5()
+                .rounded_sm()
+                .cursor_pointer()
+                .text_xs()
+                .text_color(if route_open { pal.fg } else { pal.muted })
+                .hover(move |s| s.text_color(hover_fg))
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .truncate()
+                        .child(truncate_label(&route_label, 40)),
+                )
+                .child("▾")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_picker(k_route.clone(), cx);
+                }))
+        });
+
+        let actions = h_flex()
+            .items_center()
             .gap_1()
+            .flex_shrink_0()
+            .when(mixable, |el| {
+                let k_eq = app_key.clone();
+                let k_au = app_key.clone();
+                el.child(
+                    action_pill(
+                        SharedString::from(format!("eq-app-{app_key}")),
+                        "EQ",
+                        if has_fx {
+                            PillTone::Accent
+                        } else {
+                            PillTone::Neutral
+                        },
+                        &pal,
+                    )
+                    .accessible_control(
+                        Role::Button,
+                        if has_fx {
+                            format!("EQ and balance for {app_name} (active)")
+                        } else {
+                            format!("EQ and balance for {app_name}")
+                        },
+                        pal.ring,
+                    )
+                    .text_tooltip(if has_fx {
+                        "EQ & balance (customized)"
+                    } else {
+                        "EQ & balance"
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.navigate_to(ActiveScreen::AppEq(k_eq.clone()), window, cx);
+                    })),
+                )
+                .child(
+                    action_pill(
+                        SharedString::from(format!("au-app-{app_key}")),
+                        fx_label,
+                        fx_tone,
+                        &pal,
+                    )
+                    .accessible_control(Role::Button, fx_a11y_label, pal.ring)
+                    .text_tooltip(fx_tooltip)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.navigate_to(ActiveScreen::AppFx(k_au.clone()), window, cx);
+                    })),
+                )
+            })
+            .child({
+                let k_menu = app_key.clone();
+                render_icon_button(
+                    SharedString::from(format!("more-app-{app_key}")),
+                    UiIcon::More,
+                    format!("More actions for {app_name}"),
+                    "More actions",
+                    menu_open,
+                    &pal,
+                    cx.listener(move |this, _, _, cx| {
+                        let closing = this.open_app_menu.as_deref() == Some(k_menu.as_str());
+                        if closing {
+                            if matches!(
+                                &this.pending_confirm,
+                                Some(PendingConfirm::ResetApp(k)) if *k == k_menu
+                            ) {
+                                this.clear_pending_confirm();
+                            }
+                            this.open_app_menu = None;
+                        } else {
+                            this.open_app_menu = Some(k_menu.clone());
+                        }
+                        cx.notify();
+                    }),
+                )
+                .aria_expanded(menu_open)
+            });
+
+        let header = h_flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
             .child(
                 h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
                     .items_center()
-                    .justify_between()
-                    .gap_1()
+                    .gap_2()
+                    .child(icon_el)
                     .child(
-                        h_flex()
+                        v_flex()
                             .flex_1()
-                            .items_center()
-                            .gap_1p5()
                             .min_w_0()
                             .overflow_hidden()
-                            .child(icon_el)
-                            .child(
-                                div()
-                                    .id("app-name")
-                                    .accessible_text(spoken_name)
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .truncate()
-                                    .text_xs()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(fg)
-                                    .child(row.info.display_name.clone()),
-                            )
-                            .when_some(status_badge, |el, (txt, is_warn)| {
-                                el.child(
-                                    div()
-                                        .px_1()
-                                        .rounded_sm()
-                                        .min_w_0()
-                                        .flex_shrink(BADGE_SHRINK)
-                                        .overflow_hidden()
-                                        .truncate()
-                                        .bg(if is_warn { warning } else { bg })
-                                        .text_xs()
-                                        .text_color(if is_warn { pal.on_status } else { muted_fg })
-                                        .child(txt),
-                                )
-                            })
-                            .when(denoise_badge, |el| {
-                                el.child(
-                                    div()
-                                        .px_1()
-                                        .rounded_sm()
-                                        .min_w_0()
-                                        .flex_shrink(BADGE_SHRINK)
-                                        .overflow_hidden()
-                                        .truncate()
-                                        .bg(success)
-                                        .text_xs()
-                                        .text_color(pal.on_status)
-                                        .child("DENOISE"),
-                                )
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
                             .gap_0p5()
-                            .flex_shrink_0()
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("star-app-{app_key}")))
-                                    .accessible_toggle(
-                                        Role::Button,
-                                        format!("Pin {app_name} to favorites"),
-                                        is_pinned,
-                                        pal.ring,
-                                    )
-                                    .text_tooltip(if is_pinned {
-                                        "Unpin from favorites"
-                                    } else {
-                                        "Pin to favorites"
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .min_w(px(24.0))
-                                    .h(px(24.0))
-                                    .my(px(-2.0))
-                                    .rounded_sm()
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .text_color(if is_pinned { pal.warning_text } else { muted_fg })
-                                    .child(if is_pinned { "★" } else { "☆" })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if is_pinned {
-                                            this.request_unpin(
-                                                pin_key.clone(),
-                                                PinFeedback::AppRow,
-                                                cx,
-                                            );
-                                        } else {
-                                            this.request_pin(
-                                                pin_key.clone(),
-                                                pin_name.clone(),
-                                                pin_bundle.clone(),
-                                                None,
-                                                PinFeedback::AppRow,
-                                                cx,
-                                            );
-                                        }
-                                    })),
-                            )
-                            .when_some(launch_target, |el, (bid, bpath)| {
-                                el.child(
-                                    Button::new(SharedString::from(format!("start-app-{app_key}")))
-                                        .xsmall()
-                                        .ghost()
-                                        .label("Start")
-                                        .accessibility_label(format!("Start {app_name}"))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.app_action_error = None;
-                                            let bid_bg = bid.clone();
-                                            let path_bg = bpath.clone();
-                                            cx.spawn(async move |this, cx| {
-                                                let res = cx
-                                                    .background_executor()
-                                                    .spawn(async move {
-                                                        launch_app_bundle(
-                                                            &bid_bg,
-                                                            path_bg.as_deref(),
-                                                        )
-                                                    })
-                                                    .await;
-                                                let _ = this.update(cx, |view, cx| {
-                                                    if let Err(msg) = res {
-                                                        view.app_action_error = Some(msg);
-                                                        cx.notify();
-                                                    }
-                                                });
-                                            })
-                                            .detach();
-                                        })),
-                                )
-                            })
-                            .when(!ignored && !row.bypassed_for_call, |el| {
-                                let k_eq = app_key.clone();
-                                let k_au = app_key.clone();
-                                el.child(
-                                    Button::new(SharedString::from(format!("eq-app-{app_key}")))
-                                        .xsmall()
-                                        .ghost()
-                                        .label(if has_fx {
-                                            "EQ ●"
-                                        } else if eq_open {
-                                            "EQ ▴"
-                                        } else {
-                                            "EQ"
-                                        })
-                                        .accessibility_label(if has_fx {
-                                            format!("EQ and balance for {app_name} (active)")
-                                        } else {
-                                            format!("EQ and balance for {app_name}")
-                                        })
-                                        .tooltip(if has_fx {
-                                            "EQ & balance (customized)"
-                                        } else {
-                                            "EQ & balance"
-                                        })
-                                        .aria_expanded(eq_open)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_eq_drawer(&k_eq, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!("au-app-{app_key}")))
-                                        .xsmall()
-                                        .ghost()
-                                        .label(fx_label)
-                                        .accessibility_label(fx_a11y_label)
-                                        .tooltip(fx_tooltip)
-                                        .aria_expanded(au_open)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_au_drawer(&k_au, cx);
-                                        })),
-                                )
-                            })
-                            .when(row.rule.has_any_customization() || ignored, |el| {
-                                let k = app_key.clone();
-                                el.child(
-                                    Button::new(SharedString::from(format!("reset-app-{app_key}")))
-                                        .xsmall()
-                                        .when(reset_pending, ButtonVariants::danger)
-                                        .when(!reset_pending, ButtonVariants::ghost)
-                                        .label(if reset_pending { "Confirm" } else { "Reset" })
-                                        .accessibility_label(if reset_pending {
-                                            format!("Confirm reset {app_name}")
-                                        } else {
-                                            format!("Reset {app_name}")
-                                        })
-                                        .tooltip(if reset_pending {
-                                            "Click again to reset volume, EQ & effects"
-                                        } else {
-                                            "Reset volume, EQ & effects"
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if !this.arm_or_confirm(
-                                                PendingConfirm::ResetApp(k.clone()),
-                                                cx,
-                                            ) {
-                                                return;
-                                            }
-                                            this.cancel_active_drag();
-                                            this.engine.send(EngineCommand::ResetApp {
-                                                app_key: k.clone(),
-                                            });
-                                        })),
-                                )
-                            })
-                            .child({
-                                let k = app_key.clone();
-                                Button::new(SharedString::from(format!("ignore-app-{app_key}")))
-                                    .xsmall()
-                                    .ghost()
-                                    .label(if ignored { "Unignore" } else { "Ignore" })
-                                    .accessibility_label(if ignored {
-                                        format!("Unignore {app_name}")
-                                    } else {
-                                        format!("Ignore {app_name}")
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, _| {
-                                        this.engine.send(EngineCommand::SetAppIgnored {
-                                            app_key: k.clone(),
-                                            ignored: !ignored,
-                                        });
-                                    }))
-                            }),
+                            .child(name_line)
+                            .children(route_line),
                     ),
             )
-            // Slider + Mute + Boost percentage
-            .when(!ignored && !row.bypassed_for_call, |el| {
+            .child(actions);
+
+        let menu_el = menu_open.then(|| {
+            let pin_key = app_key.clone();
+            let pin_name = app_name.clone();
+            let pin_bundle = row.info.bundle_path.clone();
+            let k_ignore = app_key.clone();
+            v_flex()
+                .id("app-menu")
+                .role(Role::Menu)
+                .aria_label(format!("{app_name} actions"))
+                .p_1()
+                .gap_0p5()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(pal.border)
+                .bg(pal.surface_alt)
+                .child(
+                    menu_item(
+                        SharedString::from(format!("star-app-{app_key}")),
+                        if is_pinned { "★ Unpin" } else { "☆ Pin" },
+                        false,
+                        &pal,
+                    )
+                    .accessible_toggle(
+                        Role::MenuItemCheckBox,
+                        format!("Pin {app_name} to favorites"),
+                        is_pinned,
+                        pal.ring,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_app_menu = None;
+                        if is_pinned {
+                            this.request_unpin(pin_key.clone(), PinFeedback::AppRow, cx);
+                        } else {
+                            this.request_pin(
+                                pin_key.clone(),
+                                pin_name.clone(),
+                                pin_bundle.clone(),
+                                None,
+                                PinFeedback::AppRow,
+                                cx,
+                            );
+                        }
+                    })),
+                )
+                .when_some(launch_target, |el, (bid, bpath)| {
+                    el.child(
+                        menu_item(
+                            SharedString::from(format!("start-app-{app_key}")),
+                            "Start",
+                            false,
+                            &pal,
+                        )
+                        .accessible_control(Role::MenuItem, format!("Start {app_name}"), pal.ring)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_app_menu = None;
+                            this.app_action_error = None;
+                            let bid_bg = bid.clone();
+                            let path_bg = bpath.clone();
+                            cx.spawn(async move |this, cx| {
+                                let res =
+                                    cx.background_executor()
+                                        .spawn(async move {
+                                            launch_app_bundle(&bid_bg, path_bg.as_deref())
+                                        })
+                                        .await;
+                                let _ = this.update(cx, |view, cx| {
+                                    if let Err(msg) = res {
+                                        view.app_action_error = Some(msg);
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
+                            cx.notify();
+                        })),
+                    )
+                })
+                .when(can_reset, |el| {
+                    let k = app_key.clone();
+                    el.child(
+                        menu_item(
+                            SharedString::from(format!("reset-app-{app_key}")),
+                            if reset_pending {
+                                "Confirm reset"
+                            } else {
+                                "Reset"
+                            },
+                            reset_pending,
+                            &pal,
+                        )
+                        .accessible_control(
+                            Role::MenuItem,
+                            if reset_pending {
+                                format!("Confirm reset {app_name}")
+                            } else {
+                                format!("Reset {app_name}")
+                            },
+                            pal.ring,
+                        )
+                        .text_tooltip(if reset_pending {
+                            "Click again to reset volume, EQ & effects"
+                        } else {
+                            "Reset volume, EQ & effects"
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.arm_or_confirm(PendingConfirm::ResetApp(k.clone()), cx) {
+                                return;
+                            }
+                            this.open_app_menu = None;
+                            this.cancel_active_drag();
+                            this.engine
+                                .send(EngineCommand::ResetApp { app_key: k.clone() });
+                            cx.notify();
+                        })),
+                    )
+                })
+                .child(
+                    menu_item(
+                        SharedString::from(format!("ignore-app-{app_key}")),
+                        if ignored { "Unignore" } else { "Ignore" },
+                        false,
+                        &pal,
+                    )
+                    .accessible_control(
+                        Role::MenuItem,
+                        if ignored {
+                            format!("Unignore {app_name}")
+                        } else {
+                            format!("Ignore {app_name}")
+                        },
+                        pal.ring,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_app_menu = None;
+                        this.engine.send(EngineCommand::SetAppIgnored {
+                            app_key: k_ignore.clone(),
+                            ignored: !ignored,
+                        });
+                        cx.notify();
+                    })),
+                )
+        });
+
+        render_card(&pal)
+            .id(SharedString::from(format!("app-row-{app_key}")))
+            .px_3()
+            .py_2()
+            .gap_1p5()
+            .child(header)
+            .children(picker_el)
+            .children(menu_el)
+            // Mute + split-scale slider (100% unity at the centre) + percentage.
+            .when(mixable, |el| {
                 let k_mute = app_key.clone();
-                let k_route = picker_key.clone();
+                // The thumb hides the unity tick when it sits on it.
+                let show_unity_tick = (slider_pos - 100.0).abs() >= 3.0;
+                let tick_color = if is_boosted {
+                    pal.warning
+                } else {
+                    pal.muted.opacity(0.6)
+                };
                 el.child(
                     h_flex()
                         .items_center()
                         .gap_2()
+                        .child(render_mute_circle(
+                            SharedString::from(format!("mute-app-{app_key}")),
+                            muted,
+                            false,
+                            format!("Mute {app_name}"),
+                            &pal,
+                            cx.listener(move |this, _, _, _| {
+                                this.engine.send(EngineCommand::SetAppMute {
+                                    app_key: k_mute.clone(),
+                                    muted: !muted,
+                                });
+                            }),
+                        ))
                         .child(
-                            Button::new(SharedString::from(format!("mute-app-{app_key}")))
-                                .xsmall()
-                                .ghost()
-                                .label(if muted { "Muted" } else { "Mute" })
-                                .accessibility_label(format!("Mute {app_name}"))
-                                .toggled(muted)
-                                .on_click(cx.listener(move |this, _, _, _| {
-                                    this.engine.send(EngineCommand::SetAppMute {
-                                        app_key: k_mute.clone(),
-                                        muted: !muted,
-                                    });
-                                })),
-                        )
-                        .child({
-                            let boost_fill_frac =
-                                ((volume_to_slider_pos(row.rule.volume) - 100.0).max(0.0)) / 200.0;
                             div()
                                 .relative()
                                 .flex_1()
-                                // Unfilled right-half boost-zone track tint (aligned to
-                                // gpui-component Slider's 24 px track, 6 px centered bar y=9..15).
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .left(gpui_kit::relative(0.5))
-                                        .right_0()
-                                        .top(px(9.0))
-                                        .h(px(6.0))
-                                        .rounded_r_full()
-                                        .bg(warning.opacity(0.18)),
-                                )
-                                // Crisp center 100% unity marker rendered behind the thumb so it
-                                // never slices through the thumb at 100% yet stays visible off-unity.
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .left(gpui_kit::relative(0.5))
-                                        .top(px(5.0))
-                                        .w(px(1.5))
-                                        .h(px(14.0))
-                                        .rounded_full()
-                                        .bg(if is_boosted {
-                                            warning.opacity(0.90)
-                                        } else {
-                                            marker_muted.opacity(0.55)
-                                        }),
-                                )
-                                .children(slider_el)
-                                // Active amber fill overlay from 100% center up to the left edge
-                                // of the thumb (non-interactive div; pointer events pass through).
-                                .when(is_boosted && boost_fill_frac > 0.0, |el| {
+                                .min_w_0()
+                                .when_some(slider_el, |el, slider| {
+                                    el.child(render_themed_slider_wrap(
+                                        slider,
+                                        slider_pos / 2.0,
+                                        is_boosted,
+                                        &pal,
+                                    ))
+                                })
+                                .when(show_unity_tick, |el| {
                                     el.child(
                                         div()
                                             .absolute()
-                                            .left(gpui_kit::relative(0.5))
-                                            .w(gpui_kit::relative(boost_fill_frac))
-                                            .top(px(9.0))
-                                            .h(px(6.0))
-                                            .pr(px(8.0))
-                                            .child(
-                                                div()
-                                                    .size_full()
-                                                    .rounded_r_full()
-                                                    .bg(warning.opacity(0.70)),
-                                            ),
+                                            .left(relative(0.5))
+                                            .ml(px(-0.75))
+                                            .top(px(5.0))
+                                            .bottom(px(5.0))
+                                            .w(px(1.5))
+                                            .rounded_full()
+                                            .bg(tick_color),
                                     )
-                                })
-                        })
+                                }),
+                        )
                         .child(
                             div()
                                 .id("volume-readout")
                                 .spoken_text(format!("{pct:.0}%"))
-                                .w(px(42.0))
+                                .w(px(40.0))
+                                .flex_shrink_0()
                                 .text_right()
                                 .text_xs()
-                                .text_color(if is_boosted { pal.warning_text } else { muted_fg }),
+                                .text_color(if is_boosted {
+                                    pal.warning_text
+                                } else {
+                                    pal.muted
+                                }),
                         ),
                 )
                 .when(row.is_tapped, |el| {
@@ -888,17 +956,18 @@ impl MeowSoundView {
                             .aria_numeric_value(f64::from((peak * 100.0).round()))
                             .when(clipping, |m| m.aria_value("Clipping"))
                             .items_center()
-                            .gap_1()
+                            .gap_1p5()
                             .child(
                                 div()
                                     .flex_1()
                                     .h(px(3.0))
                                     .rounded_full()
-                                    .bg(bg)
+                                    .overflow_hidden()
+                                    .bg(pal.track)
                                     .child(
                                         div()
                                             .h_full()
-                                            .w(gpui_kit::relative(peak))
+                                            .w(relative(peak))
                                             .rounded_full()
                                             .bg(meter_color),
                                     ),
@@ -906,48 +975,21 @@ impl MeowSoundView {
                             .child(
                                 div()
                                     .w(px(24.0))
+                                    .flex_shrink_0()
                                     .text_right()
                                     .text_size(px(9.0))
                                     .line_height(px(10.0))
-                                    .font_weight(gpui_kit::FontWeight::BOLD)
+                                    .font_weight(FontWeight::BOLD)
                                     .text_color(pal.danger_text)
                                     .when(clipping, |d| d.child("CLIP")),
                             ),
                     )
                 })
-                .child(
-                    h_flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_xs().text_color(muted_fg).child("Route"))
-                        .child(
-                            Button::new(SharedString::from(format!("route-app-{app_key}")))
-                                .xsmall()
-                                .ghost()
-                                .label(format!("{route_label} ▾"))
-                                .accessibility_label(format!("{app_name} route: {route_label}"))
-                                .aria_expanded(route_open)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.toggle_picker(k_route.clone(), cx);
-                                })),
-                        ),
-                )
-                .children(picker_el)
-                .children(eq_drawer_el)
-                .children(au_drawer_el)
             })
     }
 
     pub(super) fn render_add_app_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let pal = Palette::new(cx);
-        let theme = cx.theme();
-        let border = theme.border;
-        let bg = theme.background;
-        let secondary = theme.secondary;
-        let fg = theme.foreground;
-        let muted = pal.muted;
-        let warning = pal.warning_text;
-        let danger = pal.danger_text;
+        let pal = UiPalette::current(cx);
 
         let query = self.add_app_search.read(cx).value().trim().to_lowercase();
         let matches: Vec<InstalledAppInfo> = self
@@ -969,25 +1011,28 @@ impl MeowSoundView {
         let is_loading = self.add_app_loading;
         let err_msg = self.add_app_error.clone();
 
-        v_flex()
+        render_card(&pal)
             .p_2()
-            .rounded_md()
-            .border_1()
-            .border_color(border)
-            .bg(bg)
             .gap_1p5()
             .child(Input::new(&self.add_app_search).xsmall())
             .when_some(err_msg, |el, msg| {
-                el.child(div().text_xs().text_color(danger).child(msg))
+                el.child(
+                    div()
+                        .px_1()
+                        .text_xs()
+                        .text_color(pal.danger_text)
+                        .child(msg),
+                )
             })
             .child(
                 v_flex()
                     .id("add-app-list")
-                    .max_h(px(164.0))
+                    .flex_shrink_0()
+                    .max_h(px(176.0))
                     .overflow_y_scroll()
                     .gap_0p5()
                     .when(matches.is_empty(), |el| {
-                        el.child(div().py_2().px_1().text_xs().text_color(muted).child(
+                        el.child(div().py_2().px_1().text_xs().text_color(pal.muted).child(
                             if is_loading {
                                 "Scanning installed applications…"
                             } else {
@@ -1006,21 +1051,23 @@ impl MeowSoundView {
                         let start_name = app.display_name.clone();
                         let start_path = app.bundle_path.clone();
                         let is_running = app.is_running;
+                        let hover_bg = pal.surface_alt;
 
                         h_flex()
                             .id(SharedString::from(format!("add-row-{app_key}")))
                             .items_center()
                             .justify_between()
-                            .px_1p5()
-                            .py_1()
-                            .rounded_sm()
-                            .bg(secondary)
                             .gap_1()
+                            .px_2()
+                            .py_1()
+                            .min_h(px(30.0))
+                            .rounded(px(6.0))
+                            .hover(move |s| s.bg(hover_bg))
                             .child(
                                 h_flex()
                                     .flex_1()
                                     .items_center()
-                                    .gap_1()
+                                    .gap_1p5()
                                     .min_w_0()
                                     .overflow_hidden()
                                     .child(
@@ -1029,16 +1076,24 @@ impl MeowSoundView {
                                             .overflow_hidden()
                                             .truncate()
                                             .text_xs()
-                                            .text_color(fg)
+                                            .text_color(pal.fg)
                                             .child(app.display_name),
                                     )
                                     .when(is_running, |el| {
                                         el.child(
-                                            div()
+                                            h_flex()
                                                 .flex_shrink_0()
-                                                .text_xs()
-                                                .text_color(muted)
-                                                .child("(Running)"),
+                                                .items_center()
+                                                .gap_1()
+                                                .text_size(px(10.5))
+                                                .text_color(pal.muted)
+                                                .child(
+                                                    div()
+                                                        .size(px(6.0))
+                                                        .rounded_full()
+                                                        .bg(pal.success),
+                                                )
+                                                .child("Running"),
                                         )
                                     }),
                             )
@@ -1048,17 +1103,20 @@ impl MeowSoundView {
                                     .gap_1()
                                     .flex_shrink_0()
                                     .when(!is_running, |el| {
-                                        let btn_id =
-                                            SharedString::from(format!("add-start-{app_key}"));
                                         el.child(
-                                            Button::new(btn_id)
-                                                .xsmall()
-                                                .ghost()
-                                                .label("Start")
-                                                .accessibility_label(format!(
-                                                    "Pin and start {a11y_name}"
-                                                ))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                            text_chip(
+                                                SharedString::from(format!("add-start-{app_key}")),
+                                                "Start",
+                                                pal.fg,
+                                                &pal,
+                                            )
+                                            .accessible_control(
+                                                Role::Button,
+                                                format!("Pin and start {a11y_name}"),
+                                                pal.ring,
+                                            )
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
                                                     this.request_pin(
                                                         start_key.clone(),
                                                         start_name.clone(),
@@ -1070,34 +1128,37 @@ impl MeowSoundView {
                                                         PinFeedback::AddPicker,
                                                         cx,
                                                     );
-                                                })),
+                                                }),
+                                            ),
                                         )
                                     })
                                     .child(
-                                        div()
-                                            .id(SharedString::from(format!("add-pin-{app_key}")))
-                                            .accessible_toggle(
-                                                Role::Button,
-                                                format!("Pin {a11y_name} to favorites"),
-                                                already_pinned,
-                                                pal.ring,
-                                            )
-                                            .flex()
-                                            .items_center()
-                                            .min_h(px(24.0))
-                                            .my(px(-4.0))
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .rounded_sm()
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .text_color(if already_pinned { warning } else { fg })
-                                            .child(if already_pinned {
+                                        text_chip(
+                                            SharedString::from(format!("add-pin-{app_key}")),
+                                            if already_pinned {
                                                 "★ Pinned"
                                             } else {
                                                 "☆ Pin"
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                            },
+                                            if already_pinned {
+                                                pal.accent_text
+                                            } else {
+                                                pal.fg
+                                            },
+                                            &pal,
+                                        )
+                                        .when(already_pinned, |el| {
+                                            el.bg(pal.accent_soft)
+                                                .border_color(gpui_kit::transparent_black())
+                                        })
+                                        .accessible_toggle(
+                                            Role::Button,
+                                            format!("Pin {a11y_name} to favorites"),
+                                            already_pinned,
+                                            pal.ring,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
                                                 if already_pinned {
                                                     this.request_unpin(
                                                         pin_key.clone(),
@@ -1114,7 +1175,8 @@ impl MeowSoundView {
                                                         cx,
                                                     );
                                                 }
-                                            })),
+                                            }),
+                                        ),
                                     ),
                             )
                     }))
@@ -1124,12 +1186,114 @@ impl MeowSoundView {
                                 .py_1()
                                 .px_1()
                                 .text_xs()
-                                .text_color(muted)
+                                .text_color(pal.muted)
                                 .child("Scanning installed applications…"),
                         )
                     }),
             )
     }
+}
+
+/// `(background, text)` for a pill of `tone`; each text colour keeps AA on its background.
+fn tone_colors(tone: PillTone, pal: &UiPalette) -> (Hsla, Hsla) {
+    match tone {
+        PillTone::Neutral => (pal.surface_alt, pal.muted),
+        PillTone::Accent => (pal.accent_soft, pal.accent_text),
+        PillTone::Warning => (pal.warning_soft, pal.warning_text),
+        PillTone::Success => (pal.success_soft, pal.success_text),
+        PillTone::Danger => (pal.danger_soft, pal.danger_text),
+    }
+}
+
+/// Compact status pill beside an app name. VoiceOver hears it folded into the name, so it is
+/// not exposed on its own; it shrinks (and truncates) before the name does.
+fn row_badge(text: &'static str, tone: PillTone, pal: &UiPalette) -> Div {
+    let (bg, fg) = tone_colors(tone, pal);
+    div()
+        .min_w_0()
+        .flex_shrink(BADGE_SHRINK)
+        .overflow_hidden()
+        .truncate()
+        .px_1p5()
+        .py(px(1.0))
+        .rounded_full()
+        .bg(bg)
+        .text_size(px(10.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(fg)
+        .child(text)
+}
+
+/// Clickable compact pill (the app row's `EQ` / `FX`). Callers add the accessible role and
+/// click handler.
+fn action_pill(
+    id: SharedString,
+    text: &'static str,
+    tone: PillTone,
+    pal: &UiPalette,
+) -> Stateful<Div> {
+    let (bg, fg) = tone_colors(tone, pal);
+    let hover_border = pal.border;
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .h(px(22.0))
+        .flex()
+        .items_center()
+        .px_2()
+        .rounded_full()
+        .border_1()
+        .border_color(gpui_kit::transparent_black())
+        .bg(bg)
+        .cursor_pointer()
+        .hover(move |s| s.border_color(hover_border))
+        .text_size(px(11.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(fg)
+        .child(text)
+}
+
+/// One row of an app's `⋯` overflow menu; `danger` paints it as an armed destructive action.
+fn menu_item(id: SharedString, text: &'static str, danger: bool, pal: &UiPalette) -> Stateful<Div> {
+    let hover_bg = pal.surface;
+    h_flex()
+        .id(id)
+        .items_center()
+        .min_h(px(26.0))
+        .px_2()
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .text_xs()
+        .when(danger, |el| {
+            el.bg(pal.danger_soft)
+                .text_color(pal.danger_text)
+                .font_weight(FontWeight::SEMIBOLD)
+        })
+        .when(!danger, |el| {
+            el.text_color(pal.fg).hover(move |s| s.bg(hover_bg))
+        })
+        .child(text)
+}
+
+/// Small outlined text button for the add-app picker. Callers add the accessible role and
+/// click handler.
+fn text_chip(id: SharedString, text: &'static str, fg: Hsla, pal: &UiPalette) -> Stateful<Div> {
+    let hover_bg = pal.surface_alt;
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .h(px(22.0))
+        .flex()
+        .items_center()
+        .px_2()
+        .rounded_full()
+        .border_1()
+        .border_color(pal.border)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .text_size(px(11.0))
+        .text_color(fg)
+        .child(text)
 }
 
 /// Determines whether an `AppMixerRow` should appear in the `APPLICATIONS` list.

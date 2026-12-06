@@ -940,6 +940,11 @@ impl<H: AudioHal> EngineRunner<H> {
                 self.save_config_now();
                 self.publish_snapshot();
             }
+            EngineCommand::SetUiTheme(ui_theme) => {
+                self.config.ui_theme = ui_theme;
+                self.save_config_now();
+                self.publish_snapshot();
+            }
             EngineCommand::SetGlobalHotkeysEnabled(enabled) => {
                 self.config.global_hotkeys_enabled = enabled;
                 self.save_config_now();

@@ -13,7 +13,7 @@ use super::persistence::ConfigOwnership;
 use super::tests::{au_id, au_slot, engine_scratch_dir, fake_app};
 use super::{EngineCommand, EngineRunner, MixerSnapshot};
 use crate::command_queue::{CommandQueue, QueuedCommand};
-use crate::config::{MeowSoundConfig, OutputGroupConfig};
+use crate::config::{MeowSoundConfig, OutputGroupConfig, UiTheme};
 
 const PLAYER: &str = "com.example.player";
 const OTHER: &str = "com.example.other";
@@ -276,6 +276,23 @@ fn quarantined_au_slots_are_never_inspected_or_instantiated() {
             .any(|c| matches!(c, Call::PrebuildAu(ids) if ids.contains(&2))),
         "{calls:#?}"
     );
+}
+
+#[test]
+fn set_ui_theme_publishes_and_persists_the_choice() {
+    let hal = two_output_hal();
+    let mut runner = runner(&hal, "worker-ui-theme", MeowSoundConfig::default());
+    let before = runner.snapshot.read().unwrap().revision;
+
+    runner.handle_command(EngineCommand::SetUiTheme(UiTheme::SoftMinimal));
+
+    {
+        let snapshot = runner.snapshot.read().unwrap();
+        assert_eq!(snapshot.config.ui_theme, UiTheme::SoftMinimal);
+        assert!(snapshot.revision > before);
+    }
+    let saved = MeowSoundConfig::load_from(&runner.config_path);
+    assert_eq!(saved.ui_theme, UiTheme::SoftMinimal);
 }
 
 /// Built-in speakers plus two Bluetooth headsets grouped as `g1`, with `g1` saved as the

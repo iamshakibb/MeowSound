@@ -1,18 +1,19 @@
 use std::collections::HashSet;
 
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::input::Input;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Context, InteractiveElement, IntoElement, ParentElement as _, Role, SharedString,
-    StatefulInteractiveElement, Styled as _, div,
+    StatefulInteractiveElement, Styled as _, div, px,
 };
 use meow_sound_engine::config::MAX_OUTPUT_GROUPS;
 use meow_sound_engine::{EngineCommand, OutputGroupConfig, OutputGroupStatus};
 use meow_sound_hal::AudioDeviceInfo;
 
-use super::theme::{AccessibleControl, Palette};
+use super::theme::{AccessibleControl, UiPalette};
+use super::widgets::{PillTone, UiIcon, render_card, render_status_pill};
 use super::{ENGINE_BUSY_MSG, MeowSoundView, PendingConfirm};
 
 pub(super) struct GroupEditorState {
@@ -43,14 +44,12 @@ impl MeowSoundView {
         group: &OutputGroupStatus,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let pal = Palette::new(cx);
-        let theme = cx.theme();
-        let border = theme.border;
-        let secondary = theme.secondary;
-        let bg = theme.background;
-        let fg = theme.foreground;
-        let muted = pal.muted;
-        let warning = theme.warning;
+        let pal = UiPalette::current(cx);
+        let confirm_variant = ButtonCustomVariant::new(cx)
+            .color(pal.danger_soft)
+            .foreground(pal.danger_text)
+            .hover(pal.danger_soft)
+            .active(pal.danger_soft);
         let delete_pending = matches!(
             &self.pending_confirm,
             Some(PendingConfirm::DeleteGroup(id)) if *id == group.id
@@ -69,54 +68,27 @@ impl MeowSoundView {
         let edit_group = group.clone();
         let del_id = group.id.clone();
 
-        v_flex()
+        render_card(&pal)
             .id(SharedString::from(format!("og-row-{}", group.id)))
-            .p_2()
-            .rounded_md()
-            .border_1()
-            .border_color(border)
-            .bg(secondary)
-            .gap_1()
+            .flex_shrink_0()
+            .px_3()
+            .py_2()
+            .gap_1p5()
+            .when(delete_pending, |el| el.border_color(pal.danger))
             .child(
                 h_flex()
                     .items_center()
                     .justify_between()
-                    .gap_1()
+                    .gap_2()
                     .child(
-                        h_flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(fg)
-                                    .child(group.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .px_1()
-                                    .rounded_sm()
-                                    .bg(if group.is_active { bg } else { warning })
-                                    .text_xs()
-                                    .text_color(if group.is_active {
-                                        muted
-                                    } else {
-                                        pal.on_status
-                                    })
-                                    .child(status_txt),
-                            )
-                            .when(has_hfp, |el| {
-                                el.child(
-                                    div()
-                                        .px_1()
-                                        .rounded_sm()
-                                        .bg(warning)
-                                        .text_xs()
-                                        .text_color(pal.on_status)
-                                        .child("BT 16kHz"),
-                                )
-                            }),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(pal.fg)
+                            .child(group.name.clone()),
                     )
                     .child(
                         h_flex()
@@ -145,7 +117,7 @@ impl MeowSoundView {
                             .child(
                                 Button::new(SharedString::from(format!("og-del-{}", group.id)))
                                     .xsmall()
-                                    .when(delete_pending, ButtonVariants::danger)
+                                    .when(delete_pending, |b| b.custom(confirm_variant))
                                     .when(!delete_pending, ButtonVariants::ghost)
                                     .label(if delete_pending { "Confirm" } else { "Delete" })
                                     .accessibility_label(if delete_pending {
@@ -167,6 +139,23 @@ impl MeowSoundView {
                             ),
                     ),
             )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(render_status_pill(
+                        status_txt,
+                        if group.is_active {
+                            PillTone::Success
+                        } else {
+                            PillTone::Warning
+                        },
+                        &pal,
+                    ))
+                    .when(has_hfp, |el| {
+                        el.child(render_status_pill("BT 16kHz", PillTone::Warning, &pal))
+                    }),
+            )
             .when(has_hfp, |el| {
                 el.child(div().text_xs().text_color(pal.warning_text).child(format!(
                     "Bluetooth HFP 16 kHz mono active on: {}",
@@ -180,14 +169,7 @@ impl MeowSoundView {
         editor: &GroupEditorState,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let pal = Palette::new(cx);
-        let theme = cx.theme();
-        let secondary = theme.secondary;
-        let fg = theme.foreground;
-        let muted = pal.muted;
-        let accent = theme.accent;
-        let accent_fg = theme.accent_foreground;
-        let ring = theme.ring;
+        let pal = UiPalette::current(cx);
 
         let eligible = self.eligible_group_members();
         let live_uid_set: HashSet<&str> = eligible.iter().map(|d| d.uid.as_str()).collect();
@@ -201,18 +183,16 @@ impl MeowSoundView {
         let group_limit_reached = self.output_group_limit_reached(editor.editing_id.as_deref());
         let can_save = !editor.selected_uids.is_empty() && !group_limit_reached;
 
-        v_flex()
-            .p_2()
-            .rounded_md()
-            .border_1()
-            .border_color(accent)
-            .bg(secondary)
-            .gap_1p5()
+        render_card(&pal)
+            .flex_shrink_0()
+            .p_3()
+            .gap_2()
+            .border_color(pal.accent)
             .child(
                 div()
-                    .text_xs()
+                    .text_sm()
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(fg)
+                    .text_color(pal.fg)
                     .child(if editor.editing_id.is_some() {
                         "Edit Output Group"
                     } else {
@@ -223,34 +203,62 @@ impl MeowSoundView {
             .child(
                 div()
                     .text_xs()
-                    .text_color(muted)
+                    .text_color(pal.muted)
                     .child("Select output devices (offline Bluetooth members auto-evict safely):"),
             )
             .children(eligible.iter().map(|dev| {
                 let is_checked = selected_set.contains(dev.uid.as_str());
                 let uid = dev.uid.clone();
-                let label = format!(
-                    "{} {} ({:.0} kHz)",
-                    if is_checked { "☑" } else { "☐" },
-                    dev.name,
-                    dev.sample_rate / 1000.0
-                );
-                div()
+                let rate = format!("{:.0} kHz", dev.sample_rate / 1000.0);
+                h_flex()
                     .id(SharedString::from(format!("og-member-{}", dev.uid)))
                     .accessible_toggle(
                         Role::CheckBox,
-                        format!("{} ({:.0} kHz)", dev.name, dev.sample_rate / 1000.0),
+                        format!("{} ({rate})", dev.name),
                         is_checked,
-                        ring,
+                        pal.ring,
                     )
+                    .items_center()
+                    .gap_2()
                     .px_2()
-                    .py_1()
-                    .rounded_sm()
+                    .py_1p5()
+                    .rounded_md()
+                    .border_1()
                     .cursor_pointer()
                     .text_xs()
-                    .when(is_checked, |d| d.bg(accent).text_color(accent_fg))
-                    .when(!is_checked, |d| d.text_color(fg))
-                    .child(label)
+                    .when(is_checked, |d| {
+                        d.bg(pal.accent_soft)
+                            .border_color(pal.accent)
+                            .text_color(pal.accent_text)
+                    })
+                    .when(!is_checked, |d| {
+                        d.bg(pal.surface_alt)
+                            .border_color(pal.border)
+                            .text_color(pal.fg)
+                    })
+                    .child(
+                        div()
+                            .size(px(14.0))
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.0))
+                            .border_1()
+                            .when(is_checked, |d| {
+                                d.bg(pal.accent)
+                                    .border_color(pal.accent)
+                                    .child(UiIcon::Check.render(10.0, pal.accent_fg))
+                            })
+                            .when(!is_checked, |d| d.bg(pal.surface).border_color(pal.muted)),
+                    )
+                    .child(div().flex_1().min_w_0().truncate().child(dev.name.clone()))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .when(!is_checked, |d| d.text_color(pal.muted))
+                            .child(rate),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(ref mut ed) = this.group_editor {
                             if let Some(pos) = ed.selected_uids.iter().position(|u| u == &uid) {
@@ -266,14 +274,19 @@ impl MeowSoundView {
                 let uid_click = uid.clone();
                 div()
                     .id(SharedString::from(format!("og-offline-member-{uid}")))
-                    .accessible_control(Role::Button, format!("Remove offline member {uid}"), ring)
+                    .accessible_control(
+                        Role::Button,
+                        format!("Remove offline member {uid}"),
+                        pal.ring,
+                    )
                     .px_2()
-                    .py_1()
-                    .rounded_sm()
+                    .py_1p5()
+                    .rounded_md()
+                    .bg(pal.warning_soft)
                     .cursor_pointer()
                     .text_xs()
                     .text_color(pal.warning_text)
-                    .child(format!("☑ Offline ({uid}) — click to remove"))
+                    .child(format!("Offline ({uid}) — click to remove"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(ref mut ed) = this.group_editor {
                             ed.selected_uids.retain(|u| u != &uid_click);
@@ -282,7 +295,7 @@ impl MeowSoundView {
                     }))
             }))
             .when(group_limit_reached, |el| {
-                el.child(div().text_xs().text_color(muted).child(format!(
+                el.child(div().text_xs().text_color(pal.muted).child(format!(
                     "Limit of {MAX_OUTPUT_GROUPS} groups reached. Delete one to add another."
                 )))
             })

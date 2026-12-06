@@ -1,22 +1,29 @@
+//! Dedicated EQ & Balance sub-views: per-app stereo balance, mono downmix and 10-band EQ
+//! (`AppEq`), and the default output's device EQ (`DeviceEq`).
+#![forbid(unsafe_code)]
+
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Context, Entity, Focusable as _, Hsla, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement as _, Role, SharedString, StatefulInteractiveElement, Styled as _,
-    Subscription, Window, div, px,
+    AnyElement, App, AppContext as _, Context, Entity, Focusable as _, FontWeight, Hsla,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement as _, Role, SharedString,
+    StatefulInteractiveElement, Styled as _, Subscription, Window, div, px, relative,
 };
 use meow_sound_dsp::{EQ_BAND_COUNT, EQ_LABELS, EQ_MAX_DB, EQ_MIN_DB, EQ_PRESETS};
-use meow_sound_engine::config::MAX_CUSTOM_EQ_PRESETS;
+use meow_sound_engine::config::{CustomEqPreset, MAX_CUSTOM_EQ_PRESETS};
 use meow_sound_engine::{AppMixerRow, EngineCommand};
 use meow_sound_hal::AudioDeviceInfo;
 
 use super::app_rows::format_balance_label;
 use super::drag::DragKey;
-use super::theme::{AccessibleControl, ChipColors, Palette};
+use super::theme::{AccessibleControl, ChipColors, UiPalette};
+use super::widgets::{
+    PillTone, render_card, render_footer, render_status_pill, render_themed_slider_wrap,
+};
 use super::{ENGINE_BUSY_MSG, MeowSoundView, PendingConfirm};
 
 struct EqBandSliderEntry {
@@ -351,80 +358,106 @@ impl MeowSoundView {
         drawer: &EqDrawerState,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let pal = Palette::new(cx);
-        let chip = ChipColors::new(cx);
-        let theme = cx.theme();
-        let border = theme.border;
-        let bg = theme.background;
-        let fg = theme.foreground;
-        let muted = pal.muted;
-        let accent = theme.accent;
-        let accent_fg = theme.accent_foreground;
-
-        let app_key = row.info.app_key.clone();
-        let app_name = row.info.display_name.clone();
-        let eq_enabled = row.rule.eq_enabled;
-        let mono_downmix = row.rule.mono_downmix;
-        let bal_pct = drawer.last_synced_balance_pct;
-        let bal_label = format_balance_label(bal_pct);
+        let pal = UiPalette::current(cx);
         let active_preset = row.rule.eq_preset.as_deref();
-        let custom_presets = self.snapshot.config.custom_eq_presets.clone();
-        let preset_limit_reached = self.custom_preset_limit_reached();
-        let current_bands = row.rule.eq_bands_db;
-
-        let k_toggle = app_key.clone();
-        let k_flat = app_key.clone();
-        let k_mono = app_key.clone();
-        let k_bal_reset = app_key.clone();
-        let k_save_apply = app_key.clone();
+        let footer_left = format!(
+            "Preset · {}",
+            preset_display_name(active_preset, &self.snapshot.config.custom_eq_presets)
+        );
+        let footer_right = if row.rule.eq_enabled {
+            "EQ on"
+        } else {
+            "EQ off"
+        };
 
         v_flex()
-            .mt_1()
-            .p_2()
-            .rounded_md()
-            .border_1()
-            .border_color(border)
-            .bg(bg)
-            .gap_1p5()
-            // Stereo Balance + Mono Downmix row
+            .gap_3()
+            .child(Self::render_balance_card(row, drawer, &pal, cx))
+            .child(self.render_app_eq_card(row, drawer, &pal, cx))
+            .child(render_footer(footer_left, footer_right, &pal))
+    }
+
+    /// Stereo balance slider with its Center reset and the Mono downmix switch.
+    fn render_balance_card(
+        row: &AppMixerRow,
+        drawer: &EqDrawerState,
+        pal: &UiPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let app_name = row.info.display_name.clone();
+        let mono_downmix = row.rule.mono_downmix;
+        // Read the live slider value so the pill and native fill track the thumb mid-drag.
+        let bal_pct = drawer
+            .balance_slider
+            .read(cx)
+            .value()
+            .start()
+            .clamp(-100.0, 100.0);
+        let off_center = bal_pct.abs() >= 1.0;
+        let k_mono = row.info.app_key.clone();
+        let k_bal_reset = row.info.app_key.clone();
+        let side_label = |text: &'static str| {
+            div()
+                .w(px(10.0))
+                .flex_shrink_0()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(pal.muted)
+                .child(text)
+        };
+
+        render_card(pal)
+            .p_3()
+            .gap_2p5()
             .child(
-                v_flex()
-                    .pb_1p5()
-                    .border_b_1()
-                    .border_color(border)
-                    .gap_1()
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
                     .child(
                         h_flex()
+                            .min_w_0()
                             .items_center()
-                            .justify_between()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(div().text_xs().text_color(muted).child("Balance"))
-                                    .child(div().text_xs().text_color(fg).child(bal_label))
-                                    .when(bal_pct.abs() >= 1.0, |el| {
-                                        el.child(
-                                            Button::new("bal-center")
-                                                .xsmall()
-                                                .ghost()
-                                                .label("Center")
-                                                .accessibility_label("Center balance")
-                                                .on_click(cx.listener(move |this, _, _, _| {
-                                                    this.engine.send(EngineCommand::SetAppBalance {
-                                                        app_key: k_bal_reset.clone(),
-                                                        balance: 0.0,
-                                                        dragging: false,
-                                                    });
-                                                })),
-                                        )
-                                    }),
-                            )
+                            .gap_1p5()
+                            .child(render_card_title("eq-balance-title", "Stereo Balance", pal))
+                            .child(render_status_pill(
+                                format_balance_label(bal_pct),
+                                if off_center {
+                                    PillTone::Accent
+                                } else {
+                                    PillTone::Neutral
+                                },
+                                pal,
+                            ))
+                            .when(off_center, |el| {
+                                el.child(
+                                    Button::new("bal-center")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Center")
+                                        .accessibility_label("Center balance")
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            this.engine.send(EngineCommand::SetAppBalance {
+                                                app_key: k_bal_reset.clone(),
+                                                balance: 0.0,
+                                                dragging: false,
+                                            });
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_1p5()
+                            .child(div().text_xs().text_color(pal.muted).child("Mono"))
                             .child(
                                 Switch::new("mono-toggle")
                                     .small()
+                                    .color(pal.accent)
                                     .checked(mono_downmix)
-                                    .label("Mono")
+                                    .accessibility_label("Mono")
                                     .on_change(cx.listener(move |this, checked, _, _| {
                                         this.engine.send(EngineCommand::SetAppMono {
                                             app_key: k_mono.clone(),
@@ -432,262 +465,347 @@ impl MeowSoundView {
                                         });
                                     })),
                             ),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(div().text_xs().text_color(muted).child("L"))
-                            .child(
-                                div().flex_1().child(
-                                    Slider::new(&drawer.balance_slider)
-                                        .accessibility_label(format!("{app_name} balance")),
-                                ),
-                            )
-                            .child(div().text_xs().text_color(muted).child("R")),
                     ),
             )
-            // 10-Band EQ header + Save Custom Preset + Flat
             .child(
                 h_flex()
                     .items_center()
-                    .justify_between()
+                    .gap_2()
+                    .child(side_label("L"))
                     .child(
-                        Switch::new("eq-toggle")
-                            .small()
-                            .checked(eq_enabled)
-                            .label("10-Band EQ")
-                            .on_change(cx.listener(move |this, checked, _, _| {
-                                this.engine.send(EngineCommand::SetAppEqEnabled {
-                                    app_key: k_toggle.clone(),
-                                    enabled: *checked,
-                                });
-                            })),
+                        div().flex_1().min_w_0().child(render_themed_slider_wrap(
+                            Slider::new(&drawer.balance_slider)
+                                .accessibility_label(format!("{app_name} balance")),
+                            // -100..100 balance onto the 0..100 track position.
+                            bal_pct.midpoint(100.0),
+                            false,
+                            pal,
+                        )),
                     )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_0p5()
-                            .child(
-                                Button::new("eq-save-toggle")
-                                    .xsmall()
-                                    .ghost()
-                                    .disabled(preset_limit_reached && !self.saving_preset)
-                                    .label(if self.saving_preset { "Cancel" } else { "+ Save" })
-                                    .accessibility_label(if self.saving_preset {
-                                        "Cancel saving custom preset".to_owned()
-                                    } else if preset_limit_reached {
-                                        format!(
-                                            "Save custom preset unavailable, limit of {MAX_CUSTOM_EQ_PRESETS} presets reached"
-                                        )
-                                    } else {
-                                        "Save custom preset".to_owned()
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.saving_preset = !this.saving_preset;
-                                        this.preset_save_error = None;
-                                        if this.saving_preset {
-                                            let fh = this.preset_name_input.update(cx, |inp, cx| {
-                                                inp.set_value(String::new(), window, cx);
-                                                inp.focus_handle(cx)
-                                            });
-                                            window.focus(&fh, cx);
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("eq-flat")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("Flat")
-                                    .on_click(cx.listener(move |this, _, _, _| {
-                                        this.engine.send(EngineCommand::ApplyAppEqPreset {
-                                            app_key: k_flat.clone(),
-                                            preset_id: "flat".into(),
-                                        });
-                                    })),
-                            ),
-                    ),
+                    .child(side_label("R")),
             )
-            // Inline Save Custom Preset row
-            .when(self.saving_preset, |el| {
-                let k_save_enter = k_save_apply.clone();
-                el.child(
-                    h_flex()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            div()
-                                .flex_1()
-                                .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
-                                    if ev.keystroke.key == "enter" {
-                                        this.save_custom_preset(&k_save_enter, current_bands, cx);
-                                    }
-                                }))
-                                .child(Input::new(&self.preset_name_input).xsmall()),
+    }
+
+    /// Per-app 10-band EQ: enable switch, custom preset saving, preset chips and the rack.
+    fn render_app_eq_card(
+        &self,
+        row: &AppMixerRow,
+        drawer: &EqDrawerState,
+        pal: &UiPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let app_key = row.info.app_key.clone();
+        let app_name = row.info.display_name.clone();
+        let eq_enabled = row.rule.eq_enabled;
+        let preset_limit_reached = self.custom_preset_limit_reached();
+        let current_bands = row.rule.eq_bands_db;
+        let k_toggle = app_key.clone();
+        let k_flat = app_key.clone();
+
+        let actions = h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_0p5()
+            .child(
+                Button::new("eq-save-toggle")
+                    .xsmall()
+                    .ghost()
+                    .disabled(preset_limit_reached && !self.saving_preset)
+                    .label(if self.saving_preset { "Cancel" } else { "+ Save" })
+                    .accessibility_label(if self.saving_preset {
+                        "Cancel saving custom preset".to_owned()
+                    } else if preset_limit_reached {
+                        format!(
+                            "Save custom preset unavailable, limit of {MAX_CUSTOM_EQ_PRESETS} presets reached"
                         )
-                        .child(
-                            Button::new("eq-save-confirm")
-                                .xsmall()
-                                .primary()
-                                .disabled(preset_limit_reached)
-                                .label("Save")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.save_custom_preset(&k_save_apply, current_bands, cx);
-                                })),
-                        ),
-                )
-                .when_some(self.preset_save_error.clone(), |el, msg| {
-                    el.child(div().text_xs().text_color(pal.warning_text).child(msg))
-                })
+                    } else {
+                        "Save custom preset".to_owned()
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.saving_preset = !this.saving_preset;
+                        this.preset_save_error = None;
+                        if this.saving_preset {
+                            let fh = this.preset_name_input.update(cx, |inp, cx| {
+                                inp.set_value(String::new(), window, cx);
+                                inp.focus_handle(cx)
+                            });
+                            window.focus(&fh, cx);
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("eq-flat")
+                    .xsmall()
+                    .ghost()
+                    .label("Flat")
+                    .accessibility_label("Flat EQ")
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        this.engine.send(EngineCommand::ApplyAppEqPreset {
+                            app_key: k_flat.clone(),
+                            preset_id: "flat".into(),
+                        });
+                    })),
+            );
+
+        render_card(pal)
+            .p_3()
+            .gap_2p5()
+            .child(render_eq_card_header(
+                Switch::new("eq-toggle")
+                    .small()
+                    .color(pal.accent)
+                    .checked(eq_enabled)
+                    .accessibility_label(format!("{app_name} 10-band equalizer"))
+                    .on_change(cx.listener(move |this, checked, _, _| {
+                        this.engine.send(EngineCommand::SetAppEqEnabled {
+                            app_key: k_toggle.clone(),
+                            enabled: *checked,
+                        });
+                    })),
+                "10-Band Equalizer",
+                None,
+                actions,
+                pal,
+            ))
+            .when(self.saving_preset, |el| {
+                el.child(self.render_save_preset_row(
+                    &app_key,
+                    current_bands,
+                    preset_limit_reached,
+                    pal,
+                    cx,
+                ))
             })
             .when(preset_limit_reached, |el| {
-                el.child(div().text_xs().text_color(muted).child(format!(
+                el.child(div().text_xs().text_color(pal.muted).child(format!(
                     "Limit of {MAX_CUSTOM_EQ_PRESETS} presets reached. Delete one to save another."
                 )))
             })
-            // Built-in presets
+            .child(self.render_preset_chips(
+                &PresetTarget::App(app_key.clone()),
+                row.rule.eq_preset.as_deref(),
+                pal,
+                cx,
+            ))
+            .child(render_eq_rack(
+                &drawer.bands,
+                &app_name,
+                eq_enabled,
+                pal,
+                cx,
+            ))
+    }
+
+    /// Inline "name this curve" row shown while saving a custom preset; Enter saves.
+    fn render_save_preset_row(
+        &self,
+        app_key: &str,
+        current_bands: [f32; EQ_BAND_COUNT],
+        preset_limit_reached: bool,
+        pal: &UiPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let k_save_enter = app_key.to_owned();
+        let k_save_apply = app_key.to_owned();
+        v_flex()
+            .gap_1p5()
+            .p_2()
+            .rounded(px(pal.card_radius - 4.0))
+            .bg(pal.surface_alt)
+            .border_1()
+            .border_color(pal.border_soft)
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(pal.muted)
+                    .child("Save current curve as preset"),
+            )
             .child(
                 h_flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .children(
-                        EQ_PRESETS
-                            .iter()
-                            .filter(|p| p.id != "flat")
-                            .map(|preset| {
-                                let k_p = app_key.clone();
-                                let pid = preset.id.to_owned();
-                                render_preset_chip(
-                                    SharedString::from(format!("eq-preset-{app_key}-{pid}")),
-                                    compact_preset_label(preset.id, preset.name),
-                                    format!("{} EQ preset", preset.name),
-                                    active_preset == Some(preset.id),
-                                    chip,
-                                )
-                                .on_click(cx.listener(move |this, _, _, _| {
-                                    this.engine.send(EngineCommand::ApplyAppEqPreset {
-                                        app_key: k_p.clone(),
-                                        preset_id: pid.clone(),
-                                    });
-                                }))
-                            }),
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                                if ev.keystroke.key == "enter" {
+                                    this.save_custom_preset(&k_save_enter, current_bands, cx);
+                                }
+                            }))
+                            .child(Input::new(&self.preset_name_input).xsmall()),
+                    )
+                    .child(
+                        Button::new("eq-save-confirm")
+                            .xsmall()
+                            .primary()
+                            .disabled(preset_limit_reached)
+                            .label("Save")
+                            .accessibility_label("Save custom preset")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.save_custom_preset(&k_save_apply, current_bands, cx);
+                            })),
                     ),
             )
-            // Custom user presets (with one-click apply + delete)
-            .when(!custom_presets.is_empty(), |el| {
+            .when_some(self.preset_save_error.clone(), |el, msg| {
                 el.child(
-                    h_flex().flex_wrap().gap_1().children(
-                        custom_presets.iter().map(|preset| {
-                            let is_selected = active_preset == Some(preset.id.as_str());
-                            let k_p = app_key.clone();
-                            let pid_apply = preset.id.clone();
-                            let pid_del = preset.id.clone();
-                            let del_pending = matches!(
-                                &self.pending_confirm,
-                                Some(PendingConfirm::DeletePreset(id)) if *id == preset.id
-                            );
-                            h_flex()
-                                .items_center()
-                                .gap_0p5()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
-                                .border_1()
-                                .border_color(if is_selected { accent } else { border })
-                                .when(is_selected, |d| d.bg(accent).text_color(accent_fg))
-                                .when(!is_selected, |d| d.text_color(fg))
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "eq-custom-apply-{app_key}-{}",
-                                            preset.id
-                                        )))
-                                        .accessible_toggle(
-                                            Role::RadioButton,
-                                            format!("{} EQ preset", preset.name),
-                                            is_selected,
-                                            chip.ring,
-                                        )
-                                        .cursor_pointer()
-                                        .max_w(px(120.0))
-                                        .overflow_hidden()
-                                        .truncate()
-                                        .text_xs()
-                                        .child(preset.name.clone())
-                                        .on_click(cx.listener(move |this, _, _, _| {
-                                            this.engine.send(EngineCommand::ApplyAppEqPreset {
-                                                app_key: k_p.clone(),
-                                                preset_id: pid_apply.clone(),
-                                            });
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "eq-custom-del-{app_key}-{}",
-                                            preset.id
-                                        )))
-                                        .accessible_control(
-                                            Role::Button,
-                                            if del_pending {
-                                                format!("Confirm delete preset {}", preset.name)
-                                            } else {
-                                                format!("Delete preset {}", preset.name)
-                                            },
-                                            chip.ring,
-                                        )
-                                        .text_tooltip(if del_pending {
-                                            "Click again to delete"
-                                        } else {
-                                            "Delete preset"
-                                        })
-                                        .cursor_pointer()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .min_w(px(24.0))
-                                        .h(px(24.0))
-                                        .my(px(-4.0))
-                                        .rounded_sm()
-                                        .text_xs()
-                                        .text_color(if del_pending {
-                                            pal.danger_text
-                                        } else if is_selected {
-                                            accent_fg
-                                        } else {
-                                            muted
-                                        })
-                                        .child(if del_pending { "Delete?" } else { "×" })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if this.arm_or_confirm(
-                                                PendingConfirm::DeletePreset(pid_del.clone()),
-                                                cx,
-                                            ) {
-                                                this.engine.send(
-                                                    EngineCommand::DeleteCustomEqPreset {
-                                                        preset_id: pid_del.clone(),
-                                                    },
-                                                );
-                                            }
-                                        })),
-                                )
-                        }),
-                    ),
+                    div()
+                        .id("eq-save-error")
+                        .text_xs()
+                        .text_color(pal.warning_text)
+                        .spoken_text(msg),
                 )
             })
-            // 10 vertical band sliders
+    }
+
+    /// One wrapping row of built-in preset chips followed by the user's custom presets, which
+    /// delete with a two-click confirm.
+    fn render_preset_chips(
+        &self,
+        target: &PresetTarget,
+        active_preset: Option<&str>,
+        pal: &UiPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let style = ChipStyle::new(pal, cx);
+        let prefix = target.id_prefix();
+        let kind = target.kind();
+        let mut chips: Vec<AnyElement> = Vec::with_capacity(EQ_PRESETS.len());
+        for preset in EQ_PRESETS.iter().filter(|p| p.id != "flat") {
+            let t = target.clone();
+            let pid = preset.id.to_owned();
+            chips.push(
+                render_preset_chip(
+                    SharedString::from(format!("{prefix}-preset-{pid}")),
+                    compact_preset_label(preset.id, preset.name),
+                    format!("{} {kind}", preset.name),
+                    active_preset == Some(preset.id),
+                    &style,
+                )
+                .on_click(cx.listener(move |this, _, _, _| {
+                    this.engine.send(t.apply(pid.clone()));
+                }))
+                .into_any_element(),
+            );
+        }
+        for preset in &self.snapshot.config.custom_eq_presets {
+            let selected = active_preset == Some(preset.id.as_str());
+            chips.push(
+                self.render_custom_preset_chip(target, preset, selected, &style, cx)
+                    .into_any_element(),
+            );
+        }
+        h_flex().flex_wrap().gap_1p5().children(chips)
+    }
+
+    fn render_custom_preset_chip(
+        &self,
+        target: &PresetTarget,
+        preset: &CustomEqPreset,
+        selected: bool,
+        style: &ChipStyle,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let prefix = target.id_prefix();
+        let t = target.clone();
+        let pid_apply = preset.id.clone();
+        let pid_del = preset.id.clone();
+        let del_pending = matches!(
+            &self.pending_confirm,
+            Some(PendingConfirm::DeletePreset(id)) if *id == preset.id
+        );
+        let (bg, fg, border) = style.colors(selected);
+        let hover_border = style.hover_border;
+        let allow_delete = matches!(target, PresetTarget::App(_));
+        h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_0p5()
+            .h(px(24.0))
+            .pl_2()
+            .pr(px(if allow_delete { 2.0 } else { 8.0 }))
+            .rounded_full()
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .text_color(fg)
+            .when(!selected, |d| {
+                d.hover(move |s| s.border_color(hover_border))
+            })
             .child(
-                h_flex()
-                    .items_end()
-                    .justify_between()
-                    .gap_0p5()
-                    .pt_1()
-                    .children(drawer.bands.iter().enumerate().map(|(b_idx, entry)| {
-                        render_eq_band_column(entry, b_idx, 74.0, &app_name, muted)
+                div()
+                    .id(SharedString::from(format!(
+                        "{prefix}-custom-apply-{}",
+                        preset.id
+                    )))
+                    .accessible_toggle(
+                        Role::RadioButton,
+                        format!("{} {}", preset.name, target.kind()),
+                        selected,
+                        style.colors.ring,
+                    )
+                    .cursor_pointer()
+                    .max_w(px(120.0))
+                    .overflow_hidden()
+                    .truncate()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(preset.name.clone())
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        this.engine.send(t.apply(pid_apply.clone()));
                     })),
             )
+            .when(allow_delete, |el| {
+                el.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "{prefix}-custom-del-{}",
+                            preset.id
+                        )))
+                        .accessible_control(
+                            Role::Button,
+                            if del_pending {
+                                format!("Confirm delete preset {}", preset.name)
+                            } else {
+                                format!("Delete preset {}", preset.name)
+                            },
+                            style.colors.ring,
+                        )
+                        .text_tooltip(if del_pending {
+                            "Click again to delete"
+                        } else {
+                            "Delete preset"
+                        })
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .min_w(px(20.0))
+                        .h(px(20.0))
+                        .px_1()
+                        .rounded_full()
+                        .text_xs()
+                        .text_color(if del_pending {
+                            style.danger_text
+                        } else if selected {
+                            fg
+                        } else {
+                            style.muted
+                        })
+                        .child(if del_pending { "Delete?" } else { "×" })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this
+                                .arm_or_confirm(PendingConfirm::DeletePreset(pid_del.clone()), cx)
+                            {
+                                this.engine.send(EngineCommand::DeleteCustomEqPreset {
+                                    preset_id: pid_del.clone(),
+                                });
+                            }
+                        })),
+                )
+            })
     }
 
     pub(super) fn render_device_eq_drawer(
@@ -696,150 +814,398 @@ impl MeowSoundView {
         drawer: &DeviceEqDrawerState,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let muted = Palette::new(cx).muted;
-        let chip = ChipColors::new(cx);
-        let theme = cx.theme();
-        let bg = theme.background;
-        let border = theme.border;
-
+        let pal = UiPalette::current(cx);
         let uid = drawer.device_uid.clone();
         let cfg = self.snapshot.config.device_eq_for(&uid);
         let eq_enabled = cfg.enabled;
-        let active_preset = cfg.preset.as_deref();
-        let custom_presets = &self.snapshot.config.custom_eq_presets;
-
+        let active_preset = cfg.preset.clone();
+        let footer_left = format!(
+            "Preset · {}",
+            preset_display_name(
+                active_preset.as_deref(),
+                &self.snapshot.config.custom_eq_presets
+            )
+        );
         let u_toggle = uid.clone();
         let u_flat = uid.clone();
 
+        let flat = Button::new("dev-eq-flat")
+            .xsmall()
+            .ghost()
+            .label("Flat")
+            .accessibility_label("Flat device EQ")
+            .on_click(cx.listener(move |this, _, _, _| {
+                this.engine.send(EngineCommand::ResetDeviceEq {
+                    uid: u_flat.clone(),
+                });
+            }));
+
         v_flex()
-            .mt_1()
-            .p_2()
-            .rounded_md()
-            .border_1()
-            .border_color(border)
-            .bg(bg)
-            .gap_1p5()
+            .gap_3()
             .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_1()
-                    .child(
+                render_card(&pal)
+                    .p_3()
+                    .gap_2p5()
+                    .child(render_eq_card_header(
                         Switch::new("dev-eq-toggle")
                             .small()
+                            .color(pal.accent)
                             .checked(eq_enabled)
-                            .label(format!("Device EQ · {device_name}"))
+                            .accessibility_label(format!("Device EQ · {device_name}"))
                             .on_change(cx.listener(move |this, checked: &bool, _, _| {
                                 this.engine.send(EngineCommand::SetDeviceEqEnabled {
                                     uid: u_toggle.clone(),
                                     enabled: *checked,
                                 });
                             })),
-                    )
-                    .child(
-                        Button::new("dev-eq-flat")
-                            .xsmall()
-                            .ghost()
-                            .label("Flat")
-                            .accessibility_label("Flat device EQ")
-                            .on_click(cx.listener(move |this, _, _, _| {
-                                this.engine.send(EngineCommand::ResetDeviceEq {
-                                    uid: u_flat.clone(),
-                                });
-                            })),
-                    ),
-            )
-            // Built-in presets
-            .child(
-                h_flex().flex_wrap().gap_1().children(
-                    EQ_PRESETS
-                        .iter()
-                        .filter(|p| p.id != "flat")
-                        .map(|preset| {
-                            let u_p = uid.clone();
-                            let pid = preset.id.to_owned();
-                            render_preset_chip(
-                                SharedString::from(format!("dev-eq-preset-{pid}")),
-                                compact_preset_label(preset.id, preset.name),
-                                format!("{} device EQ preset", preset.name),
-                                active_preset == Some(preset.id),
-                                chip,
-                            )
-                            .on_click(cx.listener(move |this, _, _, _| {
-                                    this.engine.send(EngineCommand::ApplyDeviceEqPreset {
-                                        uid: u_p.clone(),
-                                        preset_id: pid.clone(),
-                                    });
-                                }))
-                        }),
-                ),
-            )
-            // Custom user presets
-            .when(!custom_presets.is_empty(), |el| {
-                el.child(
-                    h_flex().flex_wrap().gap_1().children(custom_presets.iter().map(
-                        |preset| {
-                            let u_p = uid.clone();
-                            let pid = preset.id.clone();
-                            render_preset_chip(
-                                SharedString::from(format!("dev-eq-custom-{}", preset.id)),
-                                preset.name.clone(),
-                                format!("{} device EQ preset", preset.name),
-                                active_preset == Some(preset.id.as_str()),
-                                chip,
-                            )
-                            .on_click(cx.listener(move |this, _, _, _| {
-                                    this.engine.send(EngineCommand::ApplyDeviceEqPreset {
-                                        uid: u_p.clone(),
-                                        preset_id: pid.clone(),
-                                    });
-                                }))
-                        },
+                        "Device 10-Band EQ",
+                        Some(device_name),
+                        flat,
+                        &pal,
+                    ))
+                    .child(self.render_preset_chips(
+                        &PresetTarget::Device(uid.clone()),
+                        active_preset.as_deref(),
+                        &pal,
+                        cx,
+                    ))
+                    .child(render_eq_rack(
+                        &drawer.bands,
+                        device_name,
+                        eq_enabled,
+                        &pal,
+                        cx,
                     )),
-                )
-            })
-            // 10 vertical band sliders
-            .child(
-                h_flex()
-                    .items_end()
-                    .justify_between()
-                    .gap_0p5()
-                    .pt_1()
-                    .children(drawer.bands.iter().enumerate().map(|(b_idx, entry)| {
-                        render_eq_band_column(entry, b_idx, 66.0, device_name, muted)
-                    })),
             )
+            .child(render_footer(
+                footer_left,
+                if eq_enabled { "EQ on" } else { "EQ off" },
+                &pal,
+            ))
     }
 }
 
-/// Selectable EQ preset pill shared by the per-app and per-device EQ drawers.
+/// Fader travel of one EQ band in the rack.
+const EQ_FADER_H: f32 = 96.0;
+/// Fixed height of each band's dB readout, so every fader (and the 0 dB guide) lines up.
+const EQ_READOUT_H: f32 = 14.0;
+/// The rack's vertical padding (`py_2p5`) and its columns' row gap (`gap_1`).
+const EQ_RACK_PAD_Y: f32 = 10.0;
+const EQ_COLUMN_GAP: f32 = 4.0;
+/// Hit-area width of one fader; matches the slider's own `w_6` track.
+const EQ_FADER_W: f32 = 24.0;
+/// Drawn groove width. The slider's thumb is centred in its track, so is the groove.
+const EQ_GROOVE_W: f32 = 4.0;
+
+/// Which EQ a preset chip applies to.
+#[derive(Clone)]
+enum PresetTarget {
+    App(String),
+    Device(String),
+}
+
+impl PresetTarget {
+    fn apply(&self, preset_id: String) -> EngineCommand {
+        match self {
+            Self::App(app_key) => EngineCommand::ApplyAppEqPreset {
+                app_key: app_key.clone(),
+                preset_id,
+            },
+            Self::Device(uid) => EngineCommand::ApplyDeviceEqPreset {
+                uid: uid.clone(),
+                preset_id,
+            },
+        }
+    }
+
+    fn id_prefix(&self) -> String {
+        match self {
+            Self::App(app_key) => format!("eq-{app_key}"),
+            Self::Device(_) => "dev-eq".to_owned(),
+        }
+    }
+
+    /// Spoken suffix after a preset's name, e.g. `"Rock EQ preset"`.
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::App(_) => "EQ preset",
+            Self::Device(_) => "device EQ preset",
+        }
+    }
+}
+
+/// Colours for EQ preset chips: selected chips use the theme's soft accent with an accent
+/// outline, unselected ones sit on `surface_alt` with a crisp border.
+struct ChipStyle {
+    colors: ChipColors,
+    rest_bg: Hsla,
+    selected_border: Hsla,
+    hover_border: Hsla,
+    muted: Hsla,
+    danger_text: Hsla,
+}
+
+impl ChipStyle {
+    fn new(pal: &UiPalette, cx: &App) -> Self {
+        Self {
+            colors: ChipColors::new(cx),
+            rest_bg: pal.surface_alt,
+            selected_border: pal.accent,
+            hover_border: pal.border,
+            muted: pal.muted,
+            danger_text: pal.danger_text,
+        }
+    }
+
+    /// `(background, text, border)`.
+    fn colors(&self, selected: bool) -> (Hsla, Hsla, Hsla) {
+        if selected {
+            (
+                self.colors.accent,
+                self.colors.accent_fg,
+                self.selected_border,
+            )
+        } else {
+            (self.rest_bg, self.colors.fg, self.colors.border)
+        }
+    }
+}
+
+/// Semibold card title exposed to VoiceOver as a heading.
+fn render_card_title(
+    id: &'static str,
+    title: &'static str,
+    pal: &UiPalette,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    div()
+        .id(id)
+        .accessible_heading(title, 2)
+        .min_w_0()
+        .truncate()
+        .text_size(px(13.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(pal.fg)
+        .child(title)
+}
+
+/// EQ card header: enable switch and title (with an optional muted subtitle) on the left,
+/// card actions on the right.
+fn render_eq_card_header(
+    switch: Switch,
+    title: &'static str,
+    subtitle: Option<&str>,
+    actions: impl IntoElement,
+    pal: &UiPalette,
+) -> impl IntoElement {
+    h_flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            h_flex()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .child(switch)
+                .child(
+                    v_flex()
+                        .min_w_0()
+                        .child(render_card_title("eq-card-title", title, pal))
+                        .when_some(subtitle, |el, sub| {
+                            el.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.0))
+                                    .text_color(pal.muted)
+                                    .child(sub.to_owned()),
+                            )
+                        }),
+                ),
+        )
+        .child(actions)
+}
+
+/// Selectable built-in EQ preset pill.
 fn render_preset_chip(
     id: SharedString,
     label: impl Into<SharedString>,
     a11y_label: impl Into<SharedString>,
     selected: bool,
-    colors: ChipColors,
+    style: &ChipStyle,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let label: SharedString = label.into();
+    let (bg, fg, border) = style.colors(selected);
+    let hover_border = style.hover_border;
     div()
         .id(id)
-        .accessible_toggle(Role::RadioButton, a11y_label, selected, colors.ring)
-        .px_1p5()
-        .py_0p5()
-        .rounded_sm()
+        .accessible_toggle(Role::RadioButton, a11y_label, selected, style.colors.ring)
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .h(px(24.0))
+        .px_2p5()
+        .rounded_full()
         .cursor_pointer()
-        .text_xs()
+        .text_size(px(11.5))
+        .font_weight(FontWeight::MEDIUM)
         .border_1()
-        .border_color(if selected {
-            colors.accent
-        } else {
-            colors.border
+        .border_color(border)
+        .bg(bg)
+        .text_color(fg)
+        .when(!selected, |d| {
+            d.hover(move |s| s.border_color(hover_border))
         })
-        .when(selected, |d| {
-            d.bg(colors.accent).text_color(colors.accent_fg)
-        })
-        .when(!selected, |d| d.text_color(colors.fg))
         .child(label)
+}
+
+/// The 10-band fader rack: equal-width columns of dB readout, vertical slider and frequency
+/// label over a recessed panel with a 1px 0 dB guide.
+fn render_eq_rack(
+    bands: &[EqBandSliderEntry; EQ_BAND_COUNT],
+    owner: &str,
+    eq_enabled: bool,
+    pal: &UiPalette,
+    cx: &App,
+) -> impl IntoElement {
+    let guide_top = EQ_RACK_PAD_Y + EQ_READOUT_H + EQ_COLUMN_GAP + EQ_FADER_H / 2.0;
+    h_flex()
+        .relative()
+        .w_full()
+        .items_start()
+        .px_1p5()
+        .py_2p5()
+        .bg(pal.bg)
+        .border_1()
+        .border_color(pal.border_soft)
+        .rounded(px(pal.card_radius - 2.0))
+        .child(
+            div()
+                .absolute()
+                .left(px(6.0))
+                .right(px(6.0))
+                .top(px(guide_top - 0.5))
+                .h(px(1.0))
+                .bg(pal.border_soft),
+        )
+        .children(
+            bands.iter().enumerate().map(|(b_idx, entry)| {
+                render_eq_band_column(entry, b_idx, owner, eq_enabled, pal, cx)
+            }),
+        )
+}
+
+/// One rack column. The slider is gpui-kit's native vertical `Slider` (drag, arrow keys and
+/// VoiceOver adjust all work); its own bottom-anchored bar is made transparent and a groove
+/// with a fill anchored at 0 dB is drawn behind it instead, so cuts read downward and boosts
+/// upward.
+fn render_eq_band_column(
+    entry: &EqBandSliderEntry,
+    b_idx: usize,
+    owner: &str,
+    eq_enabled: bool,
+    pal: &UiPalette,
+    cx: &App,
+) -> impl IntoElement {
+    let db = entry
+        .slider
+        .read(cx)
+        .value()
+        .start()
+        .clamp(EQ_MIN_DB, EQ_MAX_DB);
+    let (lo, hi) = eq_fill_span(db);
+    let readout_color = if db.abs() < 0.25 {
+        pal.muted
+    } else if eq_enabled {
+        pal.accent_text
+    } else {
+        pal.fg
+    };
+    let (fill, thumb) = if eq_enabled {
+        (pal.fill, pal.accent)
+    } else {
+        (pal.muted.opacity(0.55), pal.muted)
+    };
+    let groove_left = px((EQ_FADER_W - EQ_GROOVE_W) / 2.0);
+
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .items_center()
+        .gap_1()
+        .child(
+            div()
+                .h(px(EQ_READOUT_H))
+                .flex()
+                .items_center()
+                .text_size(px(10.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(readout_color)
+                .child(format_eq_db(db)),
+        )
+        .child(
+            div()
+                .relative()
+                .w(px(EQ_FADER_W))
+                .h(px(EQ_FADER_H))
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(groove_left)
+                        .w(px(EQ_GROOVE_W))
+                        .rounded_full()
+                        .bg(pal.track),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(groove_left)
+                        .w(px(EQ_GROOVE_W))
+                        .bottom(relative(lo))
+                        .top(relative(1.0 - hi))
+                        .rounded_full()
+                        .bg(fill),
+                )
+                .child(
+                    Slider::new(&entry.slider)
+                        .vertical()
+                        .h(px(EQ_FADER_H))
+                        .bg(gpui_kit::transparent_black())
+                        .text_color(thumb)
+                        .accessibility_label(format!("{owner} EQ {}", eq_band_spoken(b_idx))),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(9.0))
+                .text_color(pal.muted)
+                .child(EQ_LABELS[b_idx]),
+        )
+}
+
+/// Fractions of the fader height `(bottom, top)` the gain fill covers, anchored at 0 dB.
+fn eq_fill_span(db: f32) -> (f32, f32) {
+    let span = EQ_MAX_DB - EQ_MIN_DB;
+    let frac = |v: f32| ((v - EQ_MIN_DB) / span).clamp(0.0, 1.0);
+    let (zero, val) = (frac(0.0), frac(if db.is_finite() { db } else { 0.0 }));
+    (zero.min(val), zero.max(val))
+}
+
+/// Footer name of the active preset, or `"Custom curve"` when bands were moved by hand.
+fn preset_display_name(active: Option<&str>, custom: &[CustomEqPreset]) -> String {
+    active
+        .and_then(|id| {
+            EQ_PRESETS
+                .iter()
+                .find(|p| p.id == id)
+                .map(|p| p.name.to_owned())
+                .or_else(|| custom.iter().find(|p| p.id == id).map(|p| p.name.clone()))
+        })
+        .unwrap_or_else(|| "Custom curve".to_owned())
 }
 
 /// Spoken band name for screen readers, e.g. `"1k"` → `"1 kHz"`.
@@ -848,41 +1214,6 @@ fn eq_band_spoken(b_idx: usize) -> String {
     label
         .strip_suffix('k')
         .map_or_else(|| format!("{label} Hz"), |khz| format!("{khz} kHz"))
-}
-
-/// One vertical EQ band: gain readout, 24 px-wide slider hit area, and frequency label.
-fn render_eq_band_column(
-    entry: &EqBandSliderEntry,
-    b_idx: usize,
-    height: f32,
-    owner: &str,
-    muted: Hsla,
-) -> impl IntoElement {
-    v_flex()
-        .items_center()
-        .flex_1()
-        .gap_0p5()
-        .child(
-            div()
-                .text_xs()
-                .text_color(muted)
-                .child(format_eq_db(entry.last_synced)),
-        )
-        .child(
-            div()
-                .w(px(24.0))
-                .h(px(height))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    Slider::new(&entry.slider)
-                        .vertical()
-                        .h(px(height))
-                        .accessibility_label(format!("{owner} EQ {}", eq_band_spoken(b_idx))),
-                ),
-        )
-        .child(div().text_xs().text_color(muted).child(EQ_LABELS[b_idx]))
 }
 
 /// Compact single-row pill label for the 376pt popover while preserving canonical preset names in `meow-sound-dsp`.
@@ -935,5 +1266,28 @@ mod tests {
         assert_eq!(format_eq_db(1.5), "+2");
         assert_eq!(format_eq_db(-2.5), "-3");
         assert_eq!(format_eq_db(12.0), "+12");
+    }
+
+    #[test]
+    fn eq_fill_is_anchored_at_zero_db() {
+        assert_eq!(eq_fill_span(0.0), (0.5, 0.5));
+        assert_eq!(eq_fill_span(EQ_MAX_DB), (0.5, 1.0));
+        assert_eq!(eq_fill_span(EQ_MIN_DB), (0.0, 0.5));
+        assert_eq!(eq_fill_span(6.0), (0.5, 0.75));
+        assert_eq!(eq_fill_span(f32::NAN), (0.5, 0.5));
+        assert_eq!(eq_fill_span(99.0), (0.5, 1.0));
+    }
+
+    #[test]
+    fn preset_display_name_resolves_builtin_custom_and_hand_tuned() {
+        let custom = vec![CustomEqPreset {
+            id: "custom_1".into(),
+            name: "Late Night".into(),
+            gains_db: [0.0; EQ_BAND_COUNT],
+        }];
+        assert_eq!(preset_display_name(Some("flat"), &custom), "Flat");
+        assert_eq!(preset_display_name(Some("custom_1"), &custom), "Late Night");
+        assert_eq!(preset_display_name(Some("gone"), &custom), "Custom curve");
+        assert_eq!(preset_display_name(None, &custom), "Custom curve");
     }
 }
