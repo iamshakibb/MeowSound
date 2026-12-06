@@ -23,7 +23,7 @@ use super::devices::OpenPicker;
 use super::drag::DragKey;
 use super::theme::{AccessibleControl, UiPalette};
 use super::widgets::{
-    PillTone, UiIcon, render_card, render_icon_button, render_mute_circle,
+    PillTone, UiIcon, render_card, render_icon_badge, render_icon_button, render_mute_circle,
     render_themed_slider_wrap,
 };
 use super::{
@@ -500,29 +500,23 @@ impl MeowSoundView {
             spoken_name.push_str(", denoise");
         }
 
-        // Visible pills: the row's state that changes what the user can do, most urgent first.
+        // Visible pills: urgent/structural states stay text; live audio indicators
+        // (mixing, boost, denoise) render as compact icon badges with tooltips.
         let state_pill: Option<(&'static str, PillTone)> = if row.failed_open {
             Some(("FAIL-OPEN", PillTone::Warning))
         } else if row.bypassed_for_call {
             Some(("CALL BYPASS", PillTone::Neutral))
         } else if ignored {
             Some(("IGNORED", PillTone::Neutral))
-        } else if row.is_tapped {
-            Some(("MIXING", PillTone::Accent))
-        } else if row.info.is_active_voice_call() {
-            Some(("CALL", PillTone::Neutral))
-        } else if row.info.is_playing_output {
-            Some(("DIRECT", PillTone::Neutral))
-        } else if row.info.is_capturing_input {
-            Some(("MIC", PillTone::Neutral))
         } else if is_offline {
             Some(("OFFLINE", PillTone::Neutral))
-        } else if row.is_pinned {
+        } else if row.is_pinned && !row.is_tapped {
             Some(("★ Pinned", PillTone::Neutral))
         } else {
             None
         };
-        let boost_pill = is_boosted && mixable;
+        let mixing_icon = row.is_tapped && mixable && !row.failed_open;
+        let boost_icon = is_boosted && mixable;
 
         let slider_el = self.app_sliders.get(&app_key).map(|e| {
             Slider::new(&e.slider).accessibility_label(format!("{} volume", row.info.display_name))
@@ -581,11 +575,32 @@ impl MeowSoundView {
             .when_some(state_pill, |el, (txt, tone)| {
                 el.child(row_badge(txt, tone, &pal))
             })
-            .when(boost_pill, |el| {
-                el.child(row_badge("BOOST", PillTone::Warning, &pal))
+            .when(mixing_icon, |el| {
+                el.child(render_icon_badge(
+                    SharedString::from(format!("badge-mix-{app_key}")),
+                    UiIcon::Waveform,
+                    PillTone::Accent,
+                    "Mixing (active audio tap)",
+                    &pal,
+                ))
+            })
+            .when(boost_icon, |el| {
+                el.child(render_icon_badge(
+                    SharedString::from(format!("badge-boost-{app_key}")),
+                    UiIcon::Zap,
+                    PillTone::Warning,
+                    "Volume boost (>100%)",
+                    &pal,
+                ))
             })
             .when(denoise_badge, |el| {
-                el.child(row_badge("DENOISE", PillTone::Success, &pal))
+                el.child(render_icon_badge(
+                    SharedString::from(format!("badge-denoise-{app_key}")),
+                    UiIcon::Sparkles,
+                    PillTone::Success,
+                    "Voice Denoise active",
+                    &pal,
+                ))
             });
 
         let route_line = mixable.then(|| {

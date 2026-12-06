@@ -123,6 +123,7 @@ pub struct MeowSoundView {
     active_screen: ActiveScreen,
     settings_tab: SettingsTab,
     show_daemons: bool,
+    system_audio_expanded: bool,
     open_picker: Option<OpenPicker>,
     /// `app_key` of the app row whose `⋯` overflow menu is open.
     open_app_menu: Option<String>,
@@ -375,6 +376,7 @@ impl MeowSoundView {
             active_screen: ActiveScreen::Mixer,
             settings_tab: SettingsTab::General,
             show_daemons: false,
+            system_audio_expanded: false,
             open_picker: None,
             open_app_menu: None,
             launch_at_login: is_launch_at_login_enabled(),
@@ -1113,8 +1115,7 @@ impl Render for MeowSoundView {
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .px_3()
-                .pb_3()
+                .p_3()
                 .children(self.render_sub_view_body(cx))
                 .into_any_element(),
         };

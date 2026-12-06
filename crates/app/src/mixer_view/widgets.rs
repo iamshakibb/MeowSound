@@ -38,6 +38,8 @@ pub(super) enum UiIcon {
     Bell,
     Sliders,
     Waveform,
+    Zap,
+    Sparkles,
     Plus,
     Refresh,
     Close,
@@ -121,6 +123,14 @@ impl UiIcon {
                 r#"<path d="M14 8v7"/>"#,
                 r#"<path d="M18 5v13"/>"#,
                 r#"<path d="M22 10v3"/>"#,
+            ),
+            Self::Zap => lucide!(
+                r#"<path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/>"#,
+            ),
+            Self::Sparkles => lucide!(
+                r#"<path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/>"#,
+                r#"<path d="M20 3v4"/>"#,
+                r#"<path d="M22 5h-4"/>"#,
             ),
             Self::Plus => lucide!(r#"<path d="M5 12h14"/>"#, r#"<path d="M12 5v14"/>"#),
             Self::Refresh => lucide!(
@@ -240,6 +250,29 @@ pub(super) fn render_status_pill(
     let text = text.into();
     let (bg, fg, _) = tone.colors(pal);
     pill_base(&text, bg, fg).child(text)
+}
+
+/// Compact 20×20 circular icon badge with a hover tooltip for inline app-row indicators
+/// (mixing, boost, voice denoise). VoiceOver reads these via the app name's folded spoken label.
+pub(super) fn render_icon_badge(
+    id: impl Into<ElementId>,
+    icon: UiIcon,
+    tone: PillTone,
+    tooltip: impl Into<SharedString>,
+    pal: &UiPalette,
+) -> Stateful<Div> {
+    let (bg, fg, _) = tone.colors(pal);
+    div()
+        .id(id.into())
+        .text_tooltip(tooltip)
+        .size(px(20.0))
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(bg)
+        .child(icon.render(11.0, fg))
 }
 
 /// [`render_status_pill`] with a leading live-status dot.

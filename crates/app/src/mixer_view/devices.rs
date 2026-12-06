@@ -273,18 +273,116 @@ impl MeowSoundView {
                 .is_some_and(|u| self.snapshot.config.device_eq_for(u).has_active_eq());
         let out_uid_for_eq = out_supports_eq.then_some(out_uid).flatten();
 
+        let expanded = self.system_audio_expanded;
+        let chevron = if expanded {
+            UiIcon::ChevronDown
+        } else {
+            UiIcon::ChevronRight
+        };
+        let summary_label = if out_muted {
+            "Muted".to_owned()
+        } else {
+            format!("{:.0}%", self.last_out_vol)
+        };
+        let hover_fg = pal.fg;
+
         let header = h_flex()
             .items_center()
             .justify_between()
             .gap_2()
             .px_1()
-            .child(render_section_header(
-                "system-heading",
-                "System audio",
-                2,
-                "SYSTEM AUDIO",
-                &pal,
-            ))
+            .child(
+                h_flex()
+                    .id("system-audio-toggle")
+                    .accessible_control(
+                        Role::Button,
+                        if expanded {
+                            "Collapse system audio"
+                        } else {
+                            "Expand system audio"
+                        },
+                        pal.ring,
+                    )
+                    .aria_expanded(expanded)
+                    .text_tooltip(if expanded {
+                        "Collapse System Audio"
+                    } else {
+                        "Expand System Audio"
+                    })
+                    .min_w_0()
+                    .items_center()
+                    .gap_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(move |s| s.text_color(hover_fg))
+                    .child(chevron.render(12.0, pal.muted))
+                    .child(render_section_header(
+                        "system-heading",
+                        "System audio",
+                        2,
+                        "SYSTEM AUDIO",
+                        &pal,
+                    ))
+                    .when(!expanded, |el| {
+                        el.child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap_1()
+                                .px_1p5()
+                                .py(px(1.5))
+                                .rounded_full()
+                                .bg(if out_muted {
+                                    pal.danger_soft
+                                } else {
+                                    pal.surface_alt
+                                })
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if out_muted {
+                                    pal.danger_text
+                                } else {
+                                    pal.muted
+                                })
+                                .child(
+                                    if out_muted {
+                                        UiIcon::VolumeOff
+                                    } else {
+                                        UiIcon::Volume
+                                    }
+                                    .render(
+                                        10.5,
+                                        if out_muted {
+                                            pal.danger_text
+                                        } else {
+                                            pal.muted
+                                        },
+                                    ),
+                                )
+                                .child(summary_label),
+                        )
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.system_audio_expanded = !this.system_audio_expanded;
+                        if !this.system_audio_expanded {
+                            if matches!(
+                                this.open_picker,
+                                Some(
+                                    OpenPicker::SystemOutput
+                                        | OpenPicker::SystemInput
+                                        | OpenPicker::SystemAlert
+                                )
+                            ) {
+                                this.open_picker = None;
+                            }
+                            this.cancel_drag_if(|k| {
+                                matches!(k, DragKey::SysOut | DragKey::SysIn | DragKey::SysAlert)
+                            });
+                        }
+                        cx.notify();
+                    })),
+            )
             .when_some(out_uid_for_eq, |el, eq_uid| {
                 let (bg, fg) = if dev_eq_active {
                     (pal.accent_soft, pal.accent_text)
@@ -486,13 +584,15 @@ impl MeowSoundView {
             .pb_1()
             .gap_1p5()
             .child(header)
-            .child(
-                render_card(&pal)
-                    .overflow_hidden()
-                    .child(out_row)
-                    .child(in_row)
-                    .child(alert_row),
-            )
+            .when(expanded, |el| {
+                el.child(
+                    render_card(&pal)
+                        .overflow_hidden()
+                        .child(out_row)
+                        .child(in_row)
+                        .child(alert_row),
+                )
+            })
     }
 
     pub(super) fn render_device_priority_list(
