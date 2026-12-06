@@ -16,18 +16,18 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 
 use cidre::{cf, core_audio as ca};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::device::{
-    AudioDeviceInfo, GROUP_UID_PREFIX, LEGACY_GROUP_UID_PREFIX, TransportKind, group_uid_for_id,
-    is_meowsound_group_uid, resolve_device_by_uid,
+    AudioDeviceInfo, GROUP_UID_PREFIX, LEGACY_GROUP_UID_PREFIX, OwnedAggregateDevice,
+    TransportKind, destroy_aggregate_device_id, group_uid_for_id, is_meowsound_group_uid,
+    resolve_device_by_uid,
 };
 use crate::error::{HalError, Result};
+use crate::process::executable_name_for_pid;
 
-#[link(name = "CoreAudio", kind = "framework")]
-unsafe extern "C" {
-    fn AudioHardwareDestroyAggregateDevice(in_device_id: u32) -> i32;
-}
+/// Executable name of the `meow-sound` CLI binary that owns `cli-test-<pid>` groups.
+const CLI_EXECUTABLE_NAME: &str = "meow-sound";
 
 /// Non-blocking exclusive `flock` guard proving this engine process is the sole live owner
 /// of MeowSound's persistent public Output Groups. Automatically released by the OS on crash/SIGKILL.
@@ -36,27 +36,51 @@ pub struct GroupOwnerLock {
     _file: File,
 }
 
+/// Outcome of [`GroupOwnerLock::try_acquire`].
+#[derive(Debug)]
+pub enum GroupOwnerAcquire {
+    Acquired(GroupOwnerLock),
+    /// Another live process positively holds the exclusive lock.
+    HeldByPeer,
+    /// The lock file could not be created, opened, or locked; ownership is unknown.
+    Io(std::io::Error),
+}
+
 impl GroupOwnerLock {
-    /// Attempts to acquire an exclusive non-blocking lock at `lock_path`.
-    /// Returns `None` if another live MeowSound engine already owns the lock.
+    /// Attempts to acquire an exclusive non-blocking lock at `lock_path`, distinguishing a live
+    /// peer owner from an I/O failure.
     #[must_use]
-    pub fn try_acquire(lock_path: &Path) -> Option<Self> {
-        if let Some(parent) = lock_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+    pub fn try_acquire(lock_path: &Path) -> GroupOwnerAcquire {
+        if let Some(parent) = lock_path.parent()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            warn!(path = %parent.display(), error = %err, "Failed to create Output Group lock directory");
         }
-        let file = OpenOptions::new()
+        let file = match OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
             .open(lock_path)
-            .ok()?;
+        {
+            Ok(file) => file,
+            Err(err) => {
+                warn!(path = %lock_path.display(), error = %err, "Failed to open Output Group owner lock file");
+                return GroupOwnerAcquire::Io(err);
+            }
+        };
         // SAFETY: `file.as_raw_fd()` is an open file descriptor owned by `file`.
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc == 0 {
-            Some(Self { _file: file })
+            return GroupOwnerAcquire::Acquired(Self { _file: file });
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            info!(path = %lock_path.display(), "Output Group owner lock held by another live MeowSound process");
+            GroupOwnerAcquire::HeldByPeer
         } else {
-            None
+            warn!(path = %lock_path.display(), error = %err, "Failed to flock Output Group owner lock");
+            GroupOwnerAcquire::Io(err)
         }
     }
 }
@@ -77,7 +101,14 @@ fn is_live_cli_test_group(uid: &str) -> bool {
     }
     // SAFETY: `kill(pid, 0)` checks process existence without delivering any signal.
     let rc = unsafe { libc::kill(pid, 0) };
-    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    let exists = rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    exists && !pid_reused_by_other_executable(executable_name_for_pid(pid).as_deref())
+}
+
+/// True only when `name` positively identifies a process other than the `meow-sound` CLI, i.e. the
+/// group's owner PID was recycled. An unreadable name keeps the group (never destroy a live one).
+fn pid_reused_by_other_executable(name: Option<&str>) -> bool {
+    name.is_some_and(|n| n != CLI_EXECUTABLE_NAME)
 }
 
 /// Resolved live-member plan for a configured Multi-Device Output Group.
@@ -169,12 +200,12 @@ pub fn destroy_orphan_output_groups(_owner_lock: &GroupOwnerLock) -> Vec<String>
         if !is_meowsound_group_uid(&uid) || is_live_cli_test_group(&uid) {
             continue;
         }
-        // SAFETY: `dev.0.0` is an active Core Audio aggregate device owned by MeowSound's
-        // UID namespace (`dev.meowsound.group.*` / legacy `dev.soundmix.group.*`) with no live owner process.
-        let status = unsafe { AudioHardwareDestroyAggregateDevice(dev.0.0) };
+        let status = destroy_aggregate_device_id(dev.0.0);
         if status == 0 {
             info!(%uid, object_id = dev.0.0, "Swept orphaned MeowSound Output Group aggregate");
             destroyed.push(uid);
+        } else {
+            warn!(%uid, object_id = dev.0.0, status, "Failed to sweep orphaned MeowSound Output Group aggregate");
         }
     }
     destroyed
@@ -188,7 +219,7 @@ pub struct OutputGroupSession {
     uid: String,
     name: String,
     active_member_uids: Vec<String>,
-    _agg_device: ca::AggregateDevice,
+    _agg_device: OwnedAggregateDevice,
 }
 
 // SAFETY: `OutputGroupSession` is owned and mutated exclusively on the engine thread.
@@ -290,7 +321,7 @@ impl OutputGroupSession {
             uid,
             name,
             active_member_uids: live_ordered_uids,
-            _agg_device: agg_device,
+            _agg_device: OwnedAggregateDevice::new(agg_device, "OutputGroupSession"),
         })
     }
 
@@ -331,6 +362,44 @@ mod tests {
             supports_output_volume: true,
             supports_input_volume: false,
         }
+    }
+
+    #[test]
+    fn owner_lock_distinguishes_acquired_peer_held_and_io_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "meowsound-owner-lock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let lock_path = dir.join("config.groups.lock");
+        let GroupOwnerAcquire::Acquired(held) = GroupOwnerLock::try_acquire(&lock_path) else {
+            panic!("fresh lock must be acquired");
+        };
+        assert!(matches!(
+            GroupOwnerLock::try_acquire(&lock_path),
+            GroupOwnerAcquire::HeldByPeer
+        ));
+        drop(held);
+        assert!(matches!(
+            GroupOwnerLock::try_acquire(&lock_path),
+            GroupOwnerAcquire::Acquired(_)
+        ));
+        std::fs::write(dir.join("not-a-dir"), "").unwrap();
+        assert!(matches!(
+            GroupOwnerLock::try_acquire(&dir.join("not-a-dir").join("x.lock")),
+            GroupOwnerAcquire::Io(_)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_test_group_owner_pid_reuse_is_detected_only_by_positive_name_mismatch() {
+        assert!(!pid_reused_by_other_executable(Some(CLI_EXECUTABLE_NAME)));
+        assert!(!pid_reused_by_other_executable(None));
+        assert!(pid_reused_by_other_executable(Some("Safari")));
+        assert!(executable_name_for_pid(std::process::id() as libc::pid_t).is_some());
     }
 
     #[test]

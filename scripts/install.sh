@@ -30,15 +30,17 @@ if [[ -L "${APP_DEST}" ]]; then
 fi
 
 APP_PARENT_RAW="$(dirname "${APP_DEST}")"
-if [[ ! -d "${APP_PARENT_RAW}" ]]; then
-  mkdir -p "${APP_PARENT_RAW}"
-fi
-if [[ ! -w "${APP_PARENT_RAW}" ]]; then
-  echo "Error: '${APP_PARENT_RAW}' is not writable by $(id -un)." >&2
+EXISTING_ANCESTOR="${APP_PARENT_RAW}"
+while [[ ! -d "${EXISTING_ANCESTOR}" ]]; do
+  EXISTING_ANCESTOR="$(dirname "${EXISTING_ANCESTOR}")"
+done
+if [[ ! -w "${EXISTING_ANCESTOR}" ]]; then
+  echo "Error: '${EXISTING_ANCESTOR}' is not writable by $(id -un)." >&2
   echo "Run with a writable per-user destination instead:" >&2
   echo "  MEOWSOUND_APP_DEST=\"\${HOME}/Applications/MeowSound.app\" ./scripts/install.sh" >&2
   exit 1
 fi
+mkdir -p "${APP_PARENT_RAW}"
 
 # Canonicalize parent directory so CLI symlinks and running-process matching use exact paths.
 APP_PARENT="$(cd "${APP_PARENT_RAW}" && pwd -P)"
@@ -57,10 +59,15 @@ if [[ -e "${APP_DEST}" ]]; then
   fi
 fi
 
-# Serialize concurrent installs targeting the same directory.
-LOCK_DIR="${APP_PARENT}/.meowsound-install.lock"
-if ! mkdir "${LOCK_DIR}" 2>/dev/null; then
-  echo "Error: another MeowSound install appears to be in progress (${LOCK_DIR})." >&2
+# Serialize installs with kernel flocks on the destination folder and on this checkout (whose
+# target/release bundle is shared). Locking directory descriptors creates no file and follows no
+# planted symlink; the kernel releases the locks when this script and its children exit.
+lock_dir_fd() {
+  perl -MFcntl=:flock -e 'open(my $fh, "<&=", $ARGV[0]) or exit 2; flock($fh, LOCK_EX | LOCK_NB) or exit 1' "$1"
+}
+exec 8<"${APP_PARENT}" 9<"${ROOT_DIR}"
+if ! lock_dir_fd 8 || ! lock_dir_fd 9; then
+  echo "Error: another MeowSound install is in progress for ${APP_PARENT} or ${ROOT_DIR}." >&2
   exit 1
 fi
 
@@ -69,7 +76,6 @@ cleanup() {
   if [[ -n "${STAGE_DIR}" && -d "${STAGE_DIR}" ]]; then
     rm -rf "${STAGE_DIR}"
   fi
-  rmdir "${LOCK_DIR}" 2>/dev/null || true
 }
 trap cleanup EXIT
 

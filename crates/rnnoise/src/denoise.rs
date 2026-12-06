@@ -9,6 +9,12 @@ pub struct DenoiseState<'model> {
     feat: crate::features::DenoiseFeatures,
 }
 
+impl std::fmt::Debug for DenoiseState<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DenoiseState").finish_non_exhaustive()
+    }
+}
+
 impl DenoiseState<'static> {
     /// A `DenoiseState` processes 480 samples (10 ms at 48 kHz) per frame.
     pub const FRAME_SIZE: usize = FRAME_SIZE;
@@ -44,8 +50,13 @@ impl<'model> DenoiseState<'model> {
     }
 
     /// Processes one 480-sample 48 kHz frame (scaled to 16-bit PCM float range `[-32768, 32767]`)
-    /// with zero heap allocations and zero locks.
-    pub fn process_frame(&mut self, output: &mut [f32], input: &[f32]) -> f32 {
+    /// with zero heap allocations, zero locks, and no panics, returning the voice-activity
+    /// probability. Frame sizes are enforced by the array types.
+    pub fn process_frame(
+        &mut self,
+        output: &mut [f32; FRAME_SIZE],
+        input: &[f32; FRAME_SIZE],
+    ) -> f32 {
         let mut g = [0.0; NB_BANDS];
         let mut gf = [1.0; FREQ_SIZE];
         let mut vad_prob = [0.0];
@@ -54,7 +65,7 @@ impl<'model> DenoiseState<'model> {
         let silence = self.feat.compute_frame_features();
         if !silence {
             self.rnn
-                .compute(&mut g[..], &mut vad_prob[..], self.feat.features());
+                .compute(&mut g, &mut vad_prob, self.feat.features());
             self.feat.pitch_filter(&g);
             for i in 0..NB_BANDS {
                 g[i] = g[i].max(0.6 * self.lastg[i]);

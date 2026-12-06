@@ -28,20 +28,22 @@ use meow_sound_dsp::{
 use tracing::{debug, warn};
 
 use crate::au::{
-    AppleSoundIsolationDenoiser, AuComponentId, AuEffectChain, AuSlotHandle, AuSlotSpec,
-    AuSlotStatus, MAX_AU_FRAMES,
+    AppleSoundIsolationDenoiser, AuComponentId, AuEffectChain, AuInstantiation, AuSlotHandle,
+    AuSlotSpec, AuSlotStatus, MAX_AU_FRAMES,
 };
-use crate::device::{is_meowsound_group_uid, resolve_device_by_uid};
-use crate::error::{HalError, Result};
+use crate::device::{
+    AudioObjectGetPropertyData, OwnedAggregateDevice, OwnedProcessTap, PRIVATE_AGG_UID_PREFIX,
+    is_meowsound_group_uid, is_meowsound_private_agg_uid, resolve_device_by_uid, stream_layout,
+};
+use crate::error::{HalError, K_AUDIO_HARDWARE_BAD_OBJECT_ERROR, Result};
 
-/// Core Audio error codes indicating the target device/object no longer exists, meaning the
-/// IOProc cannot fire again even if `AudioDeviceDestroyIOProcID` returned non-zero.
-const K_AUDIO_HARDWARE_BAD_OBJECT_ERR: i32 = u32::from_be_bytes(*b"!obj") as i32;
+/// `kAudioHardwareBadDeviceError` (`'!dev'`). With `'!obj'` it indicates the target device no
+/// longer exists, so the IOProc cannot fire again even if `AudioDeviceDestroyIOProcID` failed.
 const K_AUDIO_HARDWARE_BAD_DEVICE_ERR: i32 = u32::from_be_bytes(*b"!dev") as i32;
 
 fn is_ioproc_detached(status: i32) -> bool {
     status == 0
-        || status == K_AUDIO_HARDWARE_BAD_OBJECT_ERR
+        || status == K_AUDIO_HARDWARE_BAD_OBJECT_ERROR
         || status == K_AUDIO_HARDWARE_BAD_DEVICE_ERR
 }
 
@@ -174,6 +176,9 @@ struct IoProcContext {
     dsp: TapDspProcessor,
     /// Optional real-time neural voice denoiser (allocated off-RT and hot-swapped lock-free).
     denoiser: Option<Box<RtDenoiser>>,
+    /// Displaced denoiser waiting for `retired_denoiser` to free up so it is handed back to the
+    /// control thread instead of being dropped (or leaked) on the RT thread.
+    parked_denoiser: Option<Box<RtDenoiser>>,
     /// Optional real-time Audio Unit effect chain (pre-allocated on control thread).
     au_chain: Option<AuEffectChain>,
     /// First input buffer index belonging to our process tap (after any disabled hardware inputs).
@@ -289,65 +294,7 @@ unsafe extern "C" fn tap_io_proc(
         return os::Status::NO_ERR;
     }
 
-    // Adopt any freshly pre-allocated VoiceDenoiser posted by the control thread lock-free.
-    // Only pop `pending_denoiser` when we either have no current denoiser or `retired_denoiser`
-    // is free to accept the previous instance, guaranteeing we never drop or discard a pointer on RT.
-    if ctx.denoiser.is_none()
-        || ctx
-            .shared
-            .retired_denoiser
-            .load(Ordering::Acquire)
-            .is_null()
-    {
-        let pending_ptr = ctx
-            .shared
-            .pending_denoiser
-            .swap(ptr::null_mut(), Ordering::AcqRel);
-        if !pending_ptr.is_null() {
-            // SAFETY: `pending_ptr` was created via `Box::into_raw` on the control thread and
-            // transferred uniquely to this RT callback via `swap(null)`.
-            let new_dn = unsafe { Box::from_raw(pending_ptr) };
-            if let Some(old_dn) = ctx.denoiser.replace(new_dn) {
-                let old_raw = Box::into_raw(old_dn);
-                if ctx
-                    .shared
-                    .retired_denoiser
-                    .compare_exchange(
-                        ptr::null_mut(),
-                        old_raw,
-                        Ordering::SeqCst,
-                        Ordering::Acquire,
-                    )
-                    .is_err()
-                {
-                    // Guaranteed unreachable for single control producer, but defensively keep
-                    // ownership intact: restore `old_dn` and leave `new_dn` in `pending_denoiser`.
-                    // SAFETY: We still uniquely own `old_raw`.
-                    let restored = unsafe { Box::from_raw(old_raw) };
-                    if let Some(uninstalled) = ctx.denoiser.replace(restored) {
-                        let prev = ctx
-                            .shared
-                            .pending_denoiser
-                            .swap(Box::into_raw(uninstalled), Ordering::AcqRel);
-                        if !prev.is_null() {
-                            // Never drop on RT; replace active instance with `prev`.
-                            // SAFETY: `prev` was uniquely acquired via `swap`.
-                            let prev_dn = unsafe { Box::from_raw(prev) };
-                            let displaced = ctx.denoiser.replace(prev_dn);
-                            if let Some(d) = displaced {
-                                let _ = ctx.shared.retired_denoiser.compare_exchange(
-                                    ptr::null_mut(),
-                                    Box::into_raw(d),
-                                    Ordering::SeqCst,
-                                    Ordering::Acquire,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    adopt_pending_denoiser_rt(ctx);
 
     let est_frames = estimate_input_frames(in_bufs);
     // Only route through the stereo effects path (Voice Denoise / Audio Unit chain) when the
@@ -457,6 +404,71 @@ unsafe extern "C" fn tap_io_proc(
         .consecutive_zeros
         .store(stats.consecutive_zero_buffers, Ordering::Relaxed);
     os::Status::NO_ERR
+}
+
+/// Adopts any freshly pre-allocated denoiser posted by the control thread, lock-free and without
+/// dropping or leaking a `Box` on the RT thread. A displaced denoiser goes to `retired_denoiser`;
+/// should that mailbox be occupied it is parked in the context and handed over on a later callback.
+fn adopt_pending_denoiser_rt(ctx: &mut IoProcContext) {
+    if ctx.parked_denoiser.is_some()
+        && ctx
+            .shared
+            .retired_denoiser
+            .load(Ordering::Acquire)
+            .is_null()
+        && let Some(parked) = ctx.parked_denoiser.take()
+    {
+        let raw = Box::into_raw(parked);
+        if ctx
+            .shared
+            .retired_denoiser
+            .compare_exchange(ptr::null_mut(), raw, Ordering::SeqCst, Ordering::Acquire)
+            .is_err()
+        {
+            // SAFETY: CAS failed so we still uniquely own `raw`.
+            ctx.parked_denoiser = Some(unsafe { Box::from_raw(raw) });
+        }
+    }
+
+    // Only pop `pending_denoiser` when a displaced instance is guaranteed somewhere to go.
+    let can_adopt = ctx.parked_denoiser.is_none()
+        && (ctx.denoiser.is_none()
+            || ctx
+                .shared
+                .retired_denoiser
+                .load(Ordering::Acquire)
+                .is_null());
+    if !can_adopt {
+        return;
+    }
+    let pending_ptr = ctx
+        .shared
+        .pending_denoiser
+        .swap(ptr::null_mut(), Ordering::AcqRel);
+    if pending_ptr.is_null() {
+        return;
+    }
+    // SAFETY: `pending_ptr` was created via `Box::into_raw` on the control thread and
+    // transferred uniquely to this RT callback via `swap(null)`.
+    let new_dn = unsafe { Box::from_raw(pending_ptr) };
+    if let Some(old_dn) = ctx.denoiser.replace(new_dn) {
+        let old_raw = Box::into_raw(old_dn);
+        if ctx
+            .shared
+            .retired_denoiser
+            .compare_exchange(
+                ptr::null_mut(),
+                old_raw,
+                Ordering::SeqCst,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            // SAFETY: CAS failed so we still uniquely own `old_raw`; `parked_denoiser` was
+            // verified empty above.
+            ctx.parked_denoiser = Some(unsafe { Box::from_raw(old_raw) });
+        }
+    }
 }
 
 /// Retires an idle `VoiceDenoiser` from the RT callback back to the control thread for off-RT
@@ -1143,22 +1155,159 @@ fn zero_all_outputs(out_bufs: &mut [RawAudioBuffer]) {
     }
 }
 
+/// `kAudioStreamTerminalTypeUnknown`: what a process tap's stream reports on the aggregate, while
+/// the aggregate's hardware streams carry their sub-device stream's terminal type.
+const STREAM_TERMINAL_UNKNOWN: u32 = 0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InputStreamDesc {
+    channels: u32,
+    /// `kAudioStreamPropertyTerminalType`, or `None` when it could not be read.
+    terminal: Option<u32>,
+}
+
+/// Input-scope `kAudioDevicePropertyStreams` object IDs of `dev`, in stream-configuration order.
+fn input_stream_ids(dev: ca::Device) -> Option<Vec<u32>> {
+    let addr = ca::PropSelector::DEVICE_STREAMS.addr(ca::PropScope::INPUT, ca::PropElement::MAIN);
+    let size = dev.prop_size(&addr).ok()?;
+    let mut ids = vec![0u32; size as usize / std::mem::size_of::<u32>()];
+    if ids.is_empty() {
+        return Some(ids);
+    }
+    let mut io_size = std::mem::size_of_val(ids.as_slice()) as u32;
+    // SAFETY: `ids` provides `io_size` writable bytes of `AudioStreamID` (`u32`) storage, and Core
+    // Audio reports the bytes actually written back through `io_size`.
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            dev.0.0,
+            std::ptr::addr_of!(addr),
+            0,
+            std::ptr::null(),
+            std::ptr::addr_of_mut!(io_size),
+            ids.as_mut_ptr().cast(),
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    ids.truncate(io_size as usize / std::mem::size_of::<u32>());
+    Some(ids)
+}
+
+/// Channel count and terminal type of every input stream of `dev`, or `None` if the stream
+/// configuration cannot be read. Terminal types are `None` when the stream objects cannot be
+/// matched one-to-one with the configuration's buffers.
+fn input_stream_descs(dev: ca::Device) -> Option<Vec<InputStreamDesc>> {
+    let channels = stream_layout(dev, ca::PropScope::INPUT)?;
+    let ids = input_stream_ids(dev).filter(|ids| ids.len() == channels.len());
+    Some(
+        channels
+            .iter()
+            .enumerate()
+            .map(|(idx, &ch)| InputStreamDesc {
+                channels: ch,
+                terminal: ids.as_ref().and_then(|ids| {
+                    ca::Obj(ids[idx])
+                        .prop::<u32>(&ca::PropSelector::STREAM_TERMINAL_TYPE.global_addr())
+                        .ok()
+                }),
+            })
+            .collect(),
+    )
+}
+
+/// Concatenated input stream descriptions of the hardware sub-devices, in aggregate order, or
+/// `None` if any member's input layout cannot be read.
+fn hardware_input_layout(devs: &[ca::Device]) -> Option<Vec<InputStreamDesc>> {
+    let mut all = Vec::new();
+    for &dev in devs {
+        all.extend(input_stream_descs(dev)?);
+    }
+    Some(all)
+}
+
+/// Locates the tap's input streams only when the hardware input layout read right after aggregate
+/// creation matches the snapshot taken before it, so a sub-device that gained or lost input
+/// streams in between can never be mistaken for the tap.
+fn locate_tap_input_streams_if_stable(
+    hw_before: Option<&[InputStreamDesc]>,
+    hw_after: Option<&[InputStreamDesc]>,
+    agg_inputs: Option<&[InputStreamDesc]>,
+) -> Option<(usize, usize)> {
+    if hw_before? != hw_after? {
+        return None;
+    }
+    locate_tap_input_streams(hw_before, agg_inputs)
+}
+
+/// Locates the tap's input streams `(start, count)` inside the aggregate's input stream list.
+///
+/// The aggregate must expose exactly the hardware sub-devices' input streams (same order and
+/// channel counts) followed by at least one tap stream, no trailing stream may report a known
+/// (hardware) terminal type, and the split must be provable:
+/// - if no trailing stream has a channel count found among the hardware streams, channel counts
+///   alone tell tap and hardware streams apart;
+/// - otherwise (e.g. a stereo microphone next to the stereo tap) every hardware stream must report
+///   a known terminal type mirrored by its aggregate stream, and every trailing stream the
+///   unknown terminal type a tap reports.
+///
+/// The aggregate republishes sub-device streams as its own stream objects, so object IDs cannot
+/// prove provenance. Unknown layouts and anything unproven return `None` so the caller fails
+/// closed instead of risking enabling a microphone.
+fn locate_tap_input_streams(
+    hw_inputs: Option<&[InputStreamDesc]>,
+    agg_inputs: Option<&[InputStreamDesc]>,
+) -> Option<(usize, usize)> {
+    let (hw, agg) = (hw_inputs?, agg_inputs?);
+    if agg.len() <= hw.len() {
+        return None;
+    }
+    let (agg_hw, agg_tap) = agg.split_at(hw.len());
+    if agg_tap
+        .iter()
+        .any(|s| s.channels == 0 || s.terminal.is_some_and(|t| t != STREAM_TERMINAL_UNKNOWN))
+        || agg_hw.iter().zip(hw).any(|(a, h)| a.channels != h.channels)
+    {
+        return None;
+    }
+    let counts_ambiguous = agg_tap
+        .iter()
+        .any(|t| hw.iter().any(|h| h.channels == t.channels));
+    let terminals_prove_split = || {
+        agg_tap
+            .iter()
+            .all(|t| t.terminal == Some(STREAM_TERMINAL_UNKNOWN))
+            && agg_hw.iter().zip(hw).all(|(a, h)| {
+                h.terminal
+                    .is_some_and(|ht| ht != STREAM_TERMINAL_UNKNOWN && a.terminal == Some(ht))
+            })
+    };
+    (!counts_ambiguous || terminals_prove_split()).then_some((hw.len(), agg_tap.len()))
+}
+
+/// `kAudioDevicePropertyIOProcStreamUsage` flags enabling only `[tap_start, tap_start + tap_count)`.
+fn tap_only_stream_usage(total_streams: usize, tap_start: usize, tap_count: usize) -> Vec<u32> {
+    (0..total_streams)
+        .map(|idx| u32::from(idx >= tap_start && idx - tap_start < tap_count))
+        .collect()
+}
+
 /// Disables all non-tap hardware input streams on the aggregate device via
 /// `kAudioDevicePropertyIOProcStreamUsage` so duplex headsets/interfaces never open
 /// their microphone or pollute the IOProc input buffer list.
 fn configure_tap_only_input_stream_usage(
     agg_device_id: u32,
     io_proc_id: *mut c_void,
-    hw_input_streams: usize,
-    total_input_streams: usize,
+    stream_enabled: &[u32],
 ) -> Result<()> {
+    let total_input_streams = stream_enabled.len();
     if total_input_streams == 0 {
         return Ok(());
     }
     let ptr_size = std::mem::size_of::<*mut c_void>();
     let u32_size = std::mem::size_of::<u32>();
     let header_size = ptr_size + u32_size;
-    let total_size = header_size + total_input_streams * u32_size;
+    let total_size = header_size + std::mem::size_of_val(stream_enabled);
     let mut storage = vec![0u64; total_size.div_ceil(std::mem::size_of::<u64>())];
     let base_ptr = storage.as_mut_ptr().cast::<u8>();
 
@@ -1175,8 +1324,7 @@ fn configure_tap_only_input_stream_usage(
             base_ptr.add(ptr_size),
             u32_size,
         );
-        for idx in 0..total_input_streams {
-            let enabled: u32 = u32::from(idx >= hw_input_streams);
+        for (idx, &enabled) in stream_enabled.iter().enumerate() {
             std::ptr::copy_nonoverlapping(
                 enabled.to_ne_bytes().as_ptr(),
                 base_ptr.add(header_size + idx * u32_size),
@@ -1230,14 +1378,23 @@ pub struct ProcessTapSession {
     ctx_ptr: *mut IoProcContext,
     io_proc_id: *mut c_void,
     agg_device_id: u32,
-    agg_device: Option<ca::AggregateDevice>,
-    tap: ca::TapGuard,
+    agg_device: Option<OwnedAggregateDevice>,
+    tap: OwnedProcessTap,
     tap_desc: arc::R<ca::TapDesc>,
 }
 
-// SAFETY: `ProcessTapSession` is only mutated on the engine control thread;
-// `ctx_ptr` is accessed exclusively by Core Audio's RT thread while running and freed in Drop
-// only after `AudioDeviceStop` + `AudioDeviceDestroyIOProcID` complete synchronously.
+// SAFETY: `ProcessTapSession` is owned, used, and dropped by one thread at a time (the engine
+// control thread), and every field is safe to move between threads under that discipline:
+// - `ctx_ptr` is accessed exclusively by Core Audio's RT thread while running and freed in Drop
+//   only after `AudioDeviceStop` + `AudioDeviceDestroyIOProcID` complete synchronously; `shared`
+//   is an `Arc` of atomics.
+// - `io_proc_id`, `agg_device` and `tap` are plain Core Audio object IDs/handles; the HAL APIs
+//   taking them (`AudioDeviceStop`, `AudioHardwareDestroy*`, tap property get/set) are callable
+//   from any thread, and nothing here caches thread-affine state.
+// - `tap_desc` is a retained `CATapDescription` (an `NSObject`) touched only through `&mut self`
+//   in `update_processes`, so it is never accessed concurrently; Objective-C retain/release is
+//   thread-safe.
+// - `au_handles` are `Arc`s of atomics; `AuEffectChain` lives inside `ctx_ptr` (see its own impl).
 unsafe impl Send for ProcessTapSession {}
 
 impl std::fmt::Debug for ProcessTapSession {
@@ -1353,6 +1510,28 @@ impl ProcessTapSession {
         initial: &TapInitialDsp,
         prebuilt_au: Option<PrebuiltAuChain>,
     ) -> Result<Self> {
+        Self::start_with_dsp_and_au_observed(
+            app_key,
+            process_obj_ids,
+            output_uid,
+            hw_output_uids,
+            initial,
+            prebuilt_au,
+            &mut |_, _| {},
+        )
+    }
+
+    /// [`Self::start_with_dsp_and_au`], reporting each Audio Unit slot instantiation to
+    /// `au_observer` when the chain has to be (re)built at the negotiated sample rate.
+    pub fn start_with_dsp_and_au_observed(
+        app_key: String,
+        process_obj_ids: Vec<u32>,
+        output_uid: String,
+        hw_output_uids: Vec<String>,
+        initial: &TapInitialDsp,
+        prebuilt_au: Option<PrebuiltAuChain>,
+        au_observer: &mut dyn FnMut(usize, AuInstantiation),
+    ) -> Result<Self> {
         if process_obj_ids.is_empty() {
             return Err(HalError::EmptyProcessList);
         }
@@ -1360,17 +1539,14 @@ impl ProcessTapSession {
             return Err(HalError::DeviceNotFound(output_uid));
         }
 
-        // Resolve all hardware sub-devices, reject nested aggregates/groups, sum actual hardware
-        // input stream counts, and derive stacked output buffer roles from each member's layout.
+        // Resolve all hardware sub-devices, reject nested aggregates/groups, collect hardware input
+        // stream layouts, and derive stacked output buffer roles from each member's layout.
         let mut primary_sample_rate = 48_000.0_f32;
-        let mut summed_hw_input_streams = 0usize;
+        let mut hw_devs = Vec::with_capacity(hw_output_uids.len());
         let mut stacked_buf_roles = [StackedOutRole::Zero; MAX_STACKED_OUT_BUFS];
         let mut stacked_buf_role_count = 0usize;
         for (idx, uid) in hw_output_uids.iter().enumerate() {
-            if is_meowsound_group_uid(uid)
-                || uid.starts_with("dev.meowsound.agg.")
-                || uid.starts_with("dev.soundmix.agg.")
-            {
+            if is_meowsound_group_uid(uid) || is_meowsound_private_agg_uid(uid) {
                 return Err(HalError::DeviceNotFound(format!(
                     "nested aggregate sub-device not allowed: {uid}"
                 )));
@@ -1384,20 +1560,8 @@ impl ProcessTapSession {
             if idx == 0 {
                 primary_sample_rate = dev.nominal_sample_rate().unwrap_or(48_000.0) as f32;
             }
-            let in_streams = dev.input_stream_cfg().map_or(0, |cfg| cfg.number_buffers());
-            summed_hw_input_streams = summed_hw_input_streams.saturating_add(in_streams);
-
-            if let Ok(out_cfg) = dev.output_stream_cfg() {
-                let n_bufs = out_cfg.number_buffers();
-                let mut ch_counts = Vec::with_capacity(n_bufs);
-                for b in 0..n_bufs {
-                    ch_counts.push(
-                        out_cfg
-                            .buffers()
-                            .get(b)
-                            .map_or(0, |buf| buf.number_channels),
-                    );
-                }
+            hw_devs.push(dev);
+            if let Some(ch_counts) = stream_layout(dev, ca::PropScope::OUTPUT) {
                 append_member_output_roles(
                     &ch_counts,
                     &mut stacked_buf_roles,
@@ -1406,6 +1570,7 @@ impl ProcessTapSession {
             }
         }
 
+        let hw_inputs = hardware_input_layout(&hw_devs);
         let is_stacked = hw_output_uids.len() > 1;
 
         let ns_procs = build_ns_process_array(&process_obj_ids);
@@ -1415,6 +1580,7 @@ impl ProcessTapSession {
 
         let tap = tap_desc
             .create_process_tap()
+            .map(OwnedProcessTap::new)
             .map_err(|e| HalError::from_status(e.0.get(), "create_process_tap"))?;
         let tap_uid = tap
             .uid()
@@ -1467,7 +1633,7 @@ impl ProcessTapSession {
         );
 
         let agg_uid_str = format!(
-            "dev.meowsound.agg.{}.{}",
+            "{PRIVATE_AGG_UID_PREFIX}{}.{}",
             sanitize_uid_fragment(&app_key),
             cf::Uuid::new().to_cf_string()
         );
@@ -1502,8 +1668,9 @@ impl ProcessTapSession {
         );
 
         let agg_device = ca::AggregateDevice::with_desc(&agg_dict)
+            .map(|dev| OwnedAggregateDevice::new(dev, "ProcessTapSession"))
             .map_err(|e| HalError::from_status(e.0.get(), "AggregateDevice::with_desc"))?;
-        let agg_device_id = agg_device.0.0;
+        let agg_device_id = agg_device.id();
         // Prefer the aggregate device's actual negotiated nominal sample rate when available.
         if let Ok(agg_sr) = agg_device.nominal_sample_rate()
             && agg_sr.is_finite()
@@ -1512,12 +1679,25 @@ impl ProcessTapSession {
             primary_sample_rate = agg_sr as f32;
         }
 
-        let total_input_streams = agg_device
-            .input_stream_cfg()
-            .map_or(summed_hw_input_streams + 1, |cfg| cfg.number_buffers());
-        let hw_input_streams = summed_hw_input_streams.min(total_input_streams);
-        let tap_input_start = hw_input_streams;
-        let tap_input_count = total_input_streams.saturating_sub(tap_input_start).max(1);
+        let agg_as_device: &ca::Device = &agg_device;
+        let agg_inputs = input_stream_descs(*agg_as_device);
+        let hw_inputs_now = hardware_input_layout(&hw_devs);
+        let Some((tap_input_start, tap_input_count)) = locate_tap_input_streams_if_stable(
+            hw_inputs.as_deref(),
+            hw_inputs_now.as_deref(),
+            agg_inputs.as_deref(),
+        ) else {
+            warn!(
+                app = %app_key,
+                hw_inputs = ?hw_inputs,
+                hw_inputs_now = ?hw_inputs_now,
+                agg_inputs = ?agg_inputs,
+                "Cannot identify the tap's input streams on the aggregate; not starting so no hardware input is ever enabled"
+            );
+            return Err(HalError::InvalidBufferLayout);
+        };
+        let hw_input_streams = tap_input_start;
+        let total_input_streams = tap_input_start + tap_input_count;
 
         let clean_denoise_strength = sanitize_denoise_strength(initial.denoise_strength);
         let denoise_is_active = initial.denoise_enabled
@@ -1550,7 +1730,11 @@ impl ProcessTapSession {
             Some((sr, chain, handles)) if (sr - f64::from(primary_sample_rate)).abs() < 1.0 => {
                 (chain, handles)
             }
-            _ => AuEffectChain::build(&initial.au_effects, f64::from(primary_sample_rate)),
+            _ => AuEffectChain::build_observed(
+                &initial.au_effects,
+                f64::from(primary_sample_rate),
+                au_observer,
+            ),
         };
         // Lazy RAM: allocate neural Voice Denoise ONLY when actively enabled (>1% strength).
         let denoiser = denoise_is_active.then(|| {
@@ -1582,6 +1766,7 @@ impl ProcessTapSession {
                 primary_sample_rate,
             ),
             denoiser,
+            parked_denoiser: None,
             au_chain,
             tap_input_start,
             tap_input_count,
@@ -1615,8 +1800,7 @@ impl ProcessTapSession {
             && let Err(err) = configure_tap_only_input_stream_usage(
                 agg_device_id,
                 io_proc_id,
-                hw_input_streams,
-                total_input_streams,
+                &tap_only_stream_usage(total_input_streams, tap_input_start, tap_input_count),
             )
         {
             shared.disarmed.store(true, Ordering::Release);
@@ -1849,9 +2033,11 @@ impl ProcessTapSession {
         }
         let ns_procs = build_ns_process_array(&process_obj_ids);
         self.tap_desc.set_processes(&ns_procs);
-        self.tap
-            .set_desc(self.tap_desc.retained())
-            .map_err(|e| HalError::from_status(e.0.get(), "tap.set_desc"))?;
+        if let Err(e) = self.tap.set_desc(self.tap_desc.retained()) {
+            self.tap_desc
+                .set_processes(&build_ns_process_array(&self.process_obj_ids));
+            return Err(HalError::from_status(e.0.get(), "tap.set_desc"));
+        }
         self.process_obj_ids = process_obj_ids;
         debug!(app = %self.app_key, procs = ?self.process_obj_ids, "Updated tap process list");
         Ok(())
@@ -2031,6 +2217,7 @@ mod tests {
             shared,
             dsp: TapDspProcessor::new(1.0, 48_000.0),
             denoiser: None,
+            parked_denoiser: None,
             au_chain: None,
             tap_input_start: 0,
             tap_input_count: 1,
@@ -2105,6 +2292,7 @@ mod tests {
             denoiser: Some(Box::new(RtDenoiser::Rnnoise(VoiceDenoiser::new(
                 48_000.0, false, 1.0, 512,
             )))),
+            parked_denoiser: None,
             au_chain: None,
             tap_input_start: 0,
             tap_input_count: 1,
@@ -2164,6 +2352,7 @@ mod tests {
             denoiser: Some(Box::new(RtDenoiser::Rnnoise(VoiceDenoiser::new(
                 48_000.0, true, 1.0, 512,
             )))),
+            parked_denoiser: None,
             au_chain: None,
             tap_input_start: 0,
             tap_input_count: 2,
@@ -2224,5 +2413,249 @@ mod tests {
                 "sample {idx} corrupted: got {got}, expected {expected}, out={stereo_out:?}"
             );
         }
+    }
+
+    fn rnnoise_box() -> Box<RtDenoiser> {
+        Box::new(RtDenoiser::Rnnoise(VoiceDenoiser::new(
+            48_000.0, false, 1.0, 512,
+        )))
+    }
+
+    fn take_mailbox(slot: &AtomicPtr<RtDenoiser>) -> Option<Box<RtDenoiser>> {
+        let raw = slot.swap(ptr::null_mut(), Ordering::SeqCst);
+        // SAFETY: Test-only exclusive reclaim of a pointer published via `Box::into_raw`.
+        (!raw.is_null()).then(|| unsafe { Box::from_raw(raw) })
+    }
+
+    #[test]
+    fn pending_denoiser_adoption_never_drops_or_leaks_displaced_instances() {
+        let shared = Arc::new(RtShared {
+            params: AtomicGainParams::new(1.0, false),
+            eq_params: AtomicEqParams::default(),
+            denoise_params: AtomicDenoiseParams::new(true, 1.0),
+            pending_denoiser: AtomicPtr::new(ptr::null_mut()),
+            retired_denoiser: AtomicPtr::new(ptr::null_mut()),
+            denoise_live: AtomicBool::new(false),
+            meter: AtomicVuMeter::new(),
+            heartbeat: AtomicU64::new(0),
+            consecutive_zeros: AtomicU32::new(0),
+            unsupported_layout: AtomicBool::new(false),
+            ever_saw_nonzero_input: AtomicBool::new(false),
+            disarmed: AtomicBool::new(false),
+        });
+        let current = rnnoise_box();
+        let current_addr = std::ptr::from_ref::<RtDenoiser>(&current);
+        let mut ctx = IoProcContext {
+            shared: Arc::clone(&shared),
+            dsp: TapDspProcessor::new(1.0, 48_000.0),
+            denoiser: Some(current),
+            parked_denoiser: None,
+            au_chain: None,
+            tap_input_start: 0,
+            tap_input_count: 1,
+            is_stacked: false,
+            stacked_buf_roles: [StackedOutRole::Zero; MAX_STACKED_OUT_BUFS],
+            stacked_buf_role_count: 0,
+        };
+
+        // Retired mailbox occupied: the pending instance must stay queued.
+        shared
+            .retired_denoiser
+            .store(Box::into_raw(rnnoise_box()), Ordering::SeqCst);
+        let pending = Box::into_raw(rnnoise_box());
+        shared.pending_denoiser.store(pending, Ordering::SeqCst);
+        adopt_pending_denoiser_rt(&mut ctx);
+        assert_eq!(shared.pending_denoiser.load(Ordering::SeqCst), pending);
+        assert!(take_mailbox(&shared.retired_denoiser).is_some());
+
+        // Mailbox free: adopt pending, hand the displaced instance back via `retired_denoiser`.
+        adopt_pending_denoiser_rt(&mut ctx);
+        assert!(shared.pending_denoiser.load(Ordering::SeqCst).is_null());
+        assert!(
+            ctx.denoiser
+                .as_deref()
+                .is_some_and(|d| std::ptr::eq(d, pending))
+        );
+        let retired = take_mailbox(&shared.retired_denoiser).expect("displaced denoiser retired");
+        assert!(std::ptr::eq(&raw const *retired, current_addr));
+
+        // A parked instance is handed over first and blocks adoption until it has a home.
+        ctx.parked_denoiser = Some(rnnoise_box());
+        shared
+            .retired_denoiser
+            .store(Box::into_raw(rnnoise_box()), Ordering::SeqCst);
+        let pending2 = Box::into_raw(rnnoise_box());
+        shared.pending_denoiser.store(pending2, Ordering::SeqCst);
+        adopt_pending_denoiser_rt(&mut ctx);
+        assert!(ctx.parked_denoiser.is_some());
+        assert_eq!(shared.pending_denoiser.load(Ordering::SeqCst), pending2);
+        assert!(take_mailbox(&shared.retired_denoiser).is_some());
+        adopt_pending_denoiser_rt(&mut ctx);
+        assert!(ctx.parked_denoiser.is_none());
+        assert!(take_mailbox(&shared.retired_denoiser).is_some());
+        adopt_pending_denoiser_rt(&mut ctx);
+        assert!(
+            ctx.denoiser
+                .as_deref()
+                .is_some_and(|d| std::ptr::eq(d, pending2))
+        );
+        assert!(take_mailbox(&shared.retired_denoiser).is_some());
+        assert!(shared.pending_denoiser.load(Ordering::SeqCst).is_null());
+    }
+
+    const MIC: u32 = 0x0201;
+
+    fn streams(channels: &[u32]) -> Vec<InputStreamDesc> {
+        channels
+            .iter()
+            .map(|&channels| InputStreamDesc {
+                channels,
+                terminal: None,
+            })
+            .collect()
+    }
+
+    fn typed(streams: &[(u32, u32)]) -> Vec<InputStreamDesc> {
+        streams
+            .iter()
+            .map(|&(channels, terminal)| InputStreamDesc {
+                channels,
+                terminal: Some(terminal),
+            })
+            .collect()
+    }
+
+    fn locate(hw: Option<&[u32]>, agg: Option<&[u32]>) -> Option<(usize, usize)> {
+        let hw = hw.map(streams);
+        let agg = agg.map(streams);
+        locate_tap_input_streams(hw.as_deref(), agg.as_deref())
+    }
+
+    #[test]
+    fn tap_streams_located_only_when_channel_counts_prove_the_split() {
+        // Duplex headset (1 mono mic stream) + stereo tap.
+        assert_eq!(locate(Some(&[1]), Some(&[1, 2])), Some((1, 1)));
+        // Output-only hardware reports an empty input layout.
+        assert_eq!(locate(Some(&[]), Some(&[2])), Some((0, 1)));
+        // MacBook microphone (3 channels) + stereo tap.
+        assert_eq!(locate(Some(&[3]), Some(&[3, 2])), Some((1, 1)));
+        assert_eq!(locate(Some(&[1]), None), None);
+        assert_eq!(locate(Some(&[1]), Some(&[2, 1])), None);
+        assert_eq!(locate(Some(&[1, 1]), Some(&[1, 1])), None);
+        assert_eq!(locate(Some(&[1]), Some(&[1, 0])), None);
+        assert_eq!(locate(Some(&[]), Some(&[])), None);
+    }
+
+    #[test]
+    fn unknown_hardware_layout_fails_closed() {
+        assert_eq!(locate(None, Some(&[2])), None);
+        assert_eq!(locate(None, Some(&[1, 2])), None);
+    }
+
+    #[test]
+    fn equal_channel_counts_fail_closed_without_terminal_proof() {
+        // Stereo microphone + stereo tap: `[2, 2]` cannot tell which stream is the tap.
+        assert_eq!(locate(Some(&[2]), Some(&[2, 2])), None);
+        assert_eq!(locate(Some(&[2, 1]), Some(&[2, 1, 2])), None);
+        let hw = typed(&[(2, MIC)]);
+        let partially_read = [
+            typed(&[(2, MIC)])[0],
+            InputStreamDesc {
+                channels: 2,
+                terminal: None,
+            },
+        ];
+        assert_eq!(
+            locate_tap_input_streams(Some(&hw), Some(&partially_read)),
+            None
+        );
+    }
+
+    #[test]
+    fn terminal_types_disambiguate_equal_channel_counts() {
+        let hw = typed(&[(2, MIC)]);
+        assert_eq!(
+            locate_tap_input_streams(Some(&hw), Some(&typed(&[(2, MIC), (2, 0)]))),
+            Some((1, 1))
+        );
+        // Tap placed first: the trailing stream carries the microphone terminal type.
+        assert_eq!(
+            locate_tap_input_streams(Some(&hw), Some(&typed(&[(2, 0), (2, MIC)]))),
+            None
+        );
+        // A hardware stream of unknown terminal type is indistinguishable from the tap.
+        let unknown_hw = typed(&[(2, 0)]);
+        assert_eq!(
+            locate_tap_input_streams(Some(&unknown_hw), Some(&typed(&[(2, 0), (2, 0)]))),
+            None
+        );
+        // The aggregate must mirror the hardware stream's terminal type.
+        assert_eq!(
+            locate_tap_input_streams(Some(&hw), Some(&typed(&[(2, 0x0202), (2, 0)]))),
+            None
+        );
+        let stacked = typed(&[(2, MIC), (1, 0x0402)]);
+        assert_eq!(
+            locate_tap_input_streams(
+                Some(&stacked),
+                Some(&typed(&[(2, MIC), (1, 0x0402), (2, 0)]))
+            ),
+            Some((2, 1))
+        );
+    }
+
+    #[test]
+    fn trailing_stream_with_a_hardware_terminal_type_is_never_classified_as_tap() {
+        // Output device gained a stereo microphone after its input layout was sampled empty.
+        let agg = typed(&[(2, MIC), (2, 0)]);
+        assert_eq!(locate_tap_input_streams(Some(&[]), Some(&agg)), None);
+        assert_eq!(
+            locate_tap_input_streams(Some(&[]), Some(&typed(&[(1, MIC), (2, 0)]))),
+            None
+        );
+        assert_eq!(
+            locate_tap_input_streams(Some(&[]), Some(&typed(&[(2, 0)]))),
+            Some((0, 1))
+        );
+    }
+
+    #[test]
+    fn hardware_input_layout_change_across_aggregate_creation_fails_closed() {
+        let empty: [InputStreamDesc; 0] = [];
+        let gained = typed(&[(2, MIC)]);
+        let untyped_agg = streams(&[2, 2]);
+        assert_eq!(locate(Some(&[]), Some(&[2, 2])), Some((0, 2)));
+        assert_eq!(
+            locate_tap_input_streams_if_stable(Some(&empty), Some(&gained), Some(&untyped_agg)),
+            None
+        );
+        assert_eq!(
+            locate_tap_input_streams_if_stable(Some(&empty), None, Some(&untyped_agg)),
+            None
+        );
+        assert_eq!(
+            locate_tap_input_streams_if_stable(None, None, Some(&streams(&[2]))),
+            None
+        );
+        let headset = typed(&[(1, MIC)]);
+        assert_eq!(
+            locate_tap_input_streams_if_stable(
+                Some(&headset),
+                Some(&headset),
+                Some(&typed(&[(1, MIC), (2, 0)]))
+            ),
+            Some((1, 1))
+        );
+        assert_eq!(
+            locate_tap_input_streams_if_stable(Some(&empty), Some(&empty), Some(&streams(&[2]))),
+            Some((0, 1))
+        );
+    }
+
+    #[test]
+    fn stream_usage_enables_only_the_tap_range() {
+        assert_eq!(tap_only_stream_usage(3, 2, 1), vec![0, 0, 1]);
+        assert_eq!(tap_only_stream_usage(4, 1, 2), vec![0, 1, 1, 0]);
+        assert_eq!(tap_only_stream_usage(1, 0, 1), vec![1]);
     }
 }

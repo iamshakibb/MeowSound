@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
 use crate::util::{relu, sigmoid_approx, tansig_approx, zip3};
+use crate::{NB_BANDS, NB_FEATURES};
 
 const MAX_NEURONS: usize = 128;
 
@@ -54,6 +55,17 @@ pub struct RnnModel {
     pub(crate) vad_output: DenseLayer,
 }
 
+impl std::fmt::Debug for RnnModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RnnModel")
+            .field("input_neurons", &self.input_dense.nb_neurons)
+            .field("vad_neurons", &self.vad_gru.nb_neurons)
+            .field("noise_neurons", &self.noise_gru.nb_neurons)
+            .field("denoise_neurons", &self.denoise_gru.nb_neurons)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone)]
 pub struct RnnState<'model> {
     model: Cow<'model, RnnModel>,
@@ -71,17 +83,11 @@ impl RnnModel {
         bytes: &'a [u8],
         moo: fn(&'a [u8]) -> Cow<'static, [u8]>,
     ) -> Option<RnnModel> {
-        let read_array = |bytes: &'a [u8], len: usize| -> Option<(Cow<'static, [u8]>, &[u8])> {
-            if bytes.len() >= len {
-                Some((moo(&bytes[..len]), &bytes[len..]))
-            } else {
-                None
-            }
-        };
-
+        /// Layer sizes are stored as non-negative `i8`; zero-width layers are rejected so every
+        /// accepted model has non-empty weight strides.
         fn unsigned(b: u8) -> Option<usize> {
             let s = b as i8;
-            if s >= 0 { Some(s as usize) } else { None }
+            if s > 0 { Some(s as usize) } else { None }
         }
 
         fn act(x: u8) -> Option<Activation> {
@@ -92,6 +98,14 @@ impl RnnModel {
                 _ => None,
             }
         }
+
+        let read_array = |bytes: &'a [u8], len: usize| -> Option<(Cow<'static, [u8]>, &[u8])> {
+            if bytes.len() >= len {
+                Some((moo(&bytes[..len]), &bytes[len..]))
+            } else {
+                None
+            }
+        };
 
         let read_dense = |bytes: &'a [u8]| -> Option<(DenseLayer, &[u8])> {
             if bytes.len() < 3 {
@@ -105,10 +119,10 @@ impl RnnModel {
             let (bias, bytes) = read_array(bytes, nb_neurons)?;
 
             let layer = DenseLayer {
+                bias,
+                input_weights,
                 nb_inputs,
                 nb_neurons,
-                input_weights,
-                bias,
                 activation,
             };
             Some((layer, bytes))
@@ -127,11 +141,11 @@ impl RnnModel {
             let (bias, bytes) = read_array(bytes, 3 * nb_neurons)?;
 
             let layer = GruLayer {
-                nb_inputs,
-                nb_neurons,
+                bias,
                 input_weights,
                 recurrent_weights,
-                bias,
+                nb_inputs,
+                nb_neurons,
                 activation,
             };
             Some((layer, bytes))
@@ -186,7 +200,7 @@ impl RnnModel {
 impl Default for RnnModel {
     fn default() -> RnnModel {
         let bytes: &'static [u8] = include_bytes!("weights.rnn");
-        RnnModel::from_static_bytes(bytes).unwrap()
+        RnnModel::from_static_bytes(bytes).expect("embedded RNNoise weights are well-formed")
     }
 }
 
@@ -250,7 +264,7 @@ impl GruLayer {
         copy_i8(&mut z[0..n], &self.bias[0..n]);
         self.input_submatrix(0).mul_add(&mut z[0..n], input);
         self.rec_submatrix(0).mul_add(&mut z[0..n], &state[..]);
-        for z in z[0..n].iter_mut() {
+        for z in &mut z[0..n] {
             *z = sigmoid_approx(WEIGHTS_SCALE * *z);
         }
 
@@ -297,9 +311,12 @@ impl<'model> RnnState<'model> {
         self.denoise_gru_state.fill(0.0);
     }
 
-    pub fn compute(&mut self, gains: &mut [f32], vad: &mut [f32], input: &[f32]) {
-        assert_eq!(input.len(), INPUT_SIZE);
-
+    pub fn compute(
+        &mut self,
+        gains: &mut [f32; NB_BANDS],
+        vad: &mut [f32; 1],
+        input: &[f32; NB_FEATURES],
+    ) {
         let mut buf = [0.0; MAX_NEURONS * 3];
         let mut denoise_buf = [0.0; MAX_NEURONS * 3];
         let model = &self.model;
@@ -336,8 +353,6 @@ impl<'model> RnnState<'model> {
     }
 }
 
-const INPUT_SIZE: usize = 42;
-
 fn copy(dst: &mut [f32], src: &[f32]) {
     for (x, y) in dst.iter_mut().zip(src) {
         *x = *y;
@@ -356,7 +371,7 @@ struct SubMatrix<'a> {
     offset: usize,
 }
 
-impl<'a> SubMatrix<'a> {
+impl SubMatrix<'_> {
     fn mul_add(&self, output: &mut [f32], input: &[f32]) {
         for (col, input) in self.data.chunks_exact(self.stride).zip(input) {
             for (&x, out) in col[self.offset..].iter().zip(&mut *output) {

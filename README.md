@@ -67,13 +67,17 @@ Then trust the certificate for code signing:
 - Open **Keychain Access** → **login** keychain → double-click **`MeowSound Local Dev`** → expand **Trust** → set **Code Signing** to **Always Trust**.
 - *(Or via CLI: export the cert and run `security add-trusted-cert -r trustRoot -p codeSign`.)*
 
+The private key is imported as non-exportable and no app is pre-authorized to use it, so every build asks twice (once for the bundled CLI, once for the app) for your login keychain password to let `codesign` use the **`MeowSound Local Dev`** key. Click **Allow**, not **Always Allow**: "Always Allow" lets any process running as your user silently sign code as MeowSound through `codesign` and inherit its System Audio Recording permission.
+
+If you created the certificate with an older version of `make_cert.sh` (which pre-authorized `/usr/bin/codesign`), delete it with `security delete-identity -t -c "MeowSound Local Dev"` and run `./scripts/make_cert.sh` again.
+
 ### 3. Build, sign, and install
 
 ```bash
 ./scripts/install.sh
 ```
 
-This builds `MeowSound.app` in release mode, signs it with `MeowSound Local Dev`, atomically installs it to `/Applications/MeowSound.app`, and symlinks the `meow-sound` CLI into `/opt/homebrew/bin` (falling back to `/usr/local/bin` or `~/.local/bin`).
+This builds `MeowSound.app` in release mode, signs it with `MeowSound Local Dev` (hardened runtime; the only entitlement is `com.apple.security.cs.disable-library-validation`, which lets MeowSound load third-party Audio Unit effects in-process), bundles `Contents/Resources/THIRD_PARTY_NOTICES.txt`, atomically installs it to `/Applications/MeowSound.app`, and symlinks the `meow-sound` CLI into `/opt/homebrew/bin` (falling back to `/usr/local/bin` or `~/.local/bin`).
 
 For standard non-admin accounts, install into your user Applications folder instead:
 
@@ -140,6 +144,8 @@ rm -f /opt/homebrew/bin/meow-sound /usr/local/bin/meow-sound "$HOME/.local/bin/m
 rm -f "$HOME/Library/LaunchAgents/dev.meowsound.app.plist"
 # Optional: remove saved preferences
 rm -rf "$HOME/Library/Application Support/dev.meowsound.app"
+# Optional: remove the local code-signing certificate, its private key, and its trust setting
+security delete-identity -t -c "MeowSound Local Dev"
 ```
 
 ---
@@ -158,7 +164,7 @@ rm -rf "$HOME/Library/Application Support/dev.meowsound.app"
 ### Build, Lint & Test
 
 ```bash
-# Lint (zero warnings enforced)
+# Lint (zero warnings, enforced in CI along with cargo fmt --check, tests, and cargo-deny)
 cargo clippy --workspace --all-targets -- -D warnings
 
 # Run all workspace unit & real-time zero-allocation tests

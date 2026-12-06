@@ -4,8 +4,11 @@
 //! `kAudioDevicePropertyDeviceUID` string — never by transient `AudioObjectID`,
 //! which macOS reassigns on Bluetooth A2DP <-> HFP mode transitions and reconnects.
 
+use std::mem::ManuallyDrop;
+
 use cidre::{cf, core_audio as ca};
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 use crate::error::{HalError, Result};
 
@@ -60,6 +63,18 @@ pub const GROUP_UID_PREFIX: &str = "dev.meowsound.group.";
 /// Legacy UID prefix from earlier SoundMix releases (recognized for smooth migration & orphan sweeps).
 pub const LEGACY_GROUP_UID_PREFIX: &str = "dev.soundmix.group.";
 
+/// UID prefix for the private per-app tap aggregates created by `ProcessTapSession`.
+pub(crate) const PRIVATE_AGG_UID_PREFIX: &str = "dev.meowsound.agg.";
+
+/// Legacy private tap aggregate UID prefix from earlier SoundMix releases.
+const LEGACY_PRIVATE_AGG_UID_PREFIX: &str = "dev.soundmix.agg.";
+
+/// Returns `true` when `uid` identifies one of MeowSound's (or legacy SoundMix's) private tap aggregates.
+#[must_use]
+pub(crate) fn is_meowsound_private_agg_uid(uid: &str) -> bool {
+    uid.starts_with(PRIVATE_AGG_UID_PREFIX) || uid.starts_with(LEGACY_PRIVATE_AGG_UID_PREFIX)
+}
+
 /// Builds the stable Core Audio UID for a MeowSound Multi-Device Output Group.
 #[must_use]
 pub fn group_uid_for_id(group_id: &str) -> String {
@@ -83,7 +98,7 @@ impl AudioDeviceInfo {
 
     #[must_use]
     pub fn is_meowsound_private(&self) -> bool {
-        self.uid.starts_with("dev.meowsound.agg.") || self.uid.starts_with("dev.soundmix.agg.")
+        is_meowsound_private_agg_uid(&self.uid)
     }
 
     #[must_use]
@@ -127,9 +142,11 @@ impl AudioDeviceInfo {
 }
 
 // Modern Core Audio property selectors (using PropElement::MAIN = 0).
-const SEL_VIRTUAL_MAIN_VOLUME: ca::PropSelector = ca::PropSelector(u32::from_be_bytes(*b"vmvc"));
-const SEL_VOLUME_SCALAR: ca::PropSelector = ca::PropSelector(u32::from_be_bytes(*b"volm"));
-const SEL_MUTE: ca::PropSelector = ca::PropSelector(u32::from_be_bytes(*b"mute"));
+pub(crate) const SEL_VIRTUAL_MAIN_VOLUME: ca::PropSelector =
+    ca::PropSelector(u32::from_be_bytes(*b"vmvc"));
+pub(crate) const SEL_VOLUME_SCALAR: ca::PropSelector =
+    ca::PropSelector(u32::from_be_bytes(*b"volm"));
+pub(crate) const SEL_MUTE: ca::PropSelector = ca::PropSelector(u32::from_be_bytes(*b"mute"));
 const SEL_PREFERRED_STEREO: ca::PropSelector = ca::PropSelector(u32::from_be_bytes(*b"dch2"));
 const SEL_CAN_BE_DEFAULT: ca::PropSelector = ca::PropSelector(u32::from_be_bytes(*b"dflt"));
 const SEL_CAN_BE_DEFAULT_SYS: ca::PropSelector = ca::PropSelector(u32::from_be_bytes(*b"sflt"));
@@ -159,23 +176,87 @@ fn map_transport(t: ca::DeviceTransportType) -> TransportKind {
 }
 
 fn count_channels(dev: ca::Device, scope: ca::PropScope) -> u32 {
+    stream_layout(dev, scope).map_or(0, |layout| {
+        layout.iter().fold(0u32, |acc, &ch| acc.saturating_add(ch))
+    })
+}
+
+#[link(name = "CoreAudio", kind = "framework")]
+unsafe extern "C" {
+    pub(crate) fn AudioObjectGetPropertyData(
+        in_object_id: u32,
+        in_address: *const ca::PropAddr,
+        in_qualifier_data_size: u32,
+        in_qualifier_data: *const std::ffi::c_void,
+        io_data_size: *mut u32,
+        out_data: *mut std::ffi::c_void,
+    ) -> i32;
+}
+
+/// C layout of one `AudioBuffer` inside `AudioBufferList`.
+#[repr(C)]
+struct RawLayoutBuffer {
+    number_channels: u32,
+    data_byte_size: u32,
+    data: *mut std::ffi::c_void,
+}
+
+/// C layout of the `AudioBufferList` header (`mNumberBuffers` followed by `mBuffers`).
+#[repr(C)]
+struct RawLayoutList {
+    number_buffers: u32,
+    buffers: [RawLayoutBuffer; 0],
+}
+
+/// Per-buffer channel counts of a `kAudioDevicePropertyStreamConfiguration` value, or `None` when
+/// the bytes are shorter than the header or the buffers they claim to hold.
+fn parse_stream_layout(bytes: &[u8]) -> Option<Vec<u32>> {
+    if bytes.is_empty() {
+        return Some(Vec::new());
+    }
+    let count = u32::from_ne_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
+    let first = std::mem::offset_of!(RawLayoutList, buffers);
+    let stride = std::mem::size_of::<RawLayoutBuffer>();
+    let channels_at = std::mem::offset_of!(RawLayoutBuffer, number_channels);
+    if count > 0 && first.checked_add(count.checked_mul(stride)?)? > bytes.len() {
+        return None;
+    }
+    (0..count)
+        .map(|idx| {
+            let at = first + idx * stride + channels_at;
+            Some(u32::from_ne_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+        })
+        .collect()
+}
+
+/// Per-stream channel counts of `dev`'s stream configuration in `scope` (one HAL buffer per
+/// stream), read with a single size query so a layout that shrinks between calls can never be
+/// misread. A zero-byte configuration is an empty layout; `None` means unknown.
+pub(crate) fn stream_layout(dev: ca::Device, scope: ca::PropScope) -> Option<Vec<u32>> {
     let a = addr(SEL_STREAM_CONFIG, scope, 0);
-    let Ok(bytes) = dev.prop_size(&a) else {
-        return 0;
-    };
-    if bytes == 0 {
-        return 0;
+    let size = dev.prop_size(&a).ok()?;
+    if size == 0 {
+        return Some(Vec::new());
     }
-    let Ok(cfg) = dev.stream_cfg(scope) else {
-        return 0;
+    let mut storage = vec![0u64; (size as usize).div_ceil(std::mem::size_of::<u64>())];
+    let mut io_size = size;
+    // SAFETY: `storage` is 8-byte aligned (as `AudioBufferList` requires) and holds at least
+    // `io_size` writable bytes; Core Audio writes at most `io_size` bytes and reports the count.
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            dev.0.0,
+            std::ptr::addr_of!(a),
+            0,
+            std::ptr::null(),
+            std::ptr::addr_of_mut!(io_size),
+            storage.as_mut_ptr().cast(),
+        )
     };
-    let mut total = 0u32;
-    for i in 0..cfg.number_buffers() {
-        if let Some(buf) = cfg.buffers().get(i) {
-            total = total.saturating_add(buf.number_channels);
-        }
+    if status != 0 || io_size > size {
+        return None;
     }
-    total
+    let bytes: Vec<u8> = storage.iter().flat_map(|w| w.to_ne_bytes()).collect();
+    parse_stream_layout(&bytes[..io_size as usize])
 }
 
 fn is_writable_prop(dev: ca::Device, a: &ca::PropAddr) -> bool {
@@ -231,7 +312,7 @@ pub fn list_devices() -> Result<Vec<AudioDeviceInfo>> {
             continue;
         };
         let uid = uid_cf.to_string();
-        if uid.starts_with("dev.meowsound.agg.") || uid.starts_with("dev.soundmix.agg.") {
+        if is_meowsound_private_agg_uid(&uid) {
             continue;
         }
         let is_alive = dev.is_alive().unwrap_or(false);
@@ -484,10 +565,45 @@ pub fn set_device_mute(uid: &str, is_input: bool, muted: bool) -> Result<()> {
             return Err(HalError::MuteUnsupported(uid.to_owned()));
         }
     }
+    apply_channel_mutes(
+        ch_count,
+        muted,
+        |ch| {
+            dev.bool_prop(&addr(SEL_MUTE, scope, ch))
+                .map_err(|e| HalError::from_status(e.0.get(), "get_channel_mute"))
+        },
+        |ch, value| {
+            dev.set_prop(&addr(SEL_MUTE, scope, ch), &u32::from(value))
+                .map_err(|e| HalError::from_status(e.0.get(), "set_channel_mute"))
+        },
+    )
+}
+
+/// Sets channels `1..=ch_count` to `muted` all-or-nothing: every prior value is read before the
+/// first write (any read failure aborts untouched), and a failed write restores every channel to
+/// its saved value so a multichannel device is never left partially muted.
+fn apply_channel_mutes(
+    ch_count: u32,
+    muted: bool,
+    mut read: impl FnMut(u32) -> Result<bool>,
+    mut write: impl FnMut(u32, bool) -> Result<()>,
+) -> Result<()> {
+    let previous = (1..=ch_count)
+        .map(&mut read)
+        .collect::<Result<Vec<bool>>>()?;
     for ch in 1..=ch_count {
-        let a = addr(SEL_MUTE, scope, ch);
-        dev.set_prop(&a, &val)
-            .map_err(|e| HalError::from_status(e.0.get(), "set_channel_mute"))?;
+        if let Err(err) = write(ch, muted) {
+            for (prev_ch, &prev) in (1u32..).zip(&previous) {
+                if let Err(restore_err) = write(prev_ch, prev) {
+                    warn!(
+                        channel = prev_ch,
+                        error = %restore_err,
+                        "Failed to roll back channel mute after partial failure"
+                    );
+                }
+            }
+            return Err(err);
+        }
     }
     Ok(())
 }
@@ -610,4 +726,232 @@ pub fn set_alert_volume(volume: f32) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[link(name = "CoreAudio", kind = "framework")]
+unsafe extern "C" {
+    fn AudioHardwareDestroyAggregateDevice(in_device_id: u32) -> i32;
+    fn AudioHardwareDestroyProcessTap(in_tap_id: u32) -> i32;
+}
+
+/// Destroys the aggregate device with object ID `device_id`, returning the raw `OSStatus`.
+pub(crate) fn destroy_aggregate_device_id(device_id: u32) -> i32 {
+    // SAFETY: Takes a plain Core Audio object ID; a stale or foreign ID only yields an error status.
+    unsafe { AudioHardwareDestroyAggregateDevice(device_id) }
+}
+
+/// Aggregate device destroyed through a fallible, logged call on drop.
+///
+/// cidre's own `Drop` `debug_assert!`s on a failed destroy (aborting when already unwinding) and
+/// silently leaks the device in release builds, so the wrapped value is never dropped by cidre.
+pub(crate) struct OwnedAggregateDevice {
+    dev: ManuallyDrop<ca::AggregateDevice>,
+    context: &'static str,
+}
+
+impl OwnedAggregateDevice {
+    pub(crate) fn new(dev: ca::AggregateDevice, context: &'static str) -> Self {
+        Self {
+            dev: ManuallyDrop::new(dev),
+            context,
+        }
+    }
+
+    pub(crate) fn id(&self) -> u32 {
+        let dev: &ca::Device = &self.dev;
+        dev.0.0
+    }
+}
+
+impl std::ops::Deref for OwnedAggregateDevice {
+    type Target = ca::AggregateDevice;
+
+    fn deref(&self) -> &Self::Target {
+        &self.dev
+    }
+}
+
+impl std::fmt::Debug for OwnedAggregateDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnedAggregateDevice")
+            .field("id", &self.id())
+            .field("context", &self.context)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for OwnedAggregateDevice {
+    fn drop(&mut self) {
+        let id = self.id();
+        let status = destroy_aggregate_device_id(id);
+        if status != 0 {
+            warn!(
+                object_id = id,
+                status,
+                context = self.context,
+                "AudioHardwareDestroyAggregateDevice failed"
+            );
+        }
+    }
+}
+
+/// Process tap destroyed through a fallible, logged call on drop (see `OwnedAggregateDevice`).
+pub(crate) struct OwnedProcessTap {
+    tap: ManuallyDrop<ca::TapGuard>,
+}
+
+impl OwnedProcessTap {
+    pub(crate) fn new(tap: ca::TapGuard) -> Self {
+        Self {
+            tap: ManuallyDrop::new(tap),
+        }
+    }
+
+    fn id(&self) -> u32 {
+        let obj: &ca::Obj = &self.tap;
+        obj.0
+    }
+}
+
+impl std::ops::Deref for OwnedProcessTap {
+    type Target = ca::TapGuard;
+
+    fn deref(&self) -> &Self::Target {
+        &self.tap
+    }
+}
+
+impl std::ops::DerefMut for OwnedProcessTap {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.tap
+    }
+}
+
+impl std::fmt::Debug for OwnedProcessTap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnedProcessTap")
+            .field("id", &self.id())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for OwnedProcessTap {
+    fn drop(&mut self) {
+        let id = self.id();
+        // SAFETY: `id` is the process tap created by `TapDesc::create_process_tap` and owned
+        // exclusively by this wrapper; cidre's `TapGuard::drop` never runs (`ManuallyDrop`).
+        let status = unsafe { AudioHardwareDestroyProcessTap(id) };
+        if status != 0 {
+            warn!(
+                object_id = id,
+                status, "AudioHardwareDestroyProcessTap failed"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn layout_bytes(count: u32, channels: &[u32]) -> Vec<u8> {
+        let first = std::mem::offset_of!(RawLayoutList, buffers);
+        let stride = std::mem::size_of::<RawLayoutBuffer>();
+        let mut bytes = vec![0u8; first + channels.len() * stride];
+        bytes[..4].copy_from_slice(&count.to_ne_bytes());
+        for (idx, ch) in channels.iter().enumerate() {
+            let at = first + idx * stride;
+            bytes[at..at + 4].copy_from_slice(&ch.to_ne_bytes());
+            bytes[at + 4..at + 8].copy_from_slice(&512u32.to_ne_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn stream_layout_parser_validates_size_against_buffer_count() {
+        assert_eq!(parse_stream_layout(&[]), Some(vec![]));
+        assert_eq!(parse_stream_layout(&[0, 0]), None);
+        assert_eq!(parse_stream_layout(&0u32.to_ne_bytes()), Some(vec![]));
+        assert_eq!(parse_stream_layout(&layout_bytes(0, &[])), Some(vec![]));
+        assert_eq!(parse_stream_layout(&layout_bytes(1, &[2])), Some(vec![2]));
+        assert_eq!(
+            parse_stream_layout(&layout_bytes(3, &[1, 2, 6])),
+            Some(vec![1, 2, 6])
+        );
+        let claims_two = layout_bytes(2, &[2]);
+        assert_eq!(parse_stream_layout(&claims_two), None);
+        let full = layout_bytes(2, &[2, 2]);
+        assert_eq!(parse_stream_layout(&full[..full.len() - 1]), None);
+        assert_eq!(parse_stream_layout(&layout_bytes(u32::MAX, &[2])), None);
+    }
+
+    fn status_err(status: i32) -> HalError {
+        HalError::OsStatus {
+            status,
+            context: "mock",
+        }
+    }
+
+    #[test]
+    fn channel_mute_read_failure_aborts_before_any_write() {
+        let writes = RefCell::new(Vec::new());
+        let res = apply_channel_mutes(
+            3,
+            true,
+            |ch| {
+                if ch == 2 {
+                    Err(status_err(7))
+                } else {
+                    Ok(false)
+                }
+            },
+            |ch, v| {
+                writes.borrow_mut().push((ch, v));
+                Ok(())
+            },
+        );
+        assert!(matches!(res, Err(HalError::OsStatus { status: 7, .. })));
+        assert!(writes.borrow().is_empty());
+    }
+
+    #[test]
+    fn channel_mute_write_failure_restores_every_saved_value() {
+        let writes = RefCell::new(Vec::new());
+        let mut failed_once = false;
+        let res = apply_channel_mutes(
+            3,
+            true,
+            |ch| Ok(ch == 3),
+            |ch, v| {
+                writes.borrow_mut().push((ch, v));
+                if ch == 2 && v && !failed_once {
+                    failed_once = true;
+                    return Err(status_err(9));
+                }
+                Ok(())
+            },
+        );
+        assert!(matches!(res, Err(HalError::OsStatus { status: 9, .. })));
+        assert_eq!(
+            *writes.borrow(),
+            vec![(1, true), (2, true), (1, false), (2, false), (3, true)]
+        );
+    }
+
+    #[test]
+    fn channel_mute_applies_to_every_channel_on_success() {
+        let writes = RefCell::new(Vec::new());
+        apply_channel_mutes(
+            2,
+            false,
+            |_| Ok(true),
+            |ch, v| {
+                writes.borrow_mut().push((ch, v));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(*writes.borrow(), vec![(1, false), (2, false)]);
+    }
 }

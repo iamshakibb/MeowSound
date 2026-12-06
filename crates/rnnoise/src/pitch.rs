@@ -18,10 +18,12 @@ pub(crate) struct PitchFinder {
 
 impl PitchFinder {
     pub(crate) fn new() -> PitchFinder {
-        assert!(
-            PITCH_MAX_PERIOD + 1
-                >= PITCH_FRAME_SIZE / 4 + (PITCH_MAX_PERIOD - 3 * PITCH_MIN_PERIOD) / 4
-        );
+        const {
+            assert!(
+                PITCH_MAX_PERIOD + 1
+                    >= PITCH_FRAME_SIZE / 4 + (PITCH_MAX_PERIOD - 3 * PITCH_MIN_PERIOD) / 4
+            );
+        }
 
         let pitch_buf = vec![0.0; PITCH_BUF_SIZE / 2];
         let scratch = vec![0.0; PITCH_MAX_PERIOD + 1];
@@ -88,9 +90,9 @@ impl PitchFinder {
         }
 
         // Use brute-force for the 4x downsampled data.
-        pitch_xcorr(&x_lp4, &y_lp4, &mut xcorr[0..(max_pitch / 4)]);
+        pitch_xcorr(x_lp4, y_lp4, &mut xcorr[0..(max_pitch / 4)]);
         let (best_pitch, second_best_pitch) =
-            find_best_pitch(&xcorr[0..(max_pitch / 4)], &y_lp4, len / 4);
+            find_best_pitch(&xcorr[0..(max_pitch / 4)], y_lp4, len / 4);
 
         // Do a finer search on the 2x downsampled data. We still do pitch_search by brute force,
         // but this time we only compute a few candidate values of the cross-correlation.
@@ -101,9 +103,9 @@ impl PitchFinder {
             {
                 continue;
             }
-            xcorr[i] = inner_prod(&x_lp[..], &y[i..], len / 2).max(-1.0);
+            xcorr[i] = inner_prod(x_lp, &y[i..], len / 2).max(-1.0);
         }
-        let (best_pitch, _) = find_best_pitch(&xcorr, &y, len / 2);
+        let (best_pitch, _) = find_best_pitch(xcorr, y, len / 2);
 
         // Use pseudo-interpolation to get the final pitch for the original signal.
         let offset: isize = if best_pitch > 0 && best_pitch < (max_pitch / 2) - 1 {
@@ -124,6 +126,10 @@ impl PitchFinder {
     }
 
     // TODO: document this.
+    #[allow(
+        clippy::similar_names,
+        reason = "xy/yy/xx correlation names mirror the RNNoise C reference"
+    )]
     fn remove_doubling(&mut self, pitch_idx: usize) -> (usize, f32) {
         let x = &self.pitch_buf[..];
 
@@ -158,7 +164,7 @@ impl PitchFinder {
         let mut g = g0;
 
         // Look for any pitch at T/k */
-        for k in 2..=15 {
+        for (k, &second_check) in SECOND_CHECK.iter().enumerate().skip(2) {
             let t1 = (2 * t0 + k) / (2 * k);
             if t1 < min_period {
                 break;
@@ -167,12 +173,12 @@ impl PitchFinder {
             let t1b = if k == 2 {
                 if t1 + t0 > max_period { t0 } else { t0 + t1 }
             } else {
-                (2 * SECOND_CHECK[k] * t0 + k) / (2 * k)
+                (2 * second_check * t0 + k) / (2 * k)
             };
             xy = inner_prod(&x[max_period..], &x[(max_period - t1)..], n);
             let xy2 = inner_prod(&x[max_period..], &x[(max_period - t1b)..], n);
-            xy = (xy + xy2) / 2.0;
-            yy = (yy_lookup[t1] + yy_lookup[t1b]) / 2.0;
+            xy = f32::midpoint(xy, xy2);
+            yy = f32::midpoint(yy_lookup[t1], yy_lookup[t1b]);
 
             let g1 = pitch_gain(xy, xx, yy);
             let cont = if (t1 as isize - prev_period as isize).abs() <= 1 {
@@ -234,7 +240,12 @@ fn inner_prod(xs: &[f32], ys: &[f32], n: usize) -> f32 {
     let mut sum3 = 0.0;
 
     let n_4 = n - n % 4;
-    for (x, y) in xs[..n_4].chunks_exact(4).zip(ys[..n_4].chunks_exact(4)) {
+    for (x, y) in xs[..n_4]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(ys[..n_4].as_chunks::<4>().0)
+    {
         sum0 += x[0] * y[0];
         sum1 += x[1] * y[1];
         sum2 += x[2] * y[2];
@@ -281,7 +292,7 @@ fn lpc(lpc: &mut [f32], ac: &[f32]) {
         let r = -rr / error;
         // Update LPC coefficients and total error
         lpc[i] = r;
-        for j in 0..((i + 1) / 2) {
+        for j in 0..i.div_ceil(2) {
             let tmp1 = lpc[j];
             let tmp2 = lpc[i - 1 - j];
             lpc[j] = tmp1 + r * tmp2;
@@ -318,12 +329,17 @@ fn pitch_xcorr(xs: &[f32], ys: &[f32], xcorr: &mut [f32]) {
         let mut c2 = 0.0;
         let mut c3 = 0.0;
 
-        let mut y0 = ys[i + 0];
+        let mut y0 = ys[i];
         let mut y1 = ys[i + 1];
         let mut y2 = ys[i + 2];
         let mut y3 = ys[i + 3];
 
-        for (x, y) in xs.chunks_exact(4).zip(ys[(i + 4)..].chunks_exact(4)) {
+        for (x, y) in xs
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(ys[(i + 4)..].as_chunks::<4>().0)
+        {
             c0 += x[0] * y0;
             c1 += x[0] * y1;
             c2 += x[0] * y2;
@@ -351,12 +367,12 @@ fn pitch_xcorr(xs: &[f32], ys: &[f32], xcorr: &mut [f32]) {
         }
 
         for j in xs_len_4..xs.len() {
-            c0 += xs[j] * ys[i + 0 + j];
+            c0 += xs[j] * ys[i + j];
             c1 += xs[j] * ys[i + 1 + j];
             c2 += xs[j] * ys[i + 2 + j];
             c3 += xs[j] * ys[i + 3 + j];
         }
-        xcorr[i + 0] = c0;
+        xcorr[i] = c0;
         xcorr[i + 1] = c1;
         xcorr[i + 2] = c2;
         xcorr[i + 3] = c3;
@@ -458,24 +474,25 @@ fn pitch_downsample(x: &[f32], x_lp: &mut [f32]) {
     // It would be nice to write this using `windows()`, but unfortunately `windows(3).step_by(2)`
     // produces nasty assembly. Just as well this isn't a hot loop...
     for i in 1..(x.len() / 2) {
-        x_lp[i] = ((x[2 * i - 1] + x[2 * i + 1]) / 2.0 + x[2 * i]) / 2.0;
+        x_lp[i] = f32::midpoint(f32::midpoint(x[2 * i - 1], x[2 * i + 1]), x[2 * i]);
     }
-    x_lp[0] = (x[1] / 2.0 + x[0]) / 2.0;
+    x_lp[0] = f32::midpoint(x[1] / 2.0, x[0]);
 
     celt_autocorr(x_lp, &mut ac);
 
     // Noise floor -40 dB
     ac[0] *= 1.0001;
     // Lag windowing
-    for i in 1..5 {
-        ac[i] -= ac[i] * (0.008 * i as f32) * (0.008 * i as f32);
+    for (i, a) in ac.iter_mut().enumerate().skip(1) {
+        let lag = 0.008 * i as f32;
+        *a -= *a * lag * lag;
     }
 
     lpc(&mut lpc_coeffs, &ac);
     let mut tmp = 1.0;
-    for i in 0..4 {
+    for c in &mut lpc_coeffs {
         tmp *= 0.9;
-        lpc_coeffs[i] *= tmp;
+        *c *= tmp;
     }
     // Add a zero
     lpc_coeffs2[0] = lpc_coeffs[0] + 0.8;

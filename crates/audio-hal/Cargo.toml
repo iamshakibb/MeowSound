@@ -15,7 +15,6 @@ crossbeam-channel.workspace = true
 libc.workspace = true
 objc2.workspace = true
 objc2-app-kit.workspace = true
-objc2-foundation.workspace = true
 serde.workspace = true
 meow-sound-dsp = { path = "../dsp" }
 thiserror.workspace = true

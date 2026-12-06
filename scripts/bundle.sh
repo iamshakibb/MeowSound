@@ -20,6 +20,13 @@ mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
 
 cp "${BIN_DIR}/meow-sound-app" "${APP_DIR}/Contents/MacOS/MeowSound"
 cp "${BIN_DIR}/meow-sound" "${APP_DIR}/Contents/MacOS/meow-sound"
+python3 "${ROOT_DIR}/scripts/third_party_notices.py" "${APP_DIR}/Contents/Resources/THIRD_PARTY_NOTICES.txt"
+
+APP_VERSION="$(awk -F'"' '/^\[workspace\.package\]/ { in_pkg = 1; next } /^\[/ { in_pkg = 0 } in_pkg && /^version *=/ { print $2; exit }' "${ROOT_DIR}/Cargo.toml")"
+if [[ -z "${APP_VERSION}" ]]; then
+  echo "Error: could not read [workspace.package] version from ${ROOT_DIR}/Cargo.toml" >&2
+  exit 1
+fi
 
 ICON_PATH="${ROOT_DIR}/target/MeowSound.icns"
 ICON_ART="${ROOT_DIR}/assets/MeowSoundIcon.png"
@@ -61,7 +68,7 @@ ${ICON_PLIST_ENTRY}  <key>CFBundleIdentifier</key>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.0</string>
+  <string>${APP_VERSION}</string>
   <key>CFBundleVersion</key>
   <string>1</string>
   <key>LSMinimumSystemVersion</key>
@@ -85,15 +92,23 @@ if [[ -z "${SIGN_ID}" ]]; then
   else
     SIGN_ID="-"
     UNTRUSTED_HASH="$(security find-identity -p codesigning | grep -F "\"${CERT_NAME}\"" | head -n 1 | awk '{print $2}' || true)"
-    if [[ -n "${UNTRUSTED_HASH}" ]]; then
-      echo "Warning: '${CERT_NAME}' (${UNTRUSTED_HASH}) exists but is not yet marked Always Trust for Code Signing."
-      echo "         Mark it Always Trust in Keychain Access (or pass MEOWSOUND_SIGN_ID=${UNTRUSTED_HASH}); falling back to ad-hoc signing."
-    else
-      echo "Warning: '${CERT_NAME}' not found; falling back to ad-hoc signing (run ./scripts/make_cert.sh for stable TCC permissions)."
-    fi
+    {
+      echo "********************************************************************************"
+      echo "WARNING: AD-HOC SIGNING. The ad-hoc signature changes on every rebuild, so macOS"
+      echo "         resets the System Audio Recording permission each time and taps stream"
+      echo "         silence until you re-enable MeowSound in System Settings."
+      if [[ -n "${UNTRUSTED_HASH}" ]]; then
+        echo "         '${CERT_NAME}' (${UNTRUSTED_HASH}) exists but is not yet marked Always Trust for Code Signing."
+        echo "         Mark it Always Trust in Keychain Access (or pass MEOWSOUND_SIGN_ID=${UNTRUSTED_HASH})."
+      else
+        echo "         '${CERT_NAME}' not found; run ./scripts/make_cert.sh for stable TCC permissions."
+      fi
+      echo "********************************************************************************"
+    } >&2
   fi
 fi
 
-codesign --force --deep --sign "${SIGN_ID}" "${APP_DIR}"
+codesign --force --options runtime --identifier dev.meowsound.cli --sign "${SIGN_ID}" "${APP_DIR}/Contents/MacOS/meow-sound"
+codesign --force --options runtime --entitlements "${ROOT_DIR}/scripts/MeowSound.entitlements" --sign "${SIGN_ID}" "${APP_DIR}"
 codesign --verify --deep --strict "${APP_DIR}"
 echo "Built and signed: ${APP_DIR} (identity: ${SIGN_ID})"

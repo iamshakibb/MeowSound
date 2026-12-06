@@ -4,6 +4,7 @@
 //! All raw AppKit/Obj-C interactions in `crates/app` are isolated to this file.
 
 use std::collections::{HashMap, HashSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -12,17 +13,18 @@ use gpui_kit::Window;
 use meow_sound_engine::{
     canonical_app_key, clean_display_label, is_unpinnable_app_key, is_valid_app_bundle_path,
 };
-use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::rc::{Allocated, Retained};
+use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBitmapImageFileType, NSBitmapImageRep,
-    NSEventMask, NSEventType, NSGraphicsContext, NSImage, NSMenu, NSMenuItem, NSScreen,
-    NSStatusBar, NSStatusItem, NSVariableStatusItemLength, NSView, NSWindowCollectionBehavior,
-    NSWorkspace,
+    NSEventMask, NSEventModifierFlags, NSEventType, NSGraphicsContext, NSImage, NSMenu, NSMenuItem,
+    NSScreen, NSStatusBar, NSStatusBarButton, NSStatusItem, NSVariableStatusItemLength, NSView,
+    NSWindowCollectionBehavior, NSWorkspace,
 };
-use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSArray, NSDictionary, NSPoint, NSRect, NSSize, NSString};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use tracing::{error, warn};
 
 /// Width of the compact MeowSound menu bar popover in logical points.
 pub const POPOVER_WIDTH: f64 = 376.0;
@@ -106,14 +108,15 @@ define_class!(
                 return;
             };
             let app = NSApplication::sharedApplication(mtm);
-            let is_right_click = app.currentEvent().is_some_and(|ev| {
-                matches!(
-                    ev.r#type(),
-                    NSEventType::RightMouseUp | NSEventType::RightMouseDown
-                )
+            let wants_menu = app.currentEvent().is_some_and(|ev| match ev.r#type() {
+                NSEventType::RightMouseUp | NSEventType::RightMouseDown => true,
+                NSEventType::LeftMouseUp => {
+                    ev.modifierFlags().contains(NSEventModifierFlags::Control)
+                }
+                _ => false,
             });
 
-            if is_right_click {
+            if wants_menu {
                 self.show_context_menu(mtm);
                 return;
             }
@@ -123,6 +126,16 @@ define_class!(
                 .ivars()
                 .tx
                 .try_send(TrayEvent::TogglePopover { anchor_x, anchor_y });
+        }
+
+        #[unsafe(method(onAccessibilityShowMenu:))]
+        fn on_accessibility_show_menu(&self, _action: &NSObject) -> Bool {
+            let Some(mtm) = MainThreadMarker::new() else {
+                return Bool::NO;
+            };
+            let this = self.retain();
+            run_on_next_main_tick(mtm, move || this.show_context_menu(mtm));
+            Bool::YES
         }
 
         #[unsafe(method(onMenuOpen:))]
@@ -289,6 +302,7 @@ impl TrayHandle {
                 button.setTarget(Some(&target));
                 button.setAction(Some(sel!(onStatusBarClick:)));
             }
+            Self::install_show_menu_accessibility_action(&button, &target);
         }
 
         Some(Self {
@@ -312,7 +326,36 @@ impl TrayHandle {
         }
     }
 
-    fn apply_icon_to_button(button: &objc2_app_kit::NSStatusBarButton, state: TrayIconState) {
+    /// Exposes the quick menu to VoiceOver (Actions rotor) so it is reachable without right-click.
+    fn install_show_menu_accessibility_action(button: &NSStatusBarButton, target: &TrayTarget) {
+        let Some(cls) = AnyClass::get(c"NSAccessibilityCustomAction") else {
+            return;
+        };
+        let name = NSString::from_str("Show MeowSound Menu");
+        // SAFETY: `NSAccessibilityCustomAction` (macOS 10.13+) is allocated then initialized with
+        // its designated `initWithName:target:selector:`; `target` implements the selector and is
+        // retained by `TrayHandle` for the app lifetime (AppKit holds the target weakly).
+        let action: Option<Retained<NSObject>> = unsafe {
+            let alloc: Allocated<NSObject> = msg_send![cls, alloc];
+            msg_send![
+                alloc,
+                initWithName: &*name,
+                target: target,
+                selector: sel!(onAccessibilityShowMenu:)
+            ]
+        };
+        let Some(action) = action else {
+            return;
+        };
+        let actions = NSArray::from_retained_slice(&[action]);
+        // SAFETY: Every `NSView` implements the `NSAccessibility` `accessibilityCustomActions`
+        // setter, which copies the array of `NSAccessibilityCustomAction`.
+        unsafe {
+            let _: () = msg_send![button, setAccessibilityCustomActions: &*actions];
+        }
+    }
+
+    fn apply_icon_to_button(button: &NSStatusBarButton, state: TrayIconState) {
         let (primary_sym, fallback_sym, tooltip) = match state {
             TrayIconState::Normal => ("waveform.circle.fill", "waveform", "MeowSound"),
             TrayIconState::OutputMuted => (
@@ -346,7 +389,13 @@ impl TrayHandle {
                 Some(&NSString::from_str(tooltip)),
             )
         });
-        button.setToolTip(Some(&NSString::from_str(tooltip)));
+        let label = NSString::from_str(tooltip);
+        button.setToolTip(Some(&label));
+        // SAFETY: Every `NSView` implements the `NSAccessibility` `accessibilityLabel` setter,
+        // which copies the string; this also labels the text-only "MS" fallback for VoiceOver.
+        unsafe {
+            let _: () = msg_send![button, setAccessibilityLabel: &*label];
+        }
         if let Some(img) = sym {
             img.setTemplate(true);
             button.setTitle(&NSString::new());
@@ -369,10 +418,20 @@ fn ns_window_from_gpui(window: &Window) -> Option<Retained<objc2_app_kit::NSWind
     view.window()
 }
 
+/// Runs `f`, containing any panic so it never unwinds across an `extern "C"` boundary.
+fn run_guarded(f: impl FnOnce()) -> bool {
+    catch_unwind(AssertUnwindSafe(f))
+        .inspect_err(|_| error!("Deferred main-thread AppKit task panicked"))
+        .is_ok()
+}
+
 /// Schedules a closure on the macOS main dispatch queue (next RunLoop turn),
 /// safely outside any active GPUI `App` `RefCell` borrow so AppKit window
 /// notifications (`windowDidMove:`, `windowDidBecomeKey:`) never re-enter GPUI.
-fn run_on_next_main_tick(f: impl FnOnce() + 'static) {
+///
+/// Requires `MainThreadMarker` because `f` is not `Send`: it must be created on the
+/// same (main) thread that will run it.
+fn run_on_next_main_tick(_mtm: MainThreadMarker, f: impl FnOnce() + 'static) {
     #[link(name = "System", kind = "dylib")]
     unsafe extern "C" {
         #[link_name = "_dispatch_main_q"]
@@ -387,7 +446,7 @@ fn run_on_next_main_tick(f: impl FnOnce() + 'static) {
     unsafe extern "C" fn trampoline(ctx: *mut std::ffi::c_void) {
         // SAFETY: `ctx` was produced by `Box::into_raw(Box::new(Box::new(f)))` below.
         let boxed: Box<Box<dyn FnOnce()>> = unsafe { Box::from_raw(ctx.cast()) };
-        boxed();
+        run_guarded(boxed);
     }
 
     let payload: Box<Box<dyn FnOnce()>> = Box::new(Box::new(f));
@@ -401,11 +460,15 @@ fn run_on_next_main_tick(f: impl FnOnce() + 'static) {
 
 /// Configures the GPUI window to float cleanly above Spaces like a native macOS popover.
 pub fn configure_popover_window(window: &Window, pinned: bool) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        warn!("Popover window update requested off the main thread; ignoring");
+        return;
+    };
     let Some(ns_win) = ns_window_from_gpui(window) else {
         return;
     };
     let win_ptr = Retained::into_raw(ns_win) as usize;
-    run_on_next_main_tick(move || {
+    run_on_next_main_tick(mtm, move || {
         // SAFETY: Reclaims the retained `NSWindow` pointer on the main thread.
         let Some(ns_win) = (unsafe { Retained::from_raw(win_ptr as *mut objc2_app_kit::NSWindow) })
         else {
@@ -433,11 +496,15 @@ pub fn show_popover_window(
     pinned: bool,
     preserve_origin: bool,
 ) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        warn!("Popover window update requested off the main thread; ignoring");
+        return;
+    };
     let Some(ns_win) = ns_window_from_gpui(window) else {
         return;
     };
     let win_ptr = Retained::into_raw(ns_win) as usize;
-    run_on_next_main_tick(move || {
+    run_on_next_main_tick(mtm, move || {
         // SAFETY: Reclaims the retained `NSWindow` pointer on the main thread.
         let Some(ns_win) = (unsafe { Retained::from_raw(win_ptr as *mut objc2_app_kit::NSWindow) })
         else {
@@ -462,6 +529,12 @@ pub fn show_popover_window(
             app.activateIgnoringOtherApps(true);
         }
     });
+}
+
+/// Whether the user enabled System Settings › Accessibility › Display › Increase contrast.
+#[must_use]
+pub fn increase_contrast_enabled() -> bool {
+    NSWorkspace::sharedWorkspace().accessibilityDisplayShouldIncreaseContrast()
 }
 
 /// Extracts a crisp 40×40 (20pt @2x Retina) PNG representation of a macOS `.app` bundle's
@@ -519,11 +592,15 @@ pub fn load_app_icon_png(bundle_path: &Path) -> Option<Vec<u8>> {
 
 /// Hides the popover window without destroying Metal/GPUI state (zero idle GPU/CPU when hidden).
 pub fn hide_popover_window(window: &Window) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        warn!("Popover window update requested off the main thread; ignoring");
+        return;
+    };
     let Some(ns_win) = ns_window_from_gpui(window) else {
         return;
     };
     let win_ptr = Retained::into_raw(ns_win) as usize;
-    run_on_next_main_tick(move || {
+    run_on_next_main_tick(mtm, move || {
         // SAFETY: Reclaims the retained `NSWindow` pointer on the main thread.
         let Some(ns_win) = (unsafe { Retained::from_raw(win_ptr as *mut objc2_app_kit::NSWindow) })
         else {
@@ -833,5 +910,16 @@ pub fn launch_app_bundle(bundle_id: &str, bundle_path: Option<&Path>) -> Result<
             status.code().unwrap_or(-1)
         )),
         Err(err) => Err(format!("Could not launch {bid}: {err}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deferred_task_panic_is_contained() {
+        assert!(run_guarded(|| {}));
+        assert!(!run_guarded(|| panic!("boom")));
     }
 }

@@ -14,7 +14,8 @@ use cidre::core_audio as ca;
 use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{HalError, Result};
+use crate::device::AudioObjectGetPropertyData;
+use crate::error::{HalError, K_AUDIO_HARDWARE_BAD_OBJECT_ERROR, Result};
 
 fn default_true() -> bool {
     true
@@ -110,18 +111,10 @@ unsafe extern "C" {
         in_qualifier_data: *const std::ffi::c_void,
         out_data_size: *mut u32,
     ) -> i32;
-    fn AudioObjectGetPropertyData(
-        in_object_id: u32,
-        in_address: *const ca::PropAddr,
-        in_qualifier_data_size: u32,
-        in_qualifier_data: *const std::ffi::c_void,
-        io_data_size: *mut u32,
-        out_data: *mut std::ffi::c_void,
-    ) -> i32;
 }
 
-pub(crate) const SEL_PROCESS_DEVICES: ca::PropSelector = ca::PropSelector(u32::from_be_bytes(*b"pdv#"));
-const K_AUDIO_HARDWARE_BAD_OBJECT_ERROR: i32 = u32::from_be_bytes(*b"!obj") as i32;
+pub(crate) const SEL_PROCESS_DEVICES: ca::PropSelector =
+    ca::PropSelector(u32::from_be_bytes(*b"pdv#"));
 
 /// Reads Core Audio `kAudioProcessPropertyDevices` on `OUTPUT` scope for one process object.
 /// Returns `None` if Core Audio returns an error or an empty device list while playing.
@@ -176,7 +169,7 @@ unsafe extern "C" {
     fn proc_pidpath(pid: libc::c_int, buffer: *mut libc::c_void, buffersize: u32) -> libc::c_int;
 }
 
-fn executable_name_for_pid(pid: i32) -> Option<String> {
+pub(crate) fn executable_name_for_pid(pid: i32) -> Option<String> {
     let mut buf = [0u8; 4096];
     // SAFETY: `proc_pidpath` writes at most `buf.len()` bytes including NUL terminator.
     let len = unsafe { proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };

@@ -29,6 +29,9 @@ pub enum HalError {
 
 pub type Result<T> = std::result::Result<T, HalError>;
 
+/// `kAudioHardwareBadObjectError` (`'!obj'`): the Core Audio object no longer exists.
+pub(crate) const K_AUDIO_HARDWARE_BAD_OBJECT_ERROR: i32 = u32::from_be_bytes(*b"!obj") as i32;
+
 impl HalError {
     #[must_use]
     pub fn from_status(status: i32, context: &'static str) -> Self {

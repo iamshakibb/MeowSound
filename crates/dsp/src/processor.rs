@@ -2,11 +2,38 @@
 
 use crate::eq::{AtomicEqParams, GraphicEq};
 use crate::gain::{AtomicGainParams, GainSmoother, balance_gains};
-use crate::limiter::EnvelopeLimiter;
+use crate::limiter::{EnvelopeLimiter, LIMITER_RELEASE_MS};
 use crate::meter::AtomicVuMeter;
 
 /// Default ramp time constant (ms) for click-free volume, balance, and mute transitions.
 pub const DEFAULT_RAMP_MS: f32 = 5.0;
+
+/// App-gain span above unity over which the envelope limiter crossfades in, so crossing
+/// 100% -> 101% never causes a step discontinuity on full-scale audio.
+const BOOST_BLEND_RANGE: f32 = 0.15;
+
+/// Shared limiter decision for one frame: how much limited signal to blend in and its gain
+/// reduction. Every channel of the frame is shaped with the same instance.
+#[derive(Debug, Clone, Copy)]
+struct LimiterFrame {
+    blend: f32,
+    gain_reduction: f32,
+}
+
+impl LimiterFrame {
+    #[inline]
+    fn apply(self, scaled: f32) -> f32 {
+        if self.blend >= 1.0 {
+            EnvelopeLimiter::safety_ceiling(scaled * self.gain_reduction)
+        } else if self.blend <= 0.0 {
+            scaled.clamp(-1.0, 1.0)
+        } else {
+            let dry = scaled.clamp(-1.0, 1.0);
+            let limited = EnvelopeLimiter::safety_ceiling(scaled * self.gain_reduction);
+            dry + (limited - dry) * self.blend
+        }
+    }
+}
 
 /// Per-tap RT audio processor owned exclusively by the Core Audio `IOProc` thread.
 #[derive(Debug)]
@@ -17,6 +44,9 @@ pub struct TapDspProcessor {
     mono_smoother: GainSmoother,
     eq: GraphicEq,
     limiter: EnvelopeLimiter,
+    /// Limiter engagement requested by positive EQ boost: engages instantly, releases at the
+    /// limiter's release rate so turning the boost off never jumps back to unlimited gain.
+    eq_limit_blend: GainSmoother,
     /// Number of consecutive all-zero input buffers observed (used to detect
     /// silent TCC permission denial without touching the RT thread's timing).
     consecutive_zero_buffers: u32,
@@ -61,6 +91,7 @@ impl TapDspProcessor {
             ),
             eq: GraphicEq::new(sample_rate_hz),
             limiter: EnvelopeLimiter::new(sample_rate_hz),
+            eq_limit_blend: GainSmoother::new(0.0, sample_rate_hz, LIMITER_RELEASE_MS),
             consecutive_zero_buffers: 0,
         }
     }
@@ -77,72 +108,69 @@ impl TapDspProcessor {
         self.smoother.next(target)
     }
 
-    /// Applies stereo-linked envelope gain-reduction limiting + smooth safety `soft_limit`
-    /// to an EQ-processed stereo frame.
+    /// Advances the shared limiter exactly once for a frame whose loudest gain-scaled channel
+    /// is `peak_abs`.
     ///
-    /// Limiter activation and the `(1.0, 1.15]` crossfade blend are driven by the shared
-    /// `app_gain` and EQ boost state (not per-channel pan) so both stereo channels share
-    /// the exact same gain reduction and panning can never invert channel balance.
+    /// Limiter engagement is driven by the shared `app_gain` and EQ boost state (not per-channel
+    /// pan) so all channels share the exact same gain reduction and panning can never invert
+    /// channel balance.
     #[inline]
-    fn shape_post_eq_pair(
-        &mut self,
-        eq_l: f32,
-        eq_r: f32,
-        app_gain: f32,
-        gain_l: f32,
-        gain_r: f32,
-    ) -> (f32, f32) {
-        let scaled_l = eq_l * gain_l;
-        let scaled_r = eq_r * gain_r;
-        if self.eq.has_positive_boost() {
-            let gr = self
-                .limiter
-                .next_gain_reduction(scaled_l.abs().max(scaled_r.abs()));
-            (
-                EnvelopeLimiter::safety_ceiling(scaled_l * gr),
-                EnvelopeLimiter::safety_ceiling(scaled_r * gr),
-            )
-        } else if app_gain <= 1.0 {
-            self.limiter.decay_idle();
-            (scaled_l.clamp(-1.0, 1.0), scaled_r.clamp(-1.0, 1.0))
+    fn limiter_frame(&mut self, app_gain: f32, peak_abs: f32) -> LimiterFrame {
+        let eq_target = if self.eq.has_positive_boost() {
+            1.0
         } else {
-            // Smoothly crossfade from linear unity to envelope-limited output across (1.0, 1.15]
-            // so crossing 100% -> 101% never causes a step discontinuity on full-scale audio.
-            let blend = ((app_gain - 1.0) / 0.15).clamp(0.0, 1.0);
-            let gr = self
-                .limiter
-                .next_gain_reduction(scaled_l.abs().max(scaled_r.abs()));
-            let dry_l = scaled_l.clamp(-1.0, 1.0);
-            let dry_r = scaled_r.clamp(-1.0, 1.0);
-            let limited_l = EnvelopeLimiter::safety_ceiling(scaled_l * gr);
-            let limited_r = EnvelopeLimiter::safety_ceiling(scaled_r * gr);
-            (
-                dry_l + (limited_l - dry_l) * blend,
-                dry_r + (limited_r - dry_r) * blend,
-            )
+            0.0
+        };
+        let eq_blend = if eq_target >= self.eq_limit_blend.current() {
+            self.eq_limit_blend.snap(eq_target);
+            eq_target
+        } else {
+            self.eq_limit_blend.next(eq_target)
+        };
+        let gain_blend = ((app_gain - 1.0) / BOOST_BLEND_RANGE).clamp(0.0, 1.0);
+        let blend = eq_blend.max(gain_blend);
+        if blend > 0.0 {
+            LimiterFrame {
+                blend,
+                gain_reduction: self.limiter.next_gain_reduction(peak_abs),
+            }
+        } else {
+            self.limiter.decay_idle();
+            LimiterFrame {
+                blend: 0.0,
+                gain_reduction: 1.0,
+            }
         }
     }
 
     /// Processes a single sample on `channel` through optional 10-band EQ, gain, and limiter.
     ///
     /// Returns `(abs_clean_input, shaped_output)` so callers can track pre-gain input silence
-    /// detection accurately even while muted.
+    /// detection accurately even while muted. Advances the limiter once, so call it only for
+    /// single-channel frames; multichannel buffers go through `process_interleaved` /
+    /// `process_planar`.
     #[inline]
     #[must_use]
     pub fn process_sample(&mut self, channel: usize, raw: f32, gain: f32) -> (f32, f32) {
-        let clean_in = if raw.is_finite() { raw } else { 0.0 };
-        let eq_out = self.eq.process_sample(channel, clean_in);
-        let (shaped, _) = self.shape_post_eq_pair(eq_out, 0.0, gain, gain, 0.0);
-        (clean_in.abs(), shaped)
+        let (abs_in, scaled) = self.eq_scaled(channel, raw, gain);
+        let frame = self.limiter_frame(gain, scaled.abs());
+        (abs_in, frame.apply(scaled))
     }
 
-    /// Processes a stereo pair `(raw_l, raw_r)` through 10-band EQ, click-free smoothed mono
-    /// downmix, smoothed L/R balance, smoothed gain, and stereo-linked limiter.
-    ///
-    /// Returns `(abs_clean_input_peak, out_l, out_r)`.
+    /// Returns `(abs_clean_input, eq_output * gain)` for one channel without touching the limiter.
     #[inline]
-    #[must_use]
-    pub fn process_stereo_frame(
+    fn eq_scaled(&mut self, channel: usize, raw: f32, gain: f32) -> (f32, f32) {
+        let clean_in = if raw.is_finite() { raw } else { 0.0 };
+        (
+            clean_in.abs(),
+            self.eq.process_sample(channel, clean_in) * gain,
+        )
+    }
+
+    /// Runs EQ, smoothed mono downmix, smoothed balance, and gain on a stereo pair without
+    /// touching the limiter. Returns `(abs_clean_input_peak, scaled_l, scaled_r)`.
+    #[inline]
+    fn stereo_scaled(
         &mut self,
         raw_l: f32,
         raw_r: f32,
@@ -166,8 +194,28 @@ impl TapDspProcessor {
 
         let pan_l = self.pan_l_smoother.next(target_pan_l);
         let pan_r = self.pan_r_smoother.next(target_pan_r);
-        let (out_l, out_r) = self.shape_post_eq_pair(eq_l, eq_r, gain, gain * pan_l, gain * pan_r);
-        (in_peak, out_l, out_r)
+        (in_peak, eq_l * (gain * pan_l), eq_r * (gain * pan_r))
+    }
+
+    /// Processes a stereo pair `(raw_l, raw_r)` through 10-band EQ, click-free smoothed mono
+    /// downmix, smoothed L/R balance, smoothed gain, and stereo-linked limiter.
+    ///
+    /// Returns `(abs_clean_input_peak, out_l, out_r)`.
+    #[inline]
+    #[must_use]
+    pub fn process_stereo_frame(
+        &mut self,
+        raw_l: f32,
+        raw_r: f32,
+        gain: f32,
+        target_pan_l: f32,
+        target_pan_r: f32,
+        mono: bool,
+    ) -> (f32, f32, f32) {
+        let (in_peak, scaled_l, scaled_r) =
+            self.stereo_scaled(raw_l, raw_r, gain, target_pan_l, target_pan_r, mono);
+        let frame = self.limiter_frame(gain, scaled_l.abs().max(scaled_r.abs()));
+        (in_peak, frame.apply(scaled_l), frame.apply(scaled_r))
     }
 
     /// Records per-buffer peak VU and updates the silence streak counter once per callback.
@@ -222,7 +270,7 @@ impl TapDspProcessor {
             let gain = self.smoother.next(target);
             let base = frame * ch;
             if ch >= 2 {
-                let (frame_in, out_l, out_r) = self.process_stereo_frame(
+                let (frame_in, scaled_l, scaled_r) = self.stereo_scaled(
                     input[base],
                     input[base + 1],
                     gain,
@@ -231,15 +279,27 @@ impl TapDspProcessor {
                     mono,
                 );
                 in_peak = in_peak.max(frame_in);
+                let mut frame_peak = scaled_l.abs().max(scaled_r.abs());
+                let extras = base + 2..base + ch;
+                for (c, (&raw, dst)) in input[extras.clone()]
+                    .iter()
+                    .zip(output[extras.clone()].iter_mut())
+                    .enumerate()
+                {
+                    let (abs_in, scaled) = self.eq_scaled(c + 2, raw, gain);
+                    in_peak = in_peak.max(abs_in);
+                    frame_peak = frame_peak.max(scaled.abs());
+                    *dst = scaled;
+                }
+                let limiter = self.limiter_frame(gain, frame_peak);
+                let (out_l, out_r) = (limiter.apply(scaled_l), limiter.apply(scaled_r));
                 output[base] = out_l;
                 output[base + 1] = out_r;
+                for dst in &mut output[extras] {
+                    *dst = limiter.apply(*dst);
+                }
                 out_peak_l = out_peak_l.max(out_l.abs());
                 out_peak_r = out_peak_r.max(out_r.abs());
-                for c in 2..ch {
-                    let (abs_in, shaped) = self.process_sample(c, input[base + c], gain);
-                    in_peak = in_peak.max(abs_in);
-                    output[base + c] = shaped;
-                }
             } else {
                 let (abs_in, shaped) = self.process_sample(0, input[base], gain);
                 in_peak = in_peak.max(abs_in);
@@ -319,9 +379,25 @@ impl TapDspProcessor {
             if ch_count >= 2 {
                 let raw_l = inputs[0].get(frame).copied().unwrap_or(0.0);
                 let raw_r = inputs[1].get(frame).copied().unwrap_or(0.0);
-                let (frame_in, out_l, out_r) =
-                    self.process_stereo_frame(raw_l, raw_r, gain, target_pan_l, target_pan_r, mono);
+                let (frame_in, scaled_l, scaled_r) =
+                    self.stereo_scaled(raw_l, raw_r, gain, target_pan_l, target_pan_r, mono);
                 in_peak = in_peak.max(frame_in);
+                let mut frame_peak = scaled_l.abs().max(scaled_r.abs());
+                for (c, (ch_in, ch_out)) in inputs[2..ch_count]
+                    .iter()
+                    .zip(outputs[2..ch_count].iter_mut())
+                    .enumerate()
+                {
+                    let raw = ch_in.get(frame).copied().unwrap_or(0.0);
+                    let (abs_in, scaled) = self.eq_scaled(c + 2, raw, gain);
+                    in_peak = in_peak.max(abs_in);
+                    if let Some(dst) = ch_out.get_mut(frame) {
+                        frame_peak = frame_peak.max(scaled.abs());
+                        *dst = scaled;
+                    }
+                }
+                let limiter = self.limiter_frame(gain, frame_peak);
+                let (out_l, out_r) = (limiter.apply(scaled_l), limiter.apply(scaled_r));
                 if let Some(dst) = outputs[0].get_mut(frame) {
                     *dst = out_l;
                     out_peak_l = out_peak_l.max(out_l.abs());
@@ -330,12 +406,9 @@ impl TapDspProcessor {
                     *dst = out_r;
                     out_peak_r = out_peak_r.max(out_r.abs());
                 }
-                for c in 2..ch_count {
-                    let raw = inputs[c].get(frame).copied().unwrap_or(0.0);
-                    let (abs_in, shaped) = self.process_sample(c, raw, gain);
-                    in_peak = in_peak.max(abs_in);
-                    if let Some(dst) = outputs[c].get_mut(frame) {
-                        *dst = shaped;
+                for ch_out in &mut outputs[2..ch_count] {
+                    if let Some(dst) = ch_out.get_mut(frame) {
+                        *dst = limiter.apply(*dst);
                     }
                 }
             } else if outputs.len() >= 2 {
@@ -590,6 +663,124 @@ mod tests {
         assert!(
             corr > 0.995,
             "boosted 400% sine suffered heavy clipping distortion: corr={corr}"
+        );
+    }
+
+    fn boosted_sine_frames(frames: usize, channels: usize, extra: impl Fn(f32) -> f32) -> Vec<f32> {
+        let mut buf = Vec::with_capacity(frames * channels);
+        for i in 0..frames {
+            let s = (2.0 * std::f32::consts::PI * 1000.0 * (i as f32) / 48_000.0).sin() * 0.6;
+            buf.push(s);
+            buf.push(s);
+            for _ in 2..channels {
+                buf.push(extra(s));
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn surround_extra_channels_share_one_limiter_step_per_frame() {
+        let params = AtomicGainParams::new(2.0, false);
+        let eq = AtomicEqParams::default();
+        let meter = AtomicVuMeter::new();
+        let frames = 4096;
+
+        let stereo_in = boosted_sine_frames(frames, 2, |_| 0.0);
+        let mut stereo_out = vec![0.0_f32; frames * 2];
+        TapDspProcessor::new(2.0, 48_000.0).process_interleaved(
+            &stereo_in,
+            &mut stereo_out,
+            2,
+            &params,
+            &eq,
+            &meter,
+        );
+
+        let silent_extras_in = boosted_sine_frames(frames, 6, |_| 0.0);
+        let mut silent_extras_out = vec![0.0_f32; frames * 6];
+        TapDspProcessor::new(2.0, 48_000.0).process_interleaved(
+            &silent_extras_in,
+            &mut silent_extras_out,
+            6,
+            &params,
+            &eq,
+            &meter,
+        );
+        for f in 0..frames {
+            for c in 0..2 {
+                let (s, m) = (stereo_out[f * 2 + c], silent_extras_out[f * 6 + c]);
+                assert!(
+                    (s - m).abs() < 1e-6,
+                    "silent surround channels changed front limiting at frame {f}: {s} vs {m}"
+                );
+            }
+        }
+
+        let copied_extras_in = boosted_sine_frames(frames, 6, |s| s);
+        let mut copied_extras_out = vec![0.0_f32; frames * 6];
+        TapDspProcessor::new(2.0, 48_000.0).process_interleaved(
+            &copied_extras_in,
+            &mut copied_extras_out,
+            6,
+            &params,
+            &eq,
+            &meter,
+        );
+        for f in 0..frames {
+            let front = copied_extras_out[f * 6];
+            assert!(
+                (front - stereo_out[f * 2]).abs() < 1e-6,
+                "identical surround content changed front limiting at frame {f}"
+            );
+            for c in 2..6 {
+                let surround = copied_extras_out[f * 6 + c];
+                assert!(
+                    (surround - front).abs() < 1e-6,
+                    "channel {c} got different gain reduction at frame {f}: {surround} vs {front}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn disabling_eq_boost_mid_limiting_releases_without_a_jump() {
+        let params = AtomicGainParams::new(1.0, false);
+        let eq = AtomicEqParams::new(true, &[0.0, 0.0, 0.0, 0.0, 0.0, 12.0, 0.0, 0.0, 0.0, 0.0]);
+        let meter = AtomicVuMeter::new();
+        let mut proc = TapDspProcessor::new(1.0, 48_000.0);
+
+        let buffers = 96;
+        let input = boosted_sine_frames(buffers * 512, 2, |_| 0.0);
+        let mut left: Vec<f32> = Vec::with_capacity(buffers * 512);
+        for (b, chunk) in input.as_chunks::<1024>().0.iter().enumerate() {
+            if b == buffers / 2 {
+                eq.set_enabled(false);
+            }
+            let mut out = vec![0.0_f32; 1024];
+            proc.process_interleaved(chunk, &mut out, 2, &params, &eq, &meter);
+            left.extend(out.iter().step_by(2));
+        }
+
+        let cycle_peaks: Vec<f32> = left
+            .as_chunks::<48>()
+            .0
+            .iter()
+            .map(|c| c.iter().fold(0.0_f32, |m, s| m.max(s.abs())))
+            .collect();
+        let switch = buffers / 2 * 512 / 48;
+        for (i, w) in cycle_peaks[switch - 4..].windows(2).enumerate() {
+            let ratio = w[1] / w[0];
+            assert!(
+                (0.9..1.1).contains(&ratio),
+                "level jumped {ratio:.3}x at cycle {} after disabling EQ boost",
+                i + switch - 4
+            );
+        }
+        let last = cycle_peaks[cycle_peaks.len() - 1];
+        assert!(
+            (last - 0.6).abs() < 0.01,
+            "did not release to unity: {last}"
         );
     }
 

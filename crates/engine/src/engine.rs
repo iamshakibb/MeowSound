@@ -1,8 +1,9 @@
 //! Background mixer engine thread owning HAL listeners, Output Groups, active taps, and watchdog.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::panic::{self, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,7 @@ use meow_sound_dsp::{
     EQ_BAND_COUNT, VuReading, combine_eq_bands, denoise_strength_is_active, sanitize_balance,
     sanitize_band_db, sanitize_denoise_strength,
 };
+use meow_sound_hal::group::GroupOwnerAcquire;
 use meow_sound_hal::{
     AuComponentId, AuEffectChain, AuParamInfo, AuSlotSpec, AuSlotStatus, AudioAppInfo,
     AudioDeviceInfo, AudioUnitInfo, CallDuckingGuard, DeviceKind, GROUP_UID_PREFIX, GroupOwnerLock,
@@ -21,14 +23,17 @@ use meow_sound_hal::{
     list_running_gui_bundle_ids, select_group_members, set_alert_volume, set_default_device_by_uid,
     set_device_mute, set_device_volume,
 };
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
+
+use crate::au_guard::{AuCrashGuard, GuardSlot, marker_path_for, quarantine_slots};
+use crate::command_queue::{CommandQueue, QueuedCommand};
 
 use crate::config::{
-    AppRule, AuEffectSlot, CustomEqPreset, HotkeyBinding, HotkeySlot, MAX_PINNED_APPS,
-    MeowSoundConfig, OutputGroupConfig, PinnedAppConfig, TapDecisionInput,
-    allocate_unique_group_id, allocate_unique_preset_id, app_keys_match, canonical_app_key,
-    clean_display_label, compose_effective_gain_and_mute, is_unpinnable_app_key,
-    is_valid_app_bundle_path, pick_auto_switch_target, should_tap_app,
+    AppRule, AuEffectSlot, CustomEqPreset, HotkeyBinding, HotkeySlot, MAX_CUSTOM_EQ_PRESETS,
+    MAX_HIDDEN_DEVICE_UIDS, MAX_OUTPUT_GROUPS, MAX_PINNED_APPS, MeowSoundConfig, OutputGroupConfig,
+    PinnedAppConfig, TapDecisionInput, allocate_unique_group_id, allocate_unique_preset_id,
+    app_keys_match, canonical_app_key, clean_display_label, compose_effective_gain_and_mute,
+    is_unpinnable_app_key, is_valid_app_bundle_path, pick_auto_switch_target, should_tap_app,
 };
 
 /// Minimum consecutive all-zero buffers across active playing taps before suspecting
@@ -71,6 +76,170 @@ const HAL_DEBOUNCE_MAX_WAIT: Duration = Duration::from_millis(400);
 /// Retry backoff for expired `idle_grace_until` entries when `list_audio_apps()` fails transiently,
 /// avoiding both stale tap teardown and tight-looping on `idle_grace_rx`.
 const IDLE_GRACE_RETRY_ON_ERROR: Duration = Duration::from_millis(250);
+
+/// First retry delay after a failed `ProcessTapSession` start, doubling per consecutive failure.
+const TAP_START_BACKOFF_BASE: Duration = Duration::from_secs(2);
+/// Upper bound on the tap start retry delay.
+const TAP_START_BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+/// Consecutive tap start failures for one app and when the next attempt is allowed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TapStartBackoff {
+    failures: u32,
+    retry_at: Instant,
+    /// Target the failed attempt used; a changed process set (e.g. relaunch), output route, or
+    /// backing hardware retries immediately.
+    target: TapStartTarget,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TapStartTarget {
+    process_obj_ids: Vec<u32>,
+    output_uid: String,
+    hw_uids: Vec<String>,
+}
+
+impl TapStartBackoff {
+    fn blocks(&self, now: Instant, target: &TapStartTarget) -> bool {
+        now < self.retry_at && self.target == *target
+    }
+}
+
+fn tap_start_backoff_delay(failures: u32) -> Duration {
+    let doublings = failures.saturating_sub(1).min(16);
+    TAP_START_BACKOFF_BASE
+        .saturating_mul(1 << doublings)
+        .min(TAP_START_BACKOFF_MAX)
+}
+
+fn record_tap_start_failure(
+    backoff: &mut HashMap<String, TapStartBackoff>,
+    app_key: &str,
+    target: TapStartTarget,
+    now: Instant,
+) -> Duration {
+    let failures = backoff
+        .get(app_key)
+        .map_or(0, |b| b.failures)
+        .saturating_add(1);
+    let delay = tap_start_backoff_delay(failures);
+    backoff.insert(
+        app_key.to_owned(),
+        TapStartBackoff {
+            failures,
+            retry_at: now + delay,
+            target,
+        },
+    );
+    delay
+}
+
+/// Applies one channel command together with the overflow updates ordered around it. Checks the
+/// shutdown signal before every command and returns false once the worker must stop.
+fn dispatch_queued(
+    (seq, cmd): QueuedCommand,
+    queue: &CommandQueue,
+    cmd_rx: &Receiver<QueuedCommand>,
+    shutdown_rx: &Receiver<()>,
+    handle: &mut dyn FnMut(EngineCommand),
+) -> bool {
+    let shutdown_requested = || !shutdown_rx.is_empty();
+    for coalesced in queue.take_before(seq) {
+        if shutdown_requested() {
+            return false;
+        }
+        handle(coalesced);
+    }
+    if shutdown_requested() || matches!(cmd, EngineCommand::Shutdown) {
+        return false;
+    }
+    handle(cmd);
+    for coalesced in queue.take_if_drained(cmd_rx) {
+        if shutdown_requested() {
+            return false;
+        }
+        handle(coalesced);
+    }
+    true
+}
+
+/// Quarantines `suspects` and saves the config right away, before any further Audio Unit is
+/// inspected or instantiated, so a crash later in startup can never resurrect them. Returns false
+/// when a needed save failed; the slots stay quarantined (and skipped) in memory regardless.
+fn persist_startup_quarantine(
+    config: &mut MeowSoundConfig,
+    config_path: &Path,
+    suspects: &[GuardSlot],
+) -> bool {
+    if !quarantine_slots(config, suspects) {
+        return true;
+    }
+    match config.save_to(config_path) {
+        Ok(()) => true,
+        Err(err) => {
+            error!(path = %config_path.display(), error = %err, "Failed to persist Audio Unit quarantine; keeping it for this session and retrying");
+            false
+        }
+    }
+}
+
+/// Every non-quarantined slot instantiating `id`, since inspecting a component runs the same
+/// plugin code regardless of which slot requested it.
+fn guard_slots_for_component(config: &MeowSoundConfig, id: AuComponentId) -> Vec<GuardSlot> {
+    config
+        .apps
+        .iter()
+        .flat_map(|(app_key, rule)| {
+            rule.au_effects
+                .iter()
+                .filter(move |s| s.id == id && !s.quarantined)
+                .map(move |s| GuardSlot {
+                    app_key: app_key.clone(),
+                    instance_id: s.instance_id,
+                    id: s.id,
+                })
+        })
+        .collect()
+}
+
+/// Chain specs for every slot that may be instantiated (quarantined slots never are).
+fn au_slot_specs(slots: &[AuEffectSlot]) -> Vec<AuSlotSpec> {
+    slots
+        .iter()
+        .filter(|slot| !slot.quarantined)
+        .map(|slot| AuSlotSpec {
+            instance_id: slot.instance_id,
+            id: slot.id,
+            enabled: slot.enabled,
+            params: slot.param_pairs(),
+        })
+        .collect()
+}
+
+/// A slider edit gives the app a fresh tap attempt only on release or the first tick of a drag,
+/// so continuous drag ticks stay subject to the tap start backoff.
+fn resets_tap_failures(dragging: bool, drag_in_progress: bool) -> bool {
+    !dragging || !drag_in_progress
+}
+
+/// Re-aligns live chain statuses (built without quarantined slots) 1:1 with `slots`, reporting
+/// quarantined slots as failed.
+fn align_au_statuses(slots: &[AuEffectSlot], live: Vec<AuSlotStatus>) -> Vec<AuSlotStatus> {
+    if !slots.iter().any(|s| s.quarantined) {
+        return live;
+    }
+    let mut live = live.into_iter();
+    slots
+        .iter()
+        .map_while(|s| {
+            if s.quarantined {
+                Some(AuSlotStatus::FailedInit)
+            } else {
+                live.next()
+            }
+        })
+        .collect()
+}
 
 /// Two-speed, max-wait-capped coalescer for Core Audio HAL listener bursts.
 ///
@@ -158,7 +327,10 @@ fn idle_grace_is_active(
 
 /// Rearms any already-expired idle-grace deadlines after a transient `list_audio_apps()` failure
 /// so `idle_grace_rx` neither tight-loops nor tears down a live tap on stale state.
-fn rearm_expired_idle_grace_on_error(idle_grace_until: &mut HashMap<String, Instant>, now: Instant) {
+fn rearm_expired_idle_grace_on_error(
+    idle_grace_until: &mut HashMap<String, Instant>,
+    now: Instant,
+) {
     let retry_at = now + IDLE_GRACE_RETRY_ON_ERROR;
     for deadline in idle_grace_until.values_mut() {
         if *deadline <= now {
@@ -274,6 +446,33 @@ pub enum DevicePriorityEdit {
     Remove(String),
     MoveUp(String),
     MoveDown(String),
+}
+
+impl DevicePriorityEdit {
+    pub fn apply(&self, list: &mut Vec<String>) {
+        match self {
+            Self::Add(uid) => {
+                if !uid.trim().is_empty() && !list.contains(uid) {
+                    list.push(uid.clone());
+                }
+            }
+            Self::Remove(uid) => list.retain(|u| u != uid),
+            Self::MoveUp(uid) => {
+                if let Some(pos) = list.iter().position(|u| u == uid)
+                    && pos > 0
+                {
+                    list.swap(pos - 1, pos);
+                }
+            }
+            Self::MoveDown(uid) => {
+                if let Some(pos) = list.iter().position(|u| u == uid)
+                    && pos + 1 < list.len()
+                {
+                    list.swap(pos, pos + 1);
+                }
+            }
+        }
+    }
 }
 
 /// Commands sent from the UI or CLI to the background engine thread.
@@ -492,11 +691,67 @@ pub enum EngineCommand {
     Shutdown,
 }
 
+/// Longest app quit waits for the engine thread to finish its graceful teardown.
+const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Config ownership resolved before the config is loaded.
+struct ConfigOwnership {
+    lock: Option<GroupOwnerLock>,
+    /// Set when another live MeowSound instance owns the config.
+    writes_blocked: bool,
+}
+
+impl ConfigOwnership {
+    fn acquire(config_path: &Path) -> Self {
+        match GroupOwnerLock::try_acquire(&config_path.with_extension("groups.lock")) {
+            GroupOwnerAcquire::Acquired(lock) => Self {
+                lock: Some(lock),
+                writes_blocked: false,
+            },
+            GroupOwnerAcquire::HeldByPeer => {
+                warn!(
+                    "Another MeowSound instance owns the config; config changes will not be saved"
+                );
+                Self {
+                    lock: None,
+                    writes_blocked: true,
+                }
+            }
+            GroupOwnerAcquire::Io(err) => {
+                warn!(error = %err, "Config ownership is unknown; continuing to save config changes");
+                Self {
+                    lock: None,
+                    writes_blocked: false,
+                }
+            }
+        }
+    }
+
+    /// Loads the config; blocks config writes for the session when the owned load could not
+    /// preserve an unusable or newer on-disk file.
+    fn load_config(&mut self, config_path: &Path) -> MeowSoundConfig {
+        if self.writes_blocked {
+            return MeowSoundConfig::load_from(config_path);
+        }
+        let loaded = MeowSoundConfig::load_owned(config_path);
+        if !loaded.preserved {
+            error!(
+                path = %config_path.display(),
+                "Could not back up the existing config; config changes will not be saved this session"
+            );
+            self.writes_blocked = true;
+        }
+        loaded.config
+    }
+}
+
 /// Cloneable handle to the running `AudioEngine`.
 pub struct AudioEngineHandle {
-    cmd_tx: Sender<EngineCommand>,
+    queue: Arc<CommandQueue>,
     snapshot: Arc<RwLock<MixerSnapshot>>,
     on_change: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Shutdown request delivered outside the bounded command queue so it can never be rejected.
+    shutdown_tx: Sender<()>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -519,61 +774,101 @@ impl AudioEngineHandle {
         config_path: PathBuf,
         on_change: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
-        let (cmd_tx, cmd_rx) = crossbeam_channel::bounded::<EngineCommand>(128);
-        // Load persisted preferences synchronously before returning so UI/hotkeys never observe
+        let (cmd_tx, cmd_rx) = crossbeam_channel::bounded::<QueuedCommand>(128);
+        let queue = Arc::new(CommandQueue::new(cmd_tx));
+        let (shutdown_tx, shutdown_rx) = crossbeam_channel::bounded::<()>(1);
+        // Resolve ownership first so only the owner ever backs up or rewrites the file, then load
+        // persisted preferences synchronously before returning so UI/hotkeys never observe
         // default preferences (e.g. transiently registering disabled hotkeys) during startup.
-        let initial_config = MeowSoundConfig::load_from(&config_path);
+        let mut ownership = ConfigOwnership::acquire(&config_path);
+        let initial_config = ownership.load_config(&config_path);
         let snapshot = Arc::new(RwLock::new(MixerSnapshot {
             config: initial_config.clone(),
             ..MixerSnapshot::default()
         }));
         let snap_clone = Arc::clone(&snapshot);
         let notify_clone = on_change.clone();
+        let engine_queue = Arc::clone(&queue);
 
         let worker = thread::Builder::new()
             .name("meow-sound-engine".into())
             .spawn(move || {
-                let mut runner =
-                    EngineRunner::new(config_path, initial_config, snap_clone, notify_clone);
-                runner.run(&cmd_rx);
+                let mut runner = EngineRunner::new(
+                    config_path,
+                    initial_config,
+                    ownership,
+                    snap_clone,
+                    notify_clone,
+                );
+                if panic::catch_unwind(AssertUnwindSafe(|| {
+                    runner.run(&cmd_rx, &engine_queue, &shutdown_rx);
+                }))
+                .is_err()
+                {
+                    error!("MeowSound audio engine panicked; restoring audio routing");
+                    if panic::catch_unwind(AssertUnwindSafe(|| runner.teardown())).is_err() {
+                        error!("MeowSound audio engine teardown panicked");
+                    }
+                }
             })
             .expect("failed to spawn meow-sound-engine thread");
 
         Self {
-            cmd_tx,
+            queue,
             snapshot,
             on_change,
+            shutdown_tx,
             worker: Some(worker),
         }
     }
 
-    /// Sends a command to the engine thread (non-blocking best effort).
-    pub fn send(&self, cmd: EngineCommand) {
-        let _ = self.cmd_tx.try_send(cmd);
+    /// Queues a command for the engine thread without blocking and reports whether it was
+    /// accepted. Latest-value setters (sliders, meter polls, config flushes) are always accepted
+    /// and coalesced when the queue is full; other commands are rejected when it is full.
+    #[allow(clippy::must_use_candidate)]
+    pub fn send(&self, cmd: EngineCommand) -> bool {
+        self.queue.send(cmd)
     }
 
     /// Returns a cloned snapshot of the current mixer state.
     #[must_use]
     pub fn snapshot(&self) -> MixerSnapshot {
-        self.snapshot.read().map_or_default(|g| g.clone())
+        self.snapshot
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Returns a lightweight cloneable command sender + snapshot handle for UI views.
     #[must_use]
     pub fn ui_client(&self) -> EngineClient {
         EngineClient {
-            cmd_tx: self.cmd_tx.clone(),
+            queue: Arc::clone(&self.queue),
             snapshot: Arc::clone(&self.snapshot),
             _on_change: self.on_change.clone(),
         }
     }
 
     /// Gracefully shuts down the engine thread, stopping all taps, groups, and duck holds.
+    ///
+    /// Gives up after [`SHUTDOWN_JOIN_TIMEOUT`] so a wedged engine can never block app quit.
     pub fn shutdown(&mut self) {
-        let _ = self.cmd_tx.send(EngineCommand::Shutdown);
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
+        let Some(handle) = self.worker.take() else {
+            return;
+        };
+        let _ = self.shutdown_tx.try_send(());
+        let deadline = Instant::now() + SHUTDOWN_JOIN_TIMEOUT;
+        while !handle.is_finished() {
+            if Instant::now() >= deadline {
+                error!(
+                    timeout_ms = SHUTDOWN_JOIN_TIMEOUT.as_millis(),
+                    "Engine thread did not stop in time; abandoning graceful teardown"
+                );
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
         }
+        let _ = handle.join();
     }
 }
 
@@ -586,7 +881,7 @@ impl Drop for AudioEngineHandle {
 /// Cloneable UI-facing handle (doesn't own the background thread lifetime).
 #[derive(Clone)]
 pub struct EngineClient {
-    cmd_tx: Sender<EngineCommand>,
+    queue: Arc<CommandQueue>,
     snapshot: Arc<RwLock<MixerSnapshot>>,
     _on_change: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -636,42 +931,47 @@ impl Default for TrayHotkeyState {
 }
 
 impl EngineClient {
-    pub fn send(&self, cmd: EngineCommand) {
-        let _ = self.cmd_tx.try_send(cmd);
+    /// Queues a command for the engine thread without blocking and reports whether it was
+    /// accepted. Latest-value setters (sliders, meter polls, config flushes) are always accepted
+    /// and coalesced when the queue is full; other commands are rejected when it is full.
+    #[allow(clippy::must_use_candidate)]
+    pub fn send(&self, cmd: EngineCommand) -> bool {
+        self.queue.send(cmd)
     }
 
     /// Sends a command and reports whether the engine accepted it into the queue.
     #[must_use]
     pub fn try_send(&self, cmd: EngineCommand) -> bool {
-        self.cmd_tx.try_send(cmd).is_ok()
+        self.queue.try_send(cmd)
     }
 
     #[must_use]
     pub fn snapshot(&self) -> MixerSnapshot {
-        self.snapshot.read().map_or_default(|g| g.clone())
+        self.snapshot
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Cheap lock-read returning tray icon & global shortcut state without cloning `MixerSnapshot`.
     #[must_use]
     pub fn tray_and_hotkey_state(&self) -> TrayHotkeyState {
-        self.snapshot.read().map_or_else(
-            |_| TrayHotkeyState::default(),
-            |g| TrayHotkeyState {
-                revision: g.revision,
-                default_output_uid: g.default_output_uid.clone(),
-                output_muted: g.output_muted,
-                input_muted: g.input_muted,
-                output_volume_is_software: g.output_volume_is_software,
-                call_unduck_active: g.call_unduck_active,
-                global_hotkeys_enabled: g.config.global_hotkeys_enabled,
-                super_volume_keys_enabled: g.config.super_volume_keys_enabled,
-                popover_hotkey: g.config.popover_hotkey,
-                mute_hotkey: g.config.mute_hotkey,
-                mic_mute_hotkey: g.config.mic_mute_hotkey,
-                volume_up_hotkey: g.config.volume_up_hotkey,
-                volume_down_hotkey: g.config.volume_down_hotkey,
-            },
-        )
+        let g = self.snapshot.read().unwrap_or_else(PoisonError::into_inner);
+        TrayHotkeyState {
+            revision: g.revision,
+            default_output_uid: g.default_output_uid.clone(),
+            output_muted: g.output_muted,
+            input_muted: g.input_muted,
+            output_volume_is_software: g.output_volume_is_software,
+            call_unduck_active: g.call_unduck_active,
+            global_hotkeys_enabled: g.config.global_hotkeys_enabled,
+            super_volume_keys_enabled: g.config.super_volume_keys_enabled,
+            popover_hotkey: g.config.popover_hotkey,
+            mute_hotkey: g.config.mute_hotkey,
+            mic_mute_hotkey: g.config.mic_mute_hotkey,
+            volume_up_hotkey: g.config.volume_up_hotkey,
+            volume_down_hotkey: g.config.volume_down_hotkey,
+        }
     }
 }
 
@@ -704,6 +1004,10 @@ struct DeviceFingerprint {
 struct EngineRunner {
     config_path: PathBuf,
     config: MeowSoundConfig,
+    /// Set when another live MeowSound instance owns the config, so this stale copy never
+    /// overwrites the owner's file.
+    config_writes_blocked: bool,
+    au_guard: AuCrashGuard,
     config_dirty_since: Option<Instant>,
     snapshot: Arc<RwLock<MixerSnapshot>>,
     on_change: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -749,6 +1053,7 @@ struct EngineRunner {
     prev_reconcile_default_output_uid: Option<String>,
     /// Persisted across tap recreations so a second stall cleanly fails open.
     stall_rebuilds: HashMap<String, u8>,
+    tap_start_backoff: HashMap<String, TapStartBackoff>,
     failed_open: HashSet<String>,
     last_vu: HashMap<String, VuReading>,
     last_au_statuses: HashMap<String, Vec<AuSlotStatus>>,
@@ -807,12 +1112,23 @@ struct HardwareControlState {
 impl EngineRunner {
     fn new(
         config_path: PathBuf,
-        config: MeowSoundConfig,
+        mut config: MeowSoundConfig,
+        ownership: ConfigOwnership,
         snapshot: Arc<RwLock<MixerSnapshot>>,
         on_change: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
-        let group_owner_lock =
-            GroupOwnerLock::try_acquire(&config_path.with_extension("groups.lock"));
+        let ConfigOwnership {
+            lock: group_owner_lock,
+            writes_blocked: config_writes_blocked,
+        } = ownership;
+        let (au_guard, quarantine_unsaved) = if config_writes_blocked {
+            (AuCrashGuard::inert(), false)
+        } else {
+            let (guard, repeat_suspects) =
+                AuCrashGuard::begin_launch(marker_path_for(&config_path));
+            let unsaved = !persist_startup_quarantine(&mut config, &config_path, &repeat_suspects);
+            (guard, unsaved)
+        };
         let (pending_default_output_uid, pending_default_system_uid) = if let Some(ref lock) =
             group_owner_lock
         {
@@ -843,10 +1159,11 @@ impl EngineRunner {
         let available_au_effects = Arc::new(list_audio_unit_effects());
         let mut au_param_cache = HashMap::new();
         for rule in config.apps.values() {
-            for slot in &rule.au_effects {
+            for slot in rule.au_effects.iter().filter(|s| !s.quarantined) {
                 if let std::collections::hash_map::Entry::Vacant(e) = au_param_cache.entry(slot.id)
                 {
-                    let params = inspect_audio_unit_params(slot.id);
+                    let slots = guard_slots_for_component(&config, slot.id);
+                    let params = au_guard.guard(&slots, || inspect_audio_unit_params(slot.id));
                     if !params.is_empty() {
                         e.insert(params);
                     }
@@ -855,9 +1172,11 @@ impl EngineRunner {
         }
         let au_param_cache = Arc::new(au_param_cache);
 
-        Self {
+        let mut runner = Self {
             config_path,
             config,
+            config_writes_blocked,
+            au_guard,
             config_dirty_since: None,
             snapshot,
             on_change,
@@ -881,6 +1200,7 @@ impl EngineRunner {
             offline_route_deadlines: HashMap::new(),
             prev_reconcile_default_output_uid: None,
             stall_rebuilds: HashMap::new(),
+            tap_start_backoff: HashMap::new(),
             failed_open: HashSet::new(),
             last_vu: HashMap::new(),
             last_au_statuses: HashMap::new(),
@@ -909,11 +1229,15 @@ impl EngineRunner {
             hal_debounce: HalReconcileDebounce::default(),
             last_apps_refresh_at: None,
             last_watched_procs: Vec::new(),
+        };
+        if quarantine_unsaved {
+            runner.mark_config_dirty();
         }
+        runner
     }
 
     fn try_register_listeners() -> (Option<HalListenerGuard>, Receiver<HalEvent>) {
-        let (tx, rx) = crossbeam_channel::bounded::<HalEvent>(64);
+        let (tx, rx) = crossbeam_channel::unbounded::<HalEvent>();
         match HalListenerGuard::register(tx) {
             Ok(guard) => (Some(guard), rx),
             Err(err) => {
@@ -923,7 +1247,12 @@ impl EngineRunner {
         }
     }
 
-    fn run(&mut self, cmd_rx: &Receiver<EngineCommand>) {
+    fn run(
+        &mut self,
+        cmd_rx: &Receiver<QueuedCommand>,
+        queue: &CommandQueue,
+        shutdown_rx: &Receiver<()>,
+    ) {
         self.reconcile_all(true);
 
         let watchdog_tick = tick(Duration::from_secs(2));
@@ -941,12 +1270,12 @@ impl EngineRunner {
             } else {
                 crossbeam_channel::never()
             };
-            let idle_grace_rx = if let Some(deadline) = self.idle_grace_until.values().copied().min()
-            {
-                crossbeam_channel::after(deadline.saturating_duration_since(now_loop))
-            } else {
-                crossbeam_channel::never()
-            };
+            let idle_grace_rx =
+                if let Some(deadline) = self.idle_grace_until.values().copied().min() {
+                    crossbeam_channel::after(deadline.saturating_duration_since(now_loop))
+                } else {
+                    crossbeam_channel::never()
+                };
             let fade_keepalive_rx =
                 if let Some(deadline) = self.tap_keepalive_until.values().copied().min() {
                     crossbeam_channel::after(deadline.saturating_duration_since(now_loop))
@@ -970,13 +1299,19 @@ impl EngineRunner {
 
             let hal_rx = self.hal_rx.clone();
             select! {
+                recv(shutdown_rx) -> _ => {
+                    info!("Shutting down MeowSound audio engine");
+                    break;
+                }
                 recv(cmd_rx) -> msg => {
-                    match msg {
-                        Ok(EngineCommand::Shutdown) | Err(_) => {
-                            info!("Shutting down MeowSound audio engine");
-                            break;
-                        }
-                        Ok(cmd) => self.handle_command(cmd),
+                    let keep_running = msg.is_ok_and(|item| {
+                        dispatch_queued(item, queue, cmd_rx, shutdown_rx, &mut |cmd| {
+                            self.handle_command(cmd);
+                        })
+                    });
+                    if !keep_running {
+                        info!("Shutting down MeowSound audio engine");
+                        break;
                     }
                 }
                 recv(hal_rx) -> ev => {
@@ -1023,12 +1358,17 @@ impl EngineRunner {
             }
         }
 
-        // Clean tear-down: flush pending config, restore default output if it pointed to a
-        // MeowSound group, drop all taps, destroy output groups, release AudioDeviceDuck holds.
-        self.flush_config();
-        self.taps.clear();
+        self.teardown();
+    }
+
+    /// Moves the default output off MeowSound groups and destroys them first (so an abandoned
+    /// slow teardown never strands the system on a dead group), then flushes pending config,
+    /// drops all taps, and releases AudioDeviceDuck holds.
+    fn teardown(&mut self) {
         self.restore_default_output_if_in_groups(None);
         self.groups.clear();
+        self.flush_config();
+        self.taps.clear();
         self.duck_guard.release_all();
         self.listener_guard = None;
     }
@@ -1188,9 +1528,7 @@ impl EngineRunner {
                 if uid.trim().is_empty() || !self.device_supports_eq(&uid) {
                     return;
                 }
-                self.failed_open.clear();
-                self.stall_rebuilds.clear();
-                self.permission_suspected_denied = false;
+                self.reset_all_tap_failures();
                 let entry = self.config.device_eq.entry(uid).or_default();
                 entry.enabled = enabled;
                 self.save_config_now();
@@ -1202,9 +1540,6 @@ impl EngineRunner {
                 {
                     return;
                 }
-                self.failed_open.clear();
-                self.stall_rebuilds.clear();
-                self.permission_suspected_denied = false;
                 let clean = sanitize_band_db(gain_db);
                 let entry = self.config.device_eq.entry(uid).or_default();
                 entry.bands_db[band] = clean;
@@ -1225,9 +1560,7 @@ impl EngineRunner {
                 else {
                     return;
                 };
-                self.failed_open.clear();
-                self.stall_rebuilds.clear();
-                self.permission_suspected_denied = false;
+                self.reset_all_tap_failures();
                 let entry = self.config.device_eq.entry(uid).or_default();
                 entry.bands_db = gains_db;
                 entry.preset = Some(resolved_id);
@@ -1288,30 +1621,7 @@ impl EngineRunner {
                     .iter()
                     .find(|u| live_eligible.contains(u.as_str()))
                     .cloned();
-                match edit {
-                    DevicePriorityEdit::Add(uid) => {
-                        if !uid.trim().is_empty() && !list.iter().any(|u| u == &uid) {
-                            list.push(uid);
-                        }
-                    }
-                    DevicePriorityEdit::Remove(uid) => {
-                        list.retain(|u| u != &uid);
-                    }
-                    DevicePriorityEdit::MoveUp(uid) => {
-                        if let Some(pos) = list.iter().position(|u| u == &uid)
-                            && pos > 0
-                        {
-                            list.swap(pos - 1, pos);
-                        }
-                    }
-                    DevicePriorityEdit::MoveDown(uid) => {
-                        if let Some(pos) = list.iter().position(|u| u == &uid)
-                            && pos + 1 < list.len()
-                        {
-                            list.swap(pos, pos + 1);
-                        }
-                    }
-                }
+                edit.apply(list);
                 self.config.device_priority.sanitize();
                 let new_best = if is_input {
                     self.config
@@ -1347,27 +1657,17 @@ impl EngineRunner {
                 volume,
                 dragging,
             } => {
-                self.failed_open.remove(&app_key);
-                self.stall_rebuilds.remove(&app_key);
-                self.permission_suspected_denied = false;
+                if resets_tap_failures(dragging, self.active_volume_drags.contains_key(&app_key)) {
+                    self.reset_app_tap_failures(&app_key);
+                }
                 let rule_clone = {
                     let rule = self.config.rule_mut_or_insert(&app_key);
                     rule.volume = volume;
                     rule.sanitize();
                     rule.clone()
                 };
-                let mut eff_vol_opt = None;
-                let mut eff_muted_opt = None;
-                if let Some(entry) = self.taps.get(&app_key) {
-                    let (eff_vol, eff_muted) = if entry.verified_sw_route {
-                        self.effective_gain_and_mute(&rule_clone, entry.session.output_uid())
-                    } else {
-                        compose_effective_gain_and_mute(rule_clone.volume, rule_clone.muted, None)
-                    };
-                    entry.session.set_gain_and_mute(eff_vol, eff_muted);
-                    eff_vol_opt = Some(eff_vol);
-                    eff_muted_opt = Some(eff_muted);
-                }
+                let pushed = self.push_tap_effective_gain(&app_key, &rule_clone);
+                let skip_reconcile = dragging && self.taps.contains_key(&app_key);
                 if dragging {
                     // Bounded 15s inactivity expiry keeps the live tap active while sweeping across
                     // 100% so crossing unity never tears down and recreates the tap mid-drag
@@ -1377,7 +1677,7 @@ impl EngineRunner {
                     self.mark_config_dirty();
                 } else {
                     self.active_volume_drags.remove(&app_key);
-                    if let (Some(eff_vol), Some(eff_muted)) = (eff_vol_opt, eff_muted_opt)
+                    if let Some((eff_vol, eff_muted)) = pushed
                         && !eff_muted
                         && (eff_vol - 1.0).abs() <= 0.01
                     {
@@ -1385,46 +1685,38 @@ impl EngineRunner {
                     }
                     self.save_config_now();
                 }
-                self.reconcile_taps(&HashSet::new());
+                if !skip_reconcile {
+                    self.reconcile_taps(&HashSet::new());
+                }
                 self.publish_snapshot();
             }
             EngineCommand::EndAppVolumeDrag { app_key } => {
                 self.active_volume_drags.remove(&app_key);
-                if let Some(entry) = self.taps.get(&app_key) {
-                    let rule = self.config.rule_for(&app_key);
-                    let (eff_vol, eff_muted) = if entry.verified_sw_route {
-                        self.effective_gain_and_mute(&rule, entry.session.output_uid())
-                    } else {
-                        compose_effective_gain_and_mute(rule.volume, rule.muted, None)
-                    };
-                    if !eff_muted && (eff_vol - 1.0).abs() <= 0.01 {
-                        self.extend_tap_keepalive(&app_key, TAP_FADE_KEEPALIVE);
-                    }
+                let rule = self.config.rule_for(&app_key);
+                if let Some((eff_vol, eff_muted)) = self.tap_effective_gain(&app_key, &rule)
+                    && !eff_muted
+                    && (eff_vol - 1.0).abs() <= 0.01
+                {
+                    self.extend_tap_keepalive(&app_key, TAP_FADE_KEEPALIVE);
                 }
                 self.flush_config();
                 self.reconcile_taps(&HashSet::new());
                 self.publish_snapshot();
             }
             EngineCommand::SetAppMute { app_key, muted } => {
-                self.failed_open.remove(&app_key);
-                self.stall_rebuilds.remove(&app_key);
-                self.permission_suspected_denied = false;
+                self.reset_app_tap_failures(&app_key);
                 let rule_clone = {
                     let rule = self.config.rule_mut_or_insert(&app_key);
                     rule.muted = muted;
                     rule.clone()
                 };
-                if let Some(entry) = self.taps.get(&app_key) {
-                    let (eff_vol, eff_muted) = if entry.verified_sw_route {
-                        self.effective_gain_and_mute(&rule_clone, entry.session.output_uid())
-                    } else {
-                        compose_effective_gain_and_mute(rule_clone.volume, rule_clone.muted, None)
-                    };
-                    entry.session.set_gain_and_mute(eff_vol, eff_muted);
-                    if !eff_muted && (eff_vol - 1.0).abs() <= 0.01 {
-                        // Hold tap across unmute ramp back to unity before lazy teardown.
-                        self.extend_tap_keepalive(&app_key, TAP_FADE_KEEPALIVE);
-                    }
+                if let Some((eff_vol, eff_muted)) =
+                    self.push_tap_effective_gain(&app_key, &rule_clone)
+                    && !eff_muted
+                    && (eff_vol - 1.0).abs() <= 0.01
+                {
+                    // Hold tap across unmute ramp back to unity before lazy teardown.
+                    self.extend_tap_keepalive(&app_key, TAP_FADE_KEEPALIVE);
                 }
                 self.save_config_now();
                 self.reconcile_taps(&HashSet::new());
@@ -1434,10 +1726,14 @@ impl EngineRunner {
                 app_key,
                 output_uid,
             } => {
-                self.failed_open.remove(&app_key);
-                self.stall_rebuilds.remove(&app_key);
+                if output_uid
+                    .as_deref()
+                    .is_some_and(|uid| uid.trim().is_empty())
+                {
+                    return;
+                }
+                self.reset_app_tap_failures(&app_key);
                 self.offline_route_deadlines.remove(&app_key);
-                self.permission_suspected_denied = false;
                 let rule = self.config.rule_mut_or_insert(&app_key);
                 rule.output_uid = output_uid;
                 self.save_config_now();
@@ -1448,8 +1744,7 @@ impl EngineRunner {
                 self.publish_snapshot();
             }
             EngineCommand::SetAppIgnored { app_key, ignored } => {
-                self.failed_open.remove(&app_key);
-                self.stall_rebuilds.remove(&app_key);
+                self.forget_app_tap_failures(&app_key);
                 let rule = self.config.rule_mut_or_insert(&app_key);
                 rule.ignored = ignored;
                 if ignored {
@@ -1469,9 +1764,9 @@ impl EngineRunner {
                 balance,
                 dragging,
             } => {
-                self.failed_open.remove(&app_key);
-                self.stall_rebuilds.remove(&app_key);
-                self.permission_suspected_denied = false;
+                if resets_tap_failures(dragging, self.active_balance_drags.contains_key(&app_key)) {
+                    self.reset_app_tap_failures(&app_key);
+                }
                 let clean = sanitize_balance(balance);
                 let rule = self.config.rule_mut_or_insert(&app_key);
                 rule.balance = clean;
@@ -1479,6 +1774,7 @@ impl EngineRunner {
                 if let Some(entry) = self.taps.get(&app_key) {
                     entry.session.set_balance_and_mono(bal, mono);
                 }
+                let skip_reconcile = dragging && self.taps.contains_key(&app_key);
                 if dragging {
                     // Bounded 15s inactivity expiry guarantees an abandoned drag can never hold a tap forever.
                     self.active_balance_drags
@@ -1488,7 +1784,9 @@ impl EngineRunner {
                     self.active_balance_drags.remove(&app_key);
                     self.save_config_now();
                 }
-                self.reconcile_taps(&HashSet::new());
+                if !skip_reconcile {
+                    self.reconcile_taps(&HashSet::new());
+                }
                 self.publish_snapshot();
             }
             EngineCommand::EndAppBalanceDrag { app_key } => {
@@ -1498,9 +1796,7 @@ impl EngineRunner {
                 self.publish_snapshot();
             }
             EngineCommand::SetAppMono { app_key, mono } => {
-                self.failed_open.remove(&app_key);
-                self.stall_rebuilds.remove(&app_key);
-                self.permission_suspected_denied = false;
+                self.reset_app_tap_failures(&app_key);
                 let rule = self.config.rule_mut_or_insert(&app_key);
                 rule.mono_downmix = mono;
                 let (bal, m) = (rule.balance, rule.mono_downmix);
@@ -1516,9 +1812,7 @@ impl EngineRunner {
                 self.publish_snapshot();
             }
             EngineCommand::SetAppEqEnabled { app_key, enabled } => {
-                self.failed_open.remove(&app_key);
-                self.stall_rebuilds.remove(&app_key);
-                self.permission_suspected_denied = false;
+                self.reset_app_tap_failures(&app_key);
                 let rule = self.config.rule_mut_or_insert(&app_key);
                 rule.eq_enabled = enabled;
                 let rule_snapshot = rule.clone();
@@ -1539,9 +1833,6 @@ impl EngineRunner {
                 if band >= EQ_BAND_COUNT {
                     return;
                 }
-                self.failed_open.remove(&app_key);
-                self.stall_rebuilds.remove(&app_key);
-                self.permission_suspected_denied = false;
                 let clean = sanitize_band_db(gain_db);
                 let rule = self.config.rule_mut_or_insert(&app_key);
                 rule.eq_bands_db[band] = clean;
@@ -1566,9 +1857,7 @@ impl EngineRunner {
                 else {
                     return;
                 };
-                self.failed_open.remove(&app_key);
-                self.stall_rebuilds.remove(&app_key);
-                self.permission_suspected_denied = false;
+                self.reset_app_tap_failures(&app_key);
                 let rule = self.config.rule_mut_or_insert(&app_key);
                 rule.eq_bands_db = gains_db;
                 rule.eq_preset = Some(resolved_id);
@@ -1584,9 +1873,7 @@ impl EngineRunner {
                 self.publish_snapshot();
             }
             EngineCommand::SetAppDenoiseEnabled { app_key, enabled } => {
-                self.failed_open.remove(&app_key);
-                self.stall_rebuilds.remove(&app_key);
-                self.permission_suspected_denied = false;
+                self.reset_app_tap_failures(&app_key);
                 let strength = {
                     let rule = self.config.rule_mut_or_insert(&app_key);
                     rule.denoise_enabled = enabled;
@@ -1615,9 +1902,9 @@ impl EngineRunner {
                 strength,
                 dragging,
             } => {
-                self.failed_open.remove(&app_key);
-                self.stall_rebuilds.remove(&app_key);
-                self.permission_suspected_denied = false;
+                if resets_tap_failures(dragging, self.active_denoise_drags.contains_key(&app_key)) {
+                    self.reset_app_tap_failures(&app_key);
+                }
                 let clean = sanitize_denoise_strength(strength);
                 let enabled = {
                     let rule = self.config.rule_mut_or_insert(&app_key);
@@ -1627,6 +1914,7 @@ impl EngineRunner {
                 if let Some(entry) = self.taps.get_mut(&app_key) {
                     entry.session.set_denoise(enabled, clean);
                 }
+                let skip_reconcile = dragging && self.taps.contains_key(&app_key);
                 if dragging {
                     self.active_denoise_drags
                         .insert(app_key, Instant::now() + Duration::from_secs(15));
@@ -1638,7 +1926,9 @@ impl EngineRunner {
                     }
                     self.save_config_now();
                 }
-                self.reconcile_taps(&HashSet::new());
+                if !skip_reconcile {
+                    self.reconcile_taps(&HashSet::new());
+                }
                 self.publish_snapshot();
             }
             EngineCommand::EndAppDenoiseDrag { app_key } => {
@@ -1657,9 +1947,7 @@ impl EngineRunner {
                 if !id.is_valid_effect() {
                     return;
                 }
-                self.failed_open.remove(&app_key);
-                self.stall_rebuilds.remove(&app_key);
-                self.permission_suspected_denied = false;
+                self.reset_app_tap_failures(&app_key);
                 let rule = self.config.rule_mut_or_insert(&app_key);
                 if rule.au_effects.len() >= MAX_AU_SLOTS {
                     return;
@@ -1671,6 +1959,7 @@ impl EngineRunner {
                     name,
                     enabled: true,
                     params: std::collections::BTreeMap::new(),
+                    quarantined: false,
                 };
                 slot.sanitize();
                 rule.au_effects.push(slot);
@@ -1698,9 +1987,7 @@ impl EngineRunner {
                 instance_id,
                 enabled,
             } => {
-                self.failed_open.remove(&app_key);
-                self.stall_rebuilds.remove(&app_key);
-                self.permission_suspected_denied = false;
+                self.reset_app_tap_failures(&app_key);
                 let updated = self
                     .config
                     .rule_mut_existing(&app_key)
@@ -1711,9 +1998,16 @@ impl EngineRunner {
                     })
                     .map(|slot| {
                         slot.enabled = enabled;
-                    })
-                    .is_some();
-                if updated {
+                        let retried = enabled && slot.quarantined;
+                        if retried {
+                            slot.quarantined = false;
+                        }
+                        (slot.id, retried)
+                    });
+                if let Some((comp_id, retried)) = updated {
+                    if retried {
+                        self.ensure_au_params_cached(comp_id);
+                    }
                     if let Some(entry) = self.taps.get(&app_key) {
                         entry
                             .session
@@ -1741,7 +2035,7 @@ impl EngineRunner {
                 let slot_comp_id = self.config.rule_mut_existing(&app_key).and_then(|rule| {
                     rule.au_effects
                         .iter()
-                        .find(|s| s.instance_id == instance_id)
+                        .find(|s| s.instance_id == instance_id && !s.quarantined)
                         .map(|s| s.id)
                 });
                 let Some(comp_id) = slot_comp_id else {
@@ -1805,6 +2099,10 @@ impl EngineRunner {
                 gains_db,
                 apply_to_app,
             } => {
+                if self.config.custom_eq_presets.len() >= MAX_CUSTOM_EQ_PRESETS {
+                    warn!("Custom EQ preset limit reached; ignoring save");
+                    return;
+                }
                 // Capture the source app's authoritative bands in command order when saving from
                 // an app drawer so an in-flight band edit is never overwritten by a stale render.
                 let effective_gains = apply_to_app
@@ -1855,8 +2153,15 @@ impl EngineRunner {
                 self.publish_snapshot();
             }
             EngineCommand::SetDeviceHidden { uid, hidden } => {
+                if uid.trim().is_empty() {
+                    return;
+                }
                 if hidden {
                     if !self.config.hidden_device_uids.contains(&uid) {
+                        if self.config.hidden_device_uids.len() >= MAX_HIDDEN_DEVICE_UIDS {
+                            warn!(%uid, "Hidden device limit reached; ignoring hide request");
+                            return;
+                        }
                         self.config.hidden_device_uids.push(uid);
                     }
                 } else {
@@ -1906,6 +2211,16 @@ impl EngineRunner {
                         let _ = tx.try_send(Err(format!(
                             "Maximum {MAX_PINNED_APPS} pinned apps reached."
                         )));
+                    }
+                    return;
+                }
+                if self.config_writes_blocked {
+                    self.config.pinned_apps = previous_pins;
+                    if let Some(tx) = reply {
+                        let _ = tx.try_send(Err(
+                            "Another MeowSound instance is running; favorites can't be saved here."
+                                .to_owned(),
+                        ));
                     }
                     return;
                 }
@@ -1982,8 +2297,7 @@ impl EngineRunner {
                 self.publish_snapshot();
             }
             EngineCommand::ResetApp { app_key } => {
-                self.failed_open.remove(&app_key);
-                self.stall_rebuilds.remove(&app_key);
+                self.forget_app_tap_failures(&app_key);
                 self.active_balance_drags.remove(&app_key);
                 self.active_volume_drags.remove(&app_key);
                 self.active_denoise_drags.remove(&app_key);
@@ -1999,6 +2313,13 @@ impl EngineRunner {
                 mut group,
             } => {
                 group.sanitize();
+                let is_new_group = editing_id
+                    .as_deref()
+                    .is_none_or(|id| !self.config.output_groups.iter().any(|g| g.id == id));
+                if is_new_group && self.config.output_groups.len() >= MAX_OUTPUT_GROUPS {
+                    warn!("Output Group limit reached; ignoring new group");
+                    return;
+                }
                 if let Some(target_id) = editing_id {
                     group.id = target_id;
                     if let Some(existing) = self
@@ -2074,7 +2395,7 @@ impl EngineRunner {
                     .config
                     .apps
                     .values()
-                    .flat_map(|r| r.au_effects.iter().map(|s| s.id))
+                    .flat_map(|r| r.au_effects.iter().filter(|s| !s.quarantined).map(|s| s.id))
                     .collect();
                 for id in ref_ids {
                     self.ensure_au_params_cached(id);
@@ -2082,10 +2403,8 @@ impl EngineRunner {
                 self.reconcile_all(true);
             }
             EngineCommand::RetryFailedTaps => {
-                self.permission_suspected_denied = false;
                 self.permission_banner_dismissed = false;
-                self.failed_open.clear();
-                self.stall_rebuilds.clear();
+                self.reset_all_tap_failures();
                 self.reconcile_all(true);
             }
             EngineCommand::DismissPermissionBanner => {
@@ -2153,7 +2472,10 @@ impl EngineRunner {
         if self.au_param_cache.contains_key(&id) {
             return;
         }
-        let params = inspect_audio_unit_params(id);
+        let slots = guard_slots_for_component(&self.config, id);
+        let params = self
+            .au_guard
+            .guard(&slots, || inspect_audio_unit_params(id));
         if !params.is_empty() {
             Arc::make_mut(&mut self.au_param_cache).insert(id, params);
         }
@@ -2164,6 +2486,45 @@ impl EngineRunner {
             .device_uses_software_volume(target_output_uid)
             .then(|| self.config.device_software_volume_for(target_output_uid));
         compose_effective_gain_and_mute(rule.volume, rule.muted, sw)
+    }
+
+    /// Effective gain/mute for `app_key`'s live tap, composing device software volume only when
+    /// the tap's route was verified.
+    fn tap_effective_gain(&self, app_key: &str, rule: &AppRule) -> Option<(f32, bool)> {
+        let entry = self.taps.get(app_key)?;
+        Some(if entry.verified_sw_route {
+            self.effective_gain_and_mute(rule, entry.session.output_uid())
+        } else {
+            compose_effective_gain_and_mute(rule.volume, rule.muted, None)
+        })
+    }
+
+    fn push_tap_effective_gain(&self, app_key: &str, rule: &AppRule) -> Option<(f32, bool)> {
+        let (gain, muted) = self.tap_effective_gain(app_key, rule)?;
+        self.taps
+            .get(app_key)?
+            .session
+            .set_gain_and_mute(gain, muted);
+        Some((gain, muted))
+    }
+
+    /// Gives an app a fresh tap attempt after an explicit user edit.
+    fn reset_app_tap_failures(&mut self, app_key: &str) {
+        self.forget_app_tap_failures(app_key);
+        self.permission_suspected_denied = false;
+    }
+
+    fn forget_app_tap_failures(&mut self, app_key: &str) {
+        self.failed_open.remove(app_key);
+        self.stall_rebuilds.remove(app_key);
+        self.tap_start_backoff.remove(app_key);
+    }
+
+    fn reset_all_tap_failures(&mut self) {
+        self.failed_open.clear();
+        self.stall_rebuilds.clear();
+        self.tap_start_backoff.clear();
+        self.permission_suspected_denied = false;
     }
 
     /// Pushes updated software volume/mute lock-free ONLY to active taps whose route was verified
@@ -3098,6 +3459,8 @@ impl EngineRunner {
         let now = Instant::now();
         let live_app_keys: HashSet<&str> = self.apps.iter().map(|a| a.app_key.as_str()).collect();
         self.taps.retain(|k, _| live_app_keys.contains(k.as_str()));
+        self.tap_start_backoff
+            .retain(|k, _| live_app_keys.contains(k.as_str()));
         self.last_vu
             .retain(|k, _| live_app_keys.contains(k.as_str()));
         self.last_denoise_live
@@ -3320,16 +3683,7 @@ impl EngineRunner {
                 compose_effective_gain_and_mute(rule.volume, rule.muted, None)
             };
             let (eff_eq_enabled, eff_eq_bands) = self.effective_eq_for_output(&rule, target_uid);
-            let au_specs: Vec<AuSlotSpec> = tap_rule
-                .au_effects
-                .iter()
-                .map(|slot| AuSlotSpec {
-                    instance_id: slot.instance_id,
-                    id: slot.id,
-                    enabled: slot.enabled,
-                    params: slot.param_pairs(),
-                })
-                .collect();
+            let au_specs = au_slot_specs(&tap_rule.au_effects);
             let desired_au_identities: Vec<(u64, AuComponentId)> =
                 au_specs.iter().map(|s| (s.instance_id, s.id)).collect();
 
@@ -3346,47 +3700,79 @@ impl EngineRunner {
             };
 
             if needs_rebuild {
-                // Pre-initialize the Audio Unit chain BEFORE tearing down any existing tap so slow
-                // AU instantiation never creates a direct-audio gap on an already-attenuated stream.
-                let prebuilt_au = if au_specs.is_empty() {
-                    None
-                } else {
-                    let expected_sr = hw_uids
-                        .first()
-                        .and_then(|u| self.devices.iter().find(|d| &d.uid == u))
-                        .map_or(48_000.0, |d| d.sample_rate.max(8_000.0));
-                    let (chain, handles) = AuEffectChain::build(&au_specs, expected_sr);
-                    Some((expected_sr, chain, handles))
+                let start_target = TapStartTarget {
+                    process_obj_ids: app.process_obj_ids.clone(),
+                    output_uid: target_uid.to_owned(),
+                    hw_uids: hw_uids.clone(),
                 };
-                let was_existing_tap = self.taps.remove(&app.app_key).is_some();
+                if !self.taps.contains_key(&app.app_key)
+                    && self
+                        .tap_start_backoff
+                        .get(&app.app_key)
+                        .is_some_and(|b| b.blocks(now, &start_target))
+                {
+                    continue;
+                }
+                let rule_key = self
+                    .config
+                    .resolve_rule_key(&app.app_key)
+                    .unwrap_or_else(|| app.app_key.clone());
+                let guard_slots: Vec<GuardSlot> = au_specs
+                    .iter()
+                    .map(|s| GuardSlot {
+                        app_key: rule_key.clone(),
+                        instance_id: s.instance_id,
+                        id: s.id,
+                    })
+                    .collect();
+                let was_existing_tap = self.taps.contains_key(&app.app_key);
                 let ramp_gain_from_unity = app.is_playing_output
                     && !was_existing_tap
                     && (eff_muted || (eff_gain - 1.0).abs() > 0.005);
                 let init_denoise = tap_rule.has_active_denoise();
-                match ProcessTapSession::start_with_dsp_and_au(
-                    app.app_key.clone(),
-                    app.process_obj_ids.clone(),
-                    target_uid.to_owned(),
-                    hw_uids,
-                    &TapInitialDsp {
-                        gain: eff_gain,
-                        muted: eff_muted,
-                        ramp_gain_from_unity,
-                        balance: rule.balance,
-                        mono_downmix: rule.mono_downmix,
-                        ramp_mono_from_stereo: rule.mono_downmix
-                            && app.is_playing_output
-                            && !was_existing_tap,
-                        eq_enabled: eff_eq_enabled,
-                        eq_bands_db: eff_eq_bands,
-                        denoise_enabled: init_denoise,
-                        denoise_strength: tap_rule.denoise_strength,
-                        ramp_denoise_from_dry: init_denoise && app.is_playing_output,
-                        au_effects: au_specs,
-                    },
-                    prebuilt_au,
-                ) {
+                let expected_sr = hw_uids
+                    .first()
+                    .and_then(|u| self.devices.iter().find(|d| &d.uid == u))
+                    .map_or(48_000.0, |d| d.sample_rate.max(8_000.0));
+                let started = {
+                    let mut observe_au = self.au_guard.slot_observer(&guard_slots);
+                    // Pre-initialize the Audio Unit chain BEFORE tearing down any existing tap so
+                    // slow AU instantiation never creates a direct-audio gap on an
+                    // already-attenuated stream.
+                    let prebuilt_au = (!au_specs.is_empty()).then(|| {
+                        let (chain, handles) =
+                            AuEffectChain::build_observed(&au_specs, expected_sr, &mut observe_au);
+                        (expected_sr, chain, handles)
+                    });
+                    self.taps.remove(&app.app_key);
+                    ProcessTapSession::start_with_dsp_and_au_observed(
+                        app.app_key.clone(),
+                        app.process_obj_ids.clone(),
+                        target_uid.to_owned(),
+                        hw_uids,
+                        &TapInitialDsp {
+                            gain: eff_gain,
+                            muted: eff_muted,
+                            ramp_gain_from_unity,
+                            balance: rule.balance,
+                            mono_downmix: rule.mono_downmix,
+                            ramp_mono_from_stereo: rule.mono_downmix
+                                && app.is_playing_output
+                                && !was_existing_tap,
+                            eq_enabled: eff_eq_enabled,
+                            eq_bands_db: eff_eq_bands,
+                            denoise_enabled: init_denoise,
+                            denoise_strength: tap_rule.denoise_strength,
+                            ramp_denoise_from_dry: init_denoise && app.is_playing_output,
+                            au_effects: au_specs,
+                        },
+                        prebuilt_au,
+                        &mut observe_au,
+                    )
+                };
+                match started {
                     Ok(session) => {
+                        self.tap_start_backoff.remove(&app.app_key);
                         let statuses = session.au_slot_statuses();
                         self.last_au_statuses.insert(app.app_key.clone(), statuses);
                         let following_system_output = verified_sw_route
@@ -3422,7 +3808,18 @@ impl EngineRunner {
                         );
                     }
                     Err(err) => {
-                        warn!(app = %app.app_key, error = %err, "Failed to start ProcessTapSession");
+                        let retry_in = record_tap_start_failure(
+                            &mut self.tap_start_backoff,
+                            &app.app_key,
+                            start_target,
+                            Instant::now(),
+                        );
+                        warn!(
+                            app = %app.app_key,
+                            error = %err,
+                            retry_in_ms = retry_in.as_millis(),
+                            "Failed to start ProcessTapSession"
+                        );
                     }
                 }
             } else if let Some(entry) = self.taps.get_mut(&app.app_key) {
@@ -3744,6 +4141,10 @@ impl EngineRunner {
     }
 
     fn save_config_now(&mut self) {
+        if self.config_writes_blocked {
+            self.config_dirty_since = None;
+            return;
+        }
         if let Err(err) = self.config.save_to(&self.config_path) {
             warn!(path = %self.config_path.display(), error = %err, "Failed to persist config; will retry");
             // Keep dirty state armed for bounded retry instead of dropping the pending change.
@@ -3806,7 +4207,14 @@ impl EngineRunner {
         let au_statuses: HashMap<&str, Vec<AuSlotStatus>> = self
             .taps
             .iter()
-            .map(|(k, entry)| (k.as_str(), entry.session.au_slot_statuses()))
+            .map(|(k, entry)| {
+                let live = entry.session.au_slot_statuses();
+                let statuses = match self.config.resolve_rule_key(k) {
+                    Some(key) => align_au_statuses(&self.config.apps[&key].au_effects, live),
+                    None => live,
+                };
+                (k.as_str(), statuses)
+            })
             .collect();
         let live_output_uids: HashSet<&str> = self
             .devices
@@ -3859,9 +4267,10 @@ impl EngineRunner {
             config: self.config.clone(),
         };
 
-        if let Ok(mut guard) = self.snapshot.write() {
-            *guard = next;
-        }
+        *self
+            .snapshot
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = next;
         if let Some(ref cb) = self.on_change {
             cb();
         }
@@ -4759,7 +5168,10 @@ mod tests {
         // Continuous normal device chatter every 50 ms is capped at burst_start + MAX_WAIT (400 ms).
         d.clear();
         for step in 0..20u64 {
-            d.on_event(HalEvent::DevicesChanged, t0 + Duration::from_millis(step * 50));
+            d.on_event(
+                HalEvent::DevicesChanged,
+                t0 + Duration::from_millis(step * 50),
+            );
         }
         assert_eq!(d.next_due(), Some(t0 + HAL_DEBOUNCE_MAX_WAIT));
     }
@@ -4872,10 +5284,403 @@ mod tests {
             is_system_call_daemon: is_call_daemon,
         };
 
-        assert!(should_watch_process_app(&mk_app("app.zen-browser.zen", true, false), &cfg));
-        assert!(should_watch_process_app(&mk_app("com.apple.avconferenced", false, true), &cfg));
-        assert!(should_watch_process_app(&mk_app("exec:mpv", false, false), &cfg));
-        assert!(!should_watch_process_app(&mk_app("exec:ignored-cli", false, false), &cfg));
-        assert!(!should_watch_process_app(&mk_app("exec:helperd", false, false), &cfg));
+        assert!(should_watch_process_app(
+            &mk_app("app.zen-browser.zen", true, false),
+            &cfg
+        ));
+        assert!(should_watch_process_app(
+            &mk_app("com.apple.avconferenced", false, true),
+            &cfg
+        ));
+        assert!(should_watch_process_app(
+            &mk_app("exec:mpv", false, false),
+            &cfg
+        ));
+        assert!(!should_watch_process_app(
+            &mk_app("exec:ignored-cli", false, false),
+            &cfg
+        ));
+        assert!(!should_watch_process_app(
+            &mk_app("exec:helperd", false, false),
+            &cfg
+        ));
+    }
+
+    fn engine_scratch_dir(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "meowsound-engine-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn au_id(subtype: [u8; 4], manufacturer: [u8; 4]) -> AuComponentId {
+        AuComponentId {
+            component_type: u32::from_be_bytes(*b"aufx"),
+            component_subtype: u32::from_be_bytes(subtype),
+            component_manufacturer: u32::from_be_bytes(manufacturer),
+        }
+    }
+
+    fn start_target(procs: &[u32], output: &str, hw: &[&str]) -> TapStartTarget {
+        TapStartTarget {
+            process_obj_ids: procs.to_vec(),
+            output_uid: output.into(),
+            hw_uids: hw.iter().map(|u| (*u).to_owned()).collect(),
+        }
+    }
+
+    fn test_client(capacity: usize) -> (EngineClient, Receiver<QueuedCommand>) {
+        let (tx, rx) = crossbeam_channel::bounded::<QueuedCommand>(capacity);
+        let client = EngineClient {
+            queue: Arc::new(CommandQueue::new(tx)),
+            snapshot: Arc::new(RwLock::new(MixerSnapshot::default())),
+            _on_change: None,
+        };
+        (client, rx)
+    }
+
+    #[test]
+    fn tap_start_backoff_doubles_to_cap_and_retries_on_new_target() {
+        let delays: Vec<u64> = (1..=8)
+            .map(|n| tap_start_backoff_delay(n).as_secs())
+            .collect();
+        assert_eq!(delays, vec![2, 4, 8, 16, 32, 60, 60, 60]);
+        assert_eq!(tap_start_backoff_delay(u32::MAX), TAP_START_BACKOFF_MAX);
+
+        let t0 = Instant::now();
+        let failed = start_target(&[7], "speakers", &["speakers"]);
+        let mut backoff = HashMap::new();
+        assert_eq!(
+            record_tap_start_failure(&mut backoff, "com.app", failed.clone(), t0),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            record_tap_start_failure(&mut backoff, "com.app", failed.clone(), t0),
+            Duration::from_secs(4)
+        );
+        let entry = &backoff["com.app"];
+        let soon = t0 + Duration::from_secs(1);
+        assert_eq!(entry.failures, 2);
+        assert!(entry.blocks(t0 + Duration::from_secs(3), &failed));
+        assert!(!entry.blocks(t0 + Duration::from_secs(4), &failed));
+        assert!(!entry.blocks(soon, &start_target(&[7, 8], "speakers", &["speakers"])));
+        assert!(!entry.blocks(soon, &start_target(&[7], "headphones", &["headphones"])));
+        assert!(!entry.blocks(soon, &start_target(&[7], "speakers", &["speakers", "dac"])));
+    }
+
+    #[test]
+    fn only_release_or_first_drag_tick_clears_tap_start_backoff() {
+        assert!(resets_tap_failures(false, false));
+        assert!(resets_tap_failures(false, true));
+        assert!(resets_tap_failures(true, false));
+        assert!(!resets_tap_failures(true, true));
+    }
+
+    #[test]
+    fn engine_client_send_never_blocks_and_rejects_only_non_idempotent_commands_when_full() {
+        let (client, rx) = test_client(1);
+        let accepted: bool = client.send(EngineCommand::RetryFailedTaps);
+        assert!(accepted);
+        let started = Instant::now();
+        assert!(!client.send(EngineCommand::RefreshNow));
+        assert!(client.send(EngineCommand::SetDeviceVolume {
+            uid: "speakers".into(),
+            is_input: false,
+            volume: 0.4,
+        }));
+        assert!(started.elapsed() < Duration::from_millis(100));
+        drop(rx);
+        assert!(!client.send(EngineCommand::RetryFailedTaps));
+    }
+
+    #[test]
+    fn poisoned_snapshot_lock_still_serves_real_hotkey_preferences() {
+        let (client, _rx) = test_client(1);
+        client
+            .snapshot
+            .write()
+            .unwrap()
+            .config
+            .global_hotkeys_enabled = false;
+        let poisoner = Arc::clone(&client.snapshot);
+        let _ = thread::spawn(move || {
+            let _guard = poisoner.write().unwrap();
+            panic!("poison snapshot lock");
+        })
+        .join();
+        assert!(client.snapshot.is_poisoned());
+        assert!(!client.tray_and_hotkey_state().global_hotkeys_enabled);
+        assert!(!client.snapshot().config.global_hotkeys_enabled);
+    }
+
+    #[test]
+    fn quarantined_slots_are_excluded_from_specs_inspection_and_activity() {
+        let apple = au_id(*b"lpas", *b"appl");
+        let vendor = au_id(*b"crsh", *b"Acme");
+        let slot = |instance_id: u64, id: AuComponentId, quarantined: bool| AuEffectSlot {
+            instance_id,
+            id,
+            name: String::new(),
+            enabled: true,
+            params: std::collections::BTreeMap::new(),
+            quarantined,
+        };
+        let rule = AppRule {
+            au_effects: vec![slot(1, apple, false), slot(2, vendor, true)],
+            ..AppRule::default()
+        };
+        let mut config = MeowSoundConfig::default();
+        config.apps.insert("com.a".into(), rule.clone());
+        config.apps.insert(
+            "com.b".into(),
+            AppRule {
+                au_effects: vec![slot(1, vendor, false)],
+                ..AppRule::default()
+            },
+        );
+
+        let specs: Vec<u64> = au_slot_specs(&rule.au_effects)
+            .iter()
+            .map(|s| s.instance_id)
+            .collect();
+        assert_eq!(specs, vec![1]);
+        let inspect: Vec<(String, u64)> = guard_slots_for_component(&config, vendor)
+            .into_iter()
+            .map(|g| (g.app_key, g.instance_id))
+            .collect();
+        assert_eq!(inspect, vec![("com.b".to_owned(), 1)]);
+        assert!(
+            !AppRule {
+                au_effects: vec![slot(2, vendor, true)],
+                ..AppRule::default()
+            }
+            .has_active_au_effects()
+        );
+        assert_eq!(
+            align_au_statuses(&rule.au_effects, vec![AuSlotStatus::Active]),
+            vec![AuSlotStatus::Active, AuSlotStatus::FailedInit]
+        );
+    }
+
+    #[test]
+    fn ownership_is_resolved_before_load_and_only_the_owner_backs_up_bad_config() {
+        let dir = engine_scratch_dir("ownership");
+        let config_path = dir.join("config.toml");
+        std::fs::write(&config_path, "volume = = 1\n").unwrap();
+        let backups = |dir: &Path| {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .filter(|e| {
+                    e.as_ref()
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".corrupt-")
+                })
+                .count()
+        };
+
+        let GroupOwnerAcquire::Acquired(peer) =
+            GroupOwnerLock::try_acquire(&config_path.with_extension("groups.lock"))
+        else {
+            panic!("peer lock must be acquired");
+        };
+        let mut secondary = ConfigOwnership::acquire(&config_path);
+        assert!(secondary.writes_blocked && secondary.lock.is_none());
+        assert_eq!(
+            secondary.load_config(&config_path),
+            MeowSoundConfig::default()
+        );
+        assert_eq!(backups(&dir), 0);
+        drop(secondary);
+        drop(peer);
+
+        let mut owner = ConfigOwnership::acquire(&config_path);
+        assert!(!owner.writes_blocked && owner.lock.is_some());
+        assert_eq!(owner.load_config(&config_path), MeowSoundConfig::default());
+        assert!(!owner.writes_blocked);
+        assert_eq!(backups(&dir), 1);
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            "volume = = 1\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn vol_cmd(volume: f32) -> EngineCommand {
+        EngineCommand::SetAppVolume {
+            app_key: "com.a".into(),
+            volume,
+            dragging: true,
+        }
+    }
+
+    #[test]
+    fn shutdown_is_delivered_even_when_the_command_queue_is_full() {
+        let (tx, cmd_rx) = crossbeam_channel::bounded(1);
+        let queue = CommandQueue::new(tx);
+        let (shutdown_tx, shutdown_rx) = crossbeam_channel::bounded::<()>(1);
+        assert!(queue.send(EngineCommand::RefreshNow));
+        assert!(queue.send(vol_cmd(0.4)));
+        assert!(
+            !queue.send(EngineCommand::Shutdown),
+            "full queue rejects it"
+        );
+        assert!(shutdown_tx.try_send(()).is_ok());
+
+        let mut handled = Vec::new();
+        let item = cmd_rx.try_recv().unwrap();
+        assert!(!dispatch_queued(
+            item,
+            &queue,
+            &cmd_rx,
+            &shutdown_rx,
+            &mut |cmd| {
+                handled.push(cmd);
+            }
+        ));
+        assert!(handled.is_empty(), "{handled:?}");
+    }
+
+    #[test]
+    fn shutdown_requested_mid_batch_stops_before_the_next_queued_command() {
+        let (tx, cmd_rx) = crossbeam_channel::bounded(1);
+        let queue = CommandQueue::new(tx);
+        let (shutdown_tx, shutdown_rx) = crossbeam_channel::bounded::<()>(1);
+        assert!(queue.send(EngineCommand::RefreshNow));
+        assert!(queue.send(vol_cmd(0.4)));
+
+        let mut handled = Vec::new();
+        let item = cmd_rx.try_recv().unwrap();
+        assert!(!dispatch_queued(
+            item,
+            &queue,
+            &cmd_rx,
+            &shutdown_rx,
+            &mut |cmd| {
+                let _ = shutdown_tx.try_send(());
+                handled.push(cmd);
+            }
+        ));
+        assert_eq!(handled.len(), 1);
+        assert!(matches!(handled[0], EngineCommand::RefreshNow));
+
+        let (tx, cmd_rx) = crossbeam_channel::bounded(1);
+        let queue = CommandQueue::new(tx);
+        let (_idle_tx, idle_rx) = crossbeam_channel::bounded::<()>(1);
+        assert!(queue.send(EngineCommand::RefreshNow));
+        assert!(queue.send(vol_cmd(0.4)));
+        let mut handled = Vec::new();
+        let item = cmd_rx.try_recv().unwrap();
+        assert!(dispatch_queued(
+            item,
+            &queue,
+            &cmd_rx,
+            &idle_rx,
+            &mut |cmd| {
+                handled.push(cmd);
+            }
+        ));
+        assert_eq!(handled.len(), 2);
+    }
+
+    #[test]
+    fn owner_blocks_config_writes_when_the_bad_config_cannot_be_backed_up() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = engine_scratch_dir("unpreserved");
+        let config_path = dir.join("config.toml");
+        std::fs::write(&config_path, "volume = = 1\n").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let mut owner = ConfigOwnership {
+            lock: None,
+            writes_blocked: false,
+        };
+        let loaded = owner.load_config(&config_path);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(loaded, MeowSoundConfig::default());
+        assert!(owner.writes_blocked);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_quarantine_reaches_disk_before_any_further_audio_unit_work() {
+        let dir = engine_scratch_dir("quarantine-persist");
+        let config_path = dir.join("config.toml");
+        let au = |subtype: [u8; 4]| AuComponentId {
+            component_type: u32::from_be_bytes(*b"aufx"),
+            component_subtype: u32::from_be_bytes(subtype),
+            component_manufacturer: u32::from_be_bytes(*b"Acme"),
+        };
+        let slot = |instance_id, id| AuEffectSlot {
+            instance_id,
+            id,
+            name: String::new(),
+            enabled: true,
+            params: std::collections::BTreeMap::new(),
+            quarantined: false,
+        };
+        let mut config = MeowSoundConfig::default();
+        config.apps.insert(
+            "com.a".into(),
+            AppRule {
+                au_effects: vec![slot(1, au(*b"crsA")), slot(2, au(*b"crsB"))],
+                ..AppRule::default()
+            },
+        );
+        config.save_to(&config_path).unwrap();
+        let suspects = [GuardSlot {
+            app_key: "com.a".into(),
+            instance_id: 1,
+            id: au(*b"crsA"),
+        }];
+        let flags = |cfg: &MeowSoundConfig| -> Vec<bool> {
+            cfg.apps["com.a"]
+                .au_effects
+                .iter()
+                .map(|s| s.quarantined)
+                .collect()
+        };
+
+        let mut live = MeowSoundConfig::load_from(&config_path);
+        assert!(persist_startup_quarantine(
+            &mut live,
+            &config_path,
+            &suspects
+        ));
+        // A crash while inspecting the next Audio Unit relaunches from what is on disk now.
+        assert_eq!(
+            flags(&MeowSoundConfig::load_from(&config_path)),
+            vec![true, false]
+        );
+        assert_eq!(
+            guard_slots_for_component(&live, au(*b"crsA")),
+            Vec::<GuardSlot>::new()
+        );
+        assert!(persist_startup_quarantine(
+            &mut live,
+            &config_path,
+            &suspects
+        ));
+
+        let unwritable = dir.join("file-not-dir").join("config.toml");
+        std::fs::write(dir.join("file-not-dir"), "").unwrap();
+        let mut fresh = config.clone();
+        assert!(!persist_startup_quarantine(
+            &mut fresh,
+            &unwritable,
+            &suspects
+        ));
+        assert_eq!(flags(&fresh), vec![true, false]);
+        assert_eq!(
+            guard_slots_for_component(&fresh, au(*b"crsA")),
+            Vec::<GuardSlot>::new()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

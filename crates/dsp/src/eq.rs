@@ -4,8 +4,12 @@
 //! Core Audio `IOProc` callbacks:
 //! - Control/UI thread updates `AtomicEqParams` using a lock-free odd/even seqlock
 //!   and skips no-op writes so unchanged watchdog reconciliations never trigger work.
+//!   Writers are serialized by a control-thread-only mutex; the RT reader never locks.
 //! - The RT audio thread checks the sequence counter once per buffer and only
 //!   recalculates biquad coefficients when parameters actually changed.
+//! - Gain changes ramp linearly in dB over `EQ_RAMP_MS`, recomputing coefficients every
+//!   `EQ_RAMP_BLOCK_SAMPLES` samples (no allocation, no locks, trigonometry cached per band) so
+//!   dragging a band never produces zipper noise or clicks.
 //! - Each band clears its delay state whenever it leaves or re-enters `active_mask`
 //!   so reactivating a band never replays stale energy as a transient.
 //! - Bands whose center frequency approaches or exceeds Nyquist (e.g., 8 kHz / 16 kHz
@@ -13,11 +17,15 @@
 
 use std::f32::consts::PI;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Number of fixed octave-spaced EQ bands.
 pub const EQ_BAND_COUNT: usize = 10;
 
 /// Maximum channel count supported by the inline RT biquad state arrays.
+///
+/// Channels at index `MAX_EQ_CHANNELS` and above pass through unequalized (gain, limiting, and
+/// metering still apply); 7.1 and smaller layouts are fully covered.
 pub const MAX_EQ_CHANNELS: usize = 8;
 
 /// Standard ISO 10-band center frequencies (Hz).
@@ -38,6 +46,12 @@ pub const EQ_MAX_DB: f32 = 12.0;
 
 /// Deadband (dB) below which a band is treated as flat bypass (saves CPU & ensures exact unity).
 const FLAT_EPSILON_DB: f32 = 0.05;
+
+/// Duration of the linear-in-dB ramp applied to every band gain change.
+const EQ_RAMP_MS: f32 = 20.0;
+
+/// Samples between coefficient recomputations while a ramp is running.
+const EQ_RAMP_BLOCK_SAMPLES: u32 = 16;
 
 /// Built-in 10-band EQ preset definition.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -153,8 +167,9 @@ pub fn combine_eq_bands(
 
 /// Lock-free atomic EQ parameters shared between control/UI thread and RT audio callback.
 ///
-/// Uses an odd/even seqlock (`seq` is odd while a single writer is mutating fields and
-/// even when consistent) so the RT reader never observes a torn mix of old and new bands.
+/// Uses an odd/even seqlock (`seq` is odd while a writer is mutating fields and even when
+/// consistent) so the RT reader never observes a torn mix of old and new bands. Setters take
+/// `writer` so concurrent control threads can never interleave their seqlock bumps.
 #[derive(Debug)]
 pub struct AtomicEqParams {
     enabled: AtomicBool,
@@ -162,6 +177,8 @@ pub struct AtomicEqParams {
     /// Even = stable snapshot; odd = write in progress. Starts at 2 so `GraphicEq`
     /// (`cached_seq = 0`) performs an initial sync on its first buffer.
     seq: AtomicU64,
+    /// Serializes setters (control threads only; never taken by the RT reader).
+    writer: Mutex<()>,
 }
 
 impl Default for AtomicEqParams {
@@ -179,7 +196,12 @@ impl AtomicEqParams {
             enabled: AtomicBool::new(enabled),
             gains_bits: bits,
             seq: AtomicU64::new(2),
+            writer: Mutex::new(()),
         }
+    }
+
+    fn lock_writer(&self) -> MutexGuard<'_, ()> {
+        self.writer.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Replaces both enabled flag and all 10 band gains if any value actually changed.
@@ -187,6 +209,7 @@ impl AtomicEqParams {
     /// No-op calls skip the seqlock bump so periodic watchdog reconciliations never trigger
     /// biquad coefficient recomputation on the real-time audio thread.
     pub fn set_all(&self, enabled: bool, gains_db: &[f32; EQ_BAND_COUNT]) {
+        let _writer = self.lock_writer();
         let next_bits: [u32; EQ_BAND_COUNT] =
             std::array::from_fn(|i| sanitize_band_db(gains_db[i]).to_bits());
         let same_enabled = self.enabled.load(Ordering::Relaxed) == enabled;
@@ -199,7 +222,7 @@ impl AtomicEqParams {
             return;
         }
 
-        // Single-writer seqlock: bump to odd -> release fence -> write -> release bump to even.
+        // Seqlock (writers serialized by `writer`): bump to odd -> release fence -> write -> release bump to even.
         self.seq.fetch_add(1, Ordering::Relaxed);
         fence(Ordering::Release);
         self.enabled.store(enabled, Ordering::Relaxed);
@@ -214,6 +237,7 @@ impl AtomicEqParams {
         let Some(slot) = self.gains_bits.get(band_index) else {
             return;
         };
+        let _writer = self.lock_writer();
         let next_bits = sanitize_band_db(gain_db).to_bits();
         if slot.load(Ordering::Relaxed) == next_bits {
             return;
@@ -226,6 +250,7 @@ impl AtomicEqParams {
 
     /// Enables or disables EQ processing if it changed.
     pub fn set_enabled(&self, enabled: bool) {
+        let _writer = self.lock_writer();
         if self.enabled.load(Ordering::Relaxed) == enabled {
             return;
         }
@@ -279,23 +304,14 @@ impl BiquadCoeffs {
         a2: 0.0,
     };
 
-    /// Computes RBJ Audio EQ Cookbook peaking/shelf coefficients in `f64` for precision,
-    /// returning `IDENTITY` when bypassed or when `freq_hz` is too close to Nyquist.
-    fn compute(band_index: usize, freq_hz: f32, gain_db: f32, sample_rate_hz: f32) -> Self {
-        if gain_db.abs() <= FLAT_EPSILON_DB
-            || !sample_rate_hz.is_finite()
-            || sample_rate_hz < 8_000.0
-            || freq_hz >= sample_rate_hz * 0.45
-        {
+    /// Computes RBJ Audio EQ Cookbook peaking/shelf coefficients in `f64` for precision from the
+    /// band's cached `(sin w0, cos w0)`, returning `IDENTITY` when the gain is flat.
+    fn compute(band_index: usize, (sin_w0, cos_w0): (f64, f64), gain_db: f32) -> Self {
+        if gain_db.abs() <= FLAT_EPSILON_DB {
             return Self::IDENTITY;
         }
 
-        let sr = f64::from(sample_rate_hz);
-        let f0 = f64::from(freq_hz);
-        let db = f64::from(gain_db);
-        let a = 10.0_f64.powf(db / 40.0);
-        let w0 = 2.0 * f64::from(PI) * f0 / sr;
-        let (sin_w0, cos_w0) = w0.sin_cos();
+        let a = 10.0_f64.powf(f64::from(gain_db) / 40.0);
 
         let (b0, b1, b2, a0, a1, a2) = if band_index == 0 {
             let alpha = sin_w0 * 0.5 * std::f64::consts::SQRT_2;
@@ -387,14 +403,26 @@ impl BiquadState {
 }
 
 /// Real-time 10-band graphic EQ owned exclusively by `TapDspProcessor` on the audio thread.
+///
+/// Gain changes ramp over `EQ_RAMP_MS`; the ramp clock advances on every channel-`0` sample, so
+/// callers process channel `0` first in each frame (all `TapDspProcessor` paths do). Channels at
+/// or above [`MAX_EQ_CHANNELS`] are passed through unequalized.
 #[derive(Debug)]
 pub struct GraphicEq {
-    sample_rate_hz: f32,
     cached_seq: u64,
-    enabled: bool,
-    /// Bitmask of bands with non-identity coefficients (bits `0..EQ_BAND_COUNT`).
+    /// Per-band `(sin w0, cos w0)`, fixed for the lifetime of the stream.
+    band_trig: [(f64, f64); EQ_BAND_COUNT],
+    /// Bands whose center frequency is safely below Nyquist (others always bypass).
+    usable_mask: u16,
+    target_db: [f32; EQ_BAND_COUNT],
+    current_db: [f32; EQ_BAND_COUNT],
+    step_db: [f32; EQ_BAND_COUNT],
+    ramp_blocks: u32,
+    ramp_blocks_left: u32,
+    block_countdown: u32,
+    /// Bitmask of bands currently filtering audio or ramping (bits `0..EQ_BAND_COUNT`).
     active_mask: u16,
-    /// True if any active band applies positive gain (> +0.05 dB).
+    /// True if any band is boosting above 0 dB now or is ramping toward a boost.
     has_positive_boost: bool,
     coeffs: [BiquadCoeffs; EQ_BAND_COUNT],
     states: [[BiquadState; EQ_BAND_COUNT]; MAX_EQ_CHANNELS],
@@ -408,10 +436,26 @@ impl GraphicEq {
         } else {
             48_000.0
         };
+        let band_trig = std::array::from_fn(|i| {
+            (2.0 * f64::from(PI) * f64::from(EQ_FREQUENCIES_HZ[i]) / f64::from(sr)).sin_cos()
+        });
+        let usable_mask = EQ_FREQUENCIES_HZ
+            .iter()
+            .enumerate()
+            .filter(|&(_, &f)| f < sr * 0.45)
+            .fold(0_u16, |m, (i, _)| m | (1 << i));
+        let ramp_samples = EQ_RAMP_MS * 0.001 * sr;
+        let ramp_blocks = ((ramp_samples / EQ_RAMP_BLOCK_SAMPLES as f32).ceil() as u32).max(1);
         Self {
-            sample_rate_hz: sr,
             cached_seq: 0,
-            enabled: false,
+            band_trig,
+            usable_mask,
+            target_db: [0.0; EQ_BAND_COUNT],
+            current_db: [0.0; EQ_BAND_COUNT],
+            step_db: [0.0; EQ_BAND_COUNT],
+            ramp_blocks,
+            ramp_blocks_left: 0,
+            block_countdown: 0,
             active_mask: 0,
             has_positive_boost: false,
             coeffs: [BiquadCoeffs::IDENTITY; EQ_BAND_COUNT],
@@ -419,39 +463,95 @@ impl GraphicEq {
         }
     }
 
-    /// Refreshes biquad coefficients if `params` changed since the last buffer.
+    /// Picks up new parameters if `params` changed since the last buffer.
     ///
-    /// In steady state this performs a single atomic load and returns immediately.
+    /// The first sync applies gains immediately (the stream is just starting); later changes
+    /// start a ramp from the current gains. In steady state this is a single atomic load.
     #[inline]
     pub fn sync_params(&mut self, params: &AtomicEqParams) {
         let Some((next_seq, enabled, gains)) = params.try_load_if_changed(self.cached_seq) else {
             return;
         };
+        let first_sync = self.cached_seq == 0;
+        self.cached_seq = next_seq;
 
-        let prev_effective_mask = if self.enabled { self.active_mask } else { 0 };
-        self.enabled = enabled;
-        self.active_mask = 0;
-        self.has_positive_boost = false;
-
-        if enabled {
-            for (i, (&freq, &gain_db)) in EQ_FREQUENCIES_HZ.iter().zip(gains.iter()).enumerate() {
-                let c = BiquadCoeffs::compute(i, freq, gain_db, self.sample_rate_hz);
-                self.coeffs[i] = c;
-                if gain_db.abs() > FLAT_EPSILON_DB && freq < self.sample_rate_hz * 0.45 {
-                    self.active_mask |= 1u16 << i;
-                    if gain_db > FLAT_EPSILON_DB {
-                        self.has_positive_boost = true;
-                    }
-                }
-            }
-        } else {
-            self.coeffs = [BiquadCoeffs::IDENTITY; EQ_BAND_COUNT];
+        for (i, (target, &gain_db)) in self.target_db.iter_mut().zip(gains.iter()).enumerate() {
+            let usable = self.usable_mask & (1 << i) != 0;
+            *target = if enabled && usable && gain_db.abs() > FLAT_EPSILON_DB {
+                gain_db
+            } else {
+                0.0
+            };
         }
 
-        // Reset delay state for any band that just left or re-entered the active set so
-        // reactivating an individually bypassed band never replays stale energy on silence.
-        let next_effective_mask = if self.enabled { self.active_mask } else { 0 };
-        let mut toggled = prev_effective_mask ^ next_effective_mask;
+        if first_sync {
+            self.current_db = self.target_db;
+            self.step_db = [0.0; EQ_BAND_COUNT];
+            self.ramp_blocks_left = 0;
+            self.refresh_coefficients(u16::MAX);
+            return;
+        }
+
+        let blocks = self.ramp_blocks as f32;
+        for ((step, &target), &current) in self
+            .step_db
+            .iter_mut()
+            .zip(self.target_db.iter())
+            .zip(self.current_db.iter())
+        {
+            *step = (target - current) / blocks;
+        }
+        self.ramp_blocks_left = self.ramp_blocks;
+        self.block_countdown = 0;
+        self.refresh_coefficients(0);
+    }
+
+    /// Moves every ramping band one block toward its target.
+    #[inline]
+    fn advance_ramp(&mut self) {
+        if self.block_countdown > 0 {
+            self.block_countdown -= 1;
+            return;
+        }
+        self.block_countdown = EQ_RAMP_BLOCK_SAMPLES - 1;
+        self.ramp_blocks_left -= 1;
+        let mut changed = 0_u16;
+        for i in 0..EQ_BAND_COUNT {
+            if self.step_db[i] == 0.0 {
+                continue;
+            }
+            changed |= 1 << i;
+            if self.ramp_blocks_left == 0 {
+                self.current_db[i] = self.target_db[i];
+                self.step_db[i] = 0.0;
+            } else {
+                self.current_db[i] += self.step_db[i];
+            }
+        }
+        self.refresh_coefficients(changed);
+    }
+
+    /// Recomputes coefficients for bands in `changed`, then refreshes the active mask and boost
+    /// flag, clearing delay state for any band that just entered or left the active set.
+    fn refresh_coefficients(&mut self, changed: u16) {
+        let prev_mask = self.active_mask;
+        self.active_mask = 0;
+        self.has_positive_boost = false;
+        for i in 0..EQ_BAND_COUNT {
+            let current = self.current_db[i];
+            let target = self.target_db[i];
+            if changed & (1 << i) != 0 {
+                self.coeffs[i] = BiquadCoeffs::compute(i, self.band_trig[i], current);
+            }
+            if current.abs() > FLAT_EPSILON_DB || target.abs() > FLAT_EPSILON_DB {
+                self.active_mask |= 1 << i;
+            }
+            if current > FLAT_EPSILON_DB || target > FLAT_EPSILON_DB {
+                self.has_positive_boost = true;
+            }
+        }
+
+        let mut toggled = prev_mask ^ self.active_mask;
         while toggled != 0 {
             let band = toggled.trailing_zeros() as usize;
             toggled &= toggled - 1;
@@ -459,22 +559,20 @@ impl GraphicEq {
                 ch[band] = BiquadState::default();
             }
         }
-
-        self.cached_seq = next_seq;
     }
 
-    /// True if at least one EQ band is actively shaping audio.
+    /// True if at least one EQ band is shaping audio or still ramping.
     #[inline]
     #[must_use]
     pub fn is_active(&self) -> bool {
-        self.enabled && self.active_mask != 0
+        self.active_mask != 0
     }
 
-    /// True if EQ is active and at least one band boosts above 0 dB.
+    /// True if at least one band boosts above 0 dB (including while ramping into or out of a boost).
     #[inline]
     #[must_use]
     pub fn has_positive_boost(&self) -> bool {
-        self.enabled && self.has_positive_boost
+        self.has_positive_boost
     }
 
     /// Resets all biquad delay lines to zero (zero-allocation).
@@ -483,15 +581,23 @@ impl GraphicEq {
     }
 
     /// Processes a single finite sample on `channel` through all active EQ bands.
+    ///
+    /// Channel `0` also advances any running gain ramp; channels at or above
+    /// [`MAX_EQ_CHANNELS`] are returned unchanged.
     #[inline]
     #[must_use]
     pub fn process_sample(&mut self, channel: usize, sample: f32) -> f32 {
-        if !self.enabled || self.active_mask == 0 || channel >= MAX_EQ_CHANNELS {
+        if channel == 0 && self.ramp_blocks_left > 0 {
+            self.advance_ramp();
+        }
+        if self.active_mask == 0 {
             return sample;
         }
+        let Some(ch_states) = self.states.get_mut(channel) else {
+            return sample;
+        };
         let mut mask = self.active_mask;
         let mut x = sample;
-        let ch_states = &mut self.states[channel];
         while mask != 0 {
             let band = mask.trailing_zeros() as usize;
             mask &= mask - 1;
@@ -565,9 +671,9 @@ mod tests {
 
         params.set_band_db(5, -6.0);
         eq.sync_params(&params);
-        assert!(!eq.has_positive_boost());
         eq.reset_states();
         let cut = measure_sine_rms(&mut eq, 1_000.0, 48_000.0);
+        assert!(!eq.has_positive_boost());
         let cut_db = 20.0 * (cut / base_rms).log10();
         assert!(
             (cut_db + 6.0).abs() < 0.35,
@@ -605,6 +711,101 @@ mod tests {
             first_out.abs() < 1e-6,
             "stale delay transient after re-enabling band 0: {first_out}"
         );
+    }
+
+    fn cycle_peaks(eq: &mut GraphicEq, start: usize, cycles: usize) -> Vec<f32> {
+        let cycle = 48;
+        (0..cycles)
+            .map(|c| {
+                (0..cycle)
+                    .map(|k| {
+                        let i = start + c * cycle + k;
+                        let x = (2.0 * PI * 1_000.0 * (i as f32) / 48_000.0).sin() * 0.25;
+                        eq.process_sample(0, x).abs()
+                    })
+                    .fold(0.0_f32, f32::max)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn band_gain_change_ramps_instead_of_stepping() {
+        let params = AtomicEqParams::new(true, &[0.0; EQ_BAND_COUNT]);
+        let mut eq = GraphicEq::new(48_000.0);
+        eq.sync_params(&params);
+        let settled = cycle_peaks(&mut eq, 0, 100);
+        let before = settled[settled.len() - 1];
+
+        params.set_band_db(5, 12.0);
+        eq.sync_params(&params);
+        let peaks = cycle_peaks(&mut eq, 4_800, 100);
+        let target = 0.25 * 10.0_f32.powf(12.0 / 20.0);
+
+        assert!(
+            peaks[0] < before * 1.5,
+            "+12 dB applied as a step: first cycle peak {} vs {before}",
+            peaks[0]
+        );
+        let ms_to_90 = peaks
+            .iter()
+            .position(|&p| p > 0.9 * target)
+            .unwrap_or(peaks.len());
+        assert!(ms_to_90 >= 5, "gain reached 90% after only {ms_to_90} ms");
+        assert!(
+            (peaks[peaks.len() - 1] - target).abs() < 0.05 * target,
+            "ramp never settled on +12 dB: {}",
+            peaks[peaks.len() - 1]
+        );
+        for w in peaks.windows(2) {
+            assert!(
+                w[1] / w[0] < 1.25,
+                "zipper step between cycles: {} -> {}",
+                w[0],
+                w[1]
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_writers_never_publish_a_torn_snapshot() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let params = Arc::new(AtomicEqParams::new(true, &[0.0; EQ_BAND_COUNT]));
+        let done = Arc::new(AtomicBool::new(false));
+        let writers: Vec<_> = [3.0_f32, -7.0]
+            .into_iter()
+            .map(|level| {
+                let params = Arc::clone(&params);
+                std::thread::spawn(move || {
+                    for i in 0..20_000 {
+                        let v = if i % 2 == 0 { level } else { 0.5 * level };
+                        params.set_all(true, &[v; EQ_BAND_COUNT]);
+                    }
+                })
+            })
+            .collect();
+        let reader = {
+            let params = Arc::clone(&params);
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                let mut seen = 0_u64;
+                while !done.load(Ordering::Relaxed) {
+                    if let Some((seq, _, gains)) = params.try_load_if_changed(seen) {
+                        assert!(
+                            gains.iter().all(|g| g.to_bits() == gains[0].to_bits()),
+                            "torn EQ snapshot at seq {seq}: {gains:?}"
+                        );
+                        seen = seq;
+                    }
+                }
+            })
+        };
+        for w in writers {
+            w.join().expect("writer panicked");
+        }
+        done.store(true, Ordering::Relaxed);
+        reader.join().expect("reader observed a torn snapshot");
     }
 
     #[test]

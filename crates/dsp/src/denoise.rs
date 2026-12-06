@@ -4,20 +4,29 @@
 //! Design invariants:
 //! - **Strictly zero heap allocations and zero locks on the Core Audio RT callback path**,
 //!   including the very first frame on a newly spawned RT thread (all FFT plans, scratch buffers,
-//!   GRU states, biquad filters, and delay rings are pre-allocated off-RT in `VoiceDenoiser::new`).
+//!   GRU states, biquad filters, sinc kernels, and delay rings are pre-allocated off-RT in
+//!   `VoiceDenoiser::new`).
 //! - **Exact wet/dry phase alignment** at `48 kHz` (`960` samples = `480` frame accumulation +
 //!   `480` RNNoise overlap-add) and all non-`48 kHz` rates (`16 kHz` Bluetooth HFP, `44.1 kHz`,
 //!   `96 kHz`, `192 kHz`) so partial Strength settings (`5%–95%`) blend cleanly without comb filtering.
-//! - **4th-order Butterworth anti-aliasing & anti-imaging low-pass filtering** around the `48 kHz`
-//!   RNNoise core for non-`48 kHz` streams (`16 kHz`, `44.1 kHz`, `96 kHz`, `192 kHz`).
+//! - **Band-limited rate conversion** around the `48 kHz` RNNoise core: integer ratios
+//!   (`16 kHz`, `96 kHz`, `192 kHz`, ...) use 4th-order Butterworth anti-alias / anti-image
+//!   filtering with linear interpolation; non-integer ratios (`44.1 kHz`, `88.2 kHz`, `32 kHz`, ...)
+//!   use a Kaiser-windowed sinc interpolator so interpolation images cannot fold back into the
+//!   audible band.
 //! - **Click-free, zero-dropout enable/disable transitions:** during initial latency priming, live
 //!   un-delayed dry audio continues uninterrupted; once primed, a smooth 5 ms crossfade transitions
 //!   from live dry to aligned denoised output; on disable, the 5 ms crossfade returns directly to
 //!   live un-delayed dry before bypassing or retiring the denoiser.
-//! - **Input clamping** (`[-1.0, 1.0]`) prevents extreme finite floats from overflowing `f32`
-//!   scaling or poisoning RNNoise's internal high-pass IIR filter with `NaN`.
+//! - **Headroom-preserving input handling:** only the copy fed to RNNoise is clamped to
+//!   `[-1.0, 1.0]` (so extreme floats cannot overflow its 16-bit scaling or poison its high-pass
+//!   IIR); the live and phase-aligned dry paths keep `>0 dBFS` samples intact for the downstream
+//!   limiter. Non-finite samples become `0.0`.
+//! - **Unsupported sample rates bypass:** a `VoiceDenoiser` built for a rate outside
+//!   `8..=192 kHz` leaves audio untouched instead of processing it at the wrong rate.
 
 use std::f64::consts::PI;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use meow_sound_rnnoise::DenoiseState;
@@ -41,6 +50,20 @@ const RESAMPLE_RING_CAP: usize = 8192;
 const RESAMPLE_RING_MASK: usize = RESAMPLE_RING_CAP - 1;
 /// Extra safety headroom in native samples for the resampled wet ring so jitter never underruns.
 const RESAMPLE_WET_HEADROOM: usize = 16;
+/// Bound on pathological finite input for the live/dry path (`+120 dBFS`) so blend arithmetic
+/// can never overflow; real `>0 dBFS` audio is far below it and passes untouched.
+const LIVE_SAMPLE_LIMIT: f32 = 1.0e6;
+/// Half-length of the windowed-sinc kernel in samples of the lower of the two rates.
+const SINC_HALF_TAPS: usize = 16;
+/// Kernel table resolution (entries per low-rate sample, linearly interpolated).
+const SINC_TABLE_PHASES: usize = 256;
+/// Sinc cutoff in cycles per low-rate sample (Nyquist is `0.5`).
+const SINC_CUTOFF: f64 = 0.47;
+/// Kaiser window shape (~80 dB stopband).
+const SINC_KAISER_BETA: f64 = 8.0;
+/// Power-of-two sinc input history; covers the widest decimating kernel at 8 kHz / 192 kHz.
+const SINC_HISTORY: usize = 512;
+const SINC_HISTORY_MASK: usize = SINC_HISTORY - 1;
 
 /// Single source of truth for the minimum Voice Denoise strength considered active across
 /// DSP, HAL lazy allocation, Engine tap decisions, and UI badges (`> 1.00%`).
@@ -80,6 +103,24 @@ fn quantize_denoise_strength(strength: f32) -> u32 {
 #[must_use]
 pub fn denoise_strength_is_active(strength: f32) -> bool {
     quantize_denoise_strength(strength) > 100
+}
+
+#[inline]
+fn sanitize_live(sample: f32) -> f32 {
+    if sample.is_finite() {
+        sample.clamp(-LIVE_SAMPLE_LIMIT, LIVE_SAMPLE_LIMIT)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn sanitize_wet(sample: f32) -> f32 {
+    if sample.is_finite() {
+        sample.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 /// Lock-free atomic Voice Denoise control parameters shared between control/UI and RT threads.
@@ -174,17 +215,12 @@ impl FixedRing {
         }
     }
 
-    #[inline]
-    fn clear(&mut self) {
-        self.buf.fill(0.0);
-        self.read = 0;
-        self.write = 0;
-        self.len = 0;
-    }
-
+    /// Restarts the ring holding `count` zeros. Only that prefix is cleared: every other slot is
+    /// overwritten by `push` before `pop` can reach it.
     fn prefill_zeros(&mut self, count: usize) {
-        self.clear();
         let n = count.min(RESAMPLE_RING_CAP);
+        self.buf[..n].fill(0.0);
+        self.read = 0;
         self.write = n & RESAMPLE_RING_MASK;
         self.len = n;
     }
@@ -305,15 +341,213 @@ impl LowPassCascade {
     }
 }
 
+/// Zeroth-order modified Bessel function of the first kind (power series; off-RT table setup only).
+fn bessel_i0(x: f64) -> f64 {
+    let half = 0.5 * x;
+    let mut term = 1.0_f64;
+    let mut sum = 1.0_f64;
+    for k in 1..64_u32 {
+        let r = half / f64::from(k);
+        term *= r * r;
+        sum += term;
+        if term < sum * 1e-17 {
+            break;
+        }
+    }
+    sum
+}
+
+/// Shared Kaiser-windowed sinc prototype sampled at `SINC_TABLE_PHASES` points per low-rate
+/// sample over `[0, SINC_HALF_TAPS]`, followed by two zero guard entries.
+fn sinc_kernel() -> &'static [f32] {
+    static KERNEL: OnceLock<Box<[f32]>> = OnceLock::new();
+    KERNEL.get_or_init(|| {
+        let len = SINC_HALF_TAPS * SINC_TABLE_PHASES;
+        let half = SINC_HALF_TAPS as f64;
+        let window_norm = bessel_i0(SINC_KAISER_BETA);
+        (0..len + 2)
+            .map(|i| {
+                if i >= len {
+                    return 0.0;
+                }
+                let u = i as f64 / SINC_TABLE_PHASES as f64;
+                let x = 2.0 * SINC_CUTOFF * u;
+                let sinc = if i == 0 {
+                    1.0
+                } else {
+                    (PI * x).sin() / (PI * x)
+                };
+                let edge = u / half;
+                let window = bessel_i0(SINC_KAISER_BETA * (1.0 - edge * edge).sqrt()) / window_norm;
+                (sinc * window) as f32
+            })
+            .collect()
+    })
+}
+
+/// Windowed-sinc fractional interpolator for one rate-conversion direction.
+///
+/// The kernel is stretched by `1 / scale` when decimating so its cutoff tracks the output Nyquist.
+struct SincStage {
+    kernel: &'static [f32],
+    history: Box<[f32; SINC_HISTORY]>,
+    write: usize,
+    scale: f32,
+    reach: f32,
+    lead: f32,
+}
+
+impl SincStage {
+    fn new(rate_in: f64, rate_out: f64) -> Self {
+        let scale = (rate_out / rate_in).min(1.0);
+        let reach = SINC_HALF_TAPS as f64 / scale;
+        Self {
+            kernel: sinc_kernel(),
+            history: Box::new([0.0; SINC_HISTORY]),
+            write: 0,
+            scale: scale as f32,
+            reach: reach as f32,
+            lead: (reach.ceil() + 1.0) as f32,
+        }
+    }
+
+    /// Input samples between the newest pushed sample and the evaluation point at fraction `0`.
+    fn lag_samples(&self) -> f64 {
+        f64::from(self.lead)
+    }
+
+    fn reset(&mut self) {
+        self.history.fill(0.0);
+        self.write = 0;
+    }
+
+    #[inline]
+    fn push(&mut self, x: f32) {
+        self.history[self.write] = x;
+        self.write = (self.write + 1) & SINC_HISTORY_MASK;
+    }
+
+    #[inline]
+    fn kernel_at(&self, distance: f32) -> f32 {
+        let pos = distance * SINC_TABLE_PHASES as f32;
+        let index = pos as usize;
+        match (self.kernel.get(index), self.kernel.get(index + 1)) {
+            (Some(&lo), Some(&hi)) => lo + (hi - lo) * (pos - index as f32),
+            _ => 0.0,
+        }
+    }
+
+    /// Evaluates the band-limited signal `lead - frac` input samples before the newest sample.
+    #[inline]
+    fn eval(&self, frac: f32) -> f32 {
+        let back = self.lead - frac;
+        let first = (back - self.reach).ceil().max(0.0) as usize;
+        let last = ((back + self.reach).floor() as usize).min(SINC_HISTORY - 1);
+        let newest = self.write.wrapping_sub(1);
+        let mut acc = 0.0_f32;
+        let mut weight_sum = 0.0_f32;
+        for k in first..=last {
+            let w = self.kernel_at(((k as f32) - back).abs() * self.scale);
+            acc += w * self.history[newest.wrapping_sub(k) & SINC_HISTORY_MASK];
+            weight_sum += w;
+        }
+        if weight_sum > 1e-6 {
+            acc / weight_sum
+        } else {
+            0.0
+        }
+    }
+}
+
+enum Interpolator {
+    /// Butterworth band-limiting (before decimation, after interpolation) + linear interpolation.
+    Linear {
+        lpf: LowPassCascade,
+        filter_before: bool,
+        prev: f32,
+    },
+    Sinc(SincStage),
+}
+
+/// One direction of sample-rate conversion driven by a fractional phase accumulator.
+struct RateStage {
+    step: f64,
+    phase: f64,
+    interp: Interpolator,
+}
+
+impl RateStage {
+    fn linear(rate_in: f64, rate_out: f64, cutoff_hz: f64) -> Self {
+        let decimating = rate_in > rate_out;
+        Self {
+            step: rate_in / rate_out,
+            phase: 0.0,
+            interp: Interpolator::Linear {
+                lpf: LowPassCascade::new(cutoff_hz, rate_in.max(rate_out)),
+                filter_before: decimating,
+                prev: 0.0,
+            },
+        }
+    }
+
+    fn sinc(rate_in: f64, rate_out: f64) -> Self {
+        Self {
+            step: rate_in / rate_out,
+            phase: 0.0,
+            interp: Interpolator::Sinc(SincStage::new(rate_in, rate_out)),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.phase = 0.0;
+        match &mut self.interp {
+            Interpolator::Linear { lpf, prev, .. } => {
+                lpf.reset();
+                *prev = 0.0;
+            }
+            Interpolator::Sinc(s) => s.reset(),
+        }
+    }
+
+    /// Consumes one input sample and calls `emit` for every output sample it completes.
+    #[inline]
+    fn push(&mut self, x: f32, mut emit: impl FnMut(f32)) {
+        match &mut self.interp {
+            Interpolator::Linear {
+                lpf,
+                filter_before,
+                prev,
+            } => {
+                let src = if *filter_before { lpf.process(x) } else { x };
+                while self.phase < 1.0 {
+                    let f = self.phase as f32;
+                    let interp = *prev + (src - *prev) * f;
+                    emit(if *filter_before {
+                        interp
+                    } else {
+                        lpf.process(interp)
+                    });
+                    self.phase += self.step;
+                }
+                *prev = src;
+            }
+            Interpolator::Sinc(s) => {
+                s.push(x);
+                while self.phase < 1.0 {
+                    emit(s.eval(self.phase as f32));
+                    self.phase += self.step;
+                }
+            }
+        }
+        self.phase -= 1.0;
+    }
+}
+
 /// Band-limited resampling state boxed inside `ChannelPipeline::Resampled` so the native 48 kHz
 /// variant stays compact.
 struct ResampledState {
-    step_in: f64,
-    step_out: f64,
-    in_phase: f64,
-    out_phase: f64,
-    prev_in: f32,
-    prev_48k_out: f32,
+    in_stage: RateStage,
+    out_stage: RateStage,
     in_48k: Box<[f32; RNNOISE_FRAME_SIZE]>,
     in_48k_len: usize,
     out_ring: FixedRing,
@@ -321,10 +555,6 @@ struct ResampledState {
     wet_ring_pad: usize,
     dry_delay_samples: usize,
     last_wet: f32,
-    /// True when native sample rate > 48 kHz (filter at native rate); false when < 48 kHz (filter at 48 kHz).
-    filter_at_native_rate: bool,
-    in_lpf: LowPassCascade,
-    out_lpf: LowPassCascade,
 }
 
 /// Per-channel RNNoise pipeline specialized for exact native 48 kHz vs. band-limited resampled rates.
@@ -364,62 +594,77 @@ impl ChannelDenoiser {
                 dry_pos: 0,
             }
         } else {
-            let step_in = sr / RNNOISE_SAMPLE_RATE;
-            let step_out = RNNOISE_SAMPLE_RATE / sr;
-            let frame_native = (RNNOISE_FRAME_SIZE as f64) * sr / RNNOISE_SAMPLE_RATE;
-            let wet_ring_pad = (frame_native.ceil() as usize) + RESAMPLE_WET_HEADROOM;
+            ChannelPipeline::Resampled(Box::new(Self::resampled_state(sr)))
+        };
+        Self { state, pipeline }
+    }
 
-            let filter_at_native_rate = sr > RNNOISE_SAMPLE_RATE;
-            let min_rate = sr.min(RNNOISE_SAMPLE_RATE);
-            let cutoff_hz = 0.42 * min_rate;
-            let filter_rate = if filter_at_native_rate {
-                sr
-            } else {
-                RNNOISE_SAMPLE_RATE
-            };
-            let in_lpf = LowPassCascade::new(cutoff_hz, filter_rate);
-            let out_lpf = LowPassCascade::new(cutoff_hz, filter_rate);
+    fn resampled_state(sr: f64) -> ResampledState {
+        let frame_native = (RNNOISE_FRAME_SIZE as f64) * sr / RNNOISE_SAMPLE_RATE;
+        let wet_ring_pad = (frame_native.ceil() as usize) + RESAMPLE_WET_HEADROOM;
+        let ratio = if sr > RNNOISE_SAMPLE_RATE {
+            sr / RNNOISE_SAMPLE_RATE
+        } else {
+            RNNOISE_SAMPLE_RATE / sr
+        };
+        let integer_ratio = (ratio - ratio.round()).abs() < 1e-6;
 
-            // Exact total wet latency in native samples:
-            //   wet_ring_pad (startup FIFO pre-fill covering input batching + headroom)
-            // + frame_native (RNNoise internal 480-sample overlap-add synthesis lag)
-            // + 2 * 4th-order Butterworth passband group delay (input + output LPF)
-            // + causal linear-interpolation group delay (~1 native sample).
+        // Wet latency in native samples beyond the startup FIFO pre-fill (`wet_ring_pad`) and the
+        // RNNoise 480-sample overlap-add lag (`frame_native`).
+        let (in_stage, out_stage, conversion_delay_samples) = if integer_ratio {
+            let cutoff_hz = 0.42 * sr.min(RNNOISE_SAMPLE_RATE);
             let lpf_delay_samples = 2.0 * LowPassCascade::group_delay_seconds(cutoff_hz) * sr;
-            let interp_delay_samples = if filter_at_native_rate {
+            let interp_delay_samples = if sr > RNNOISE_SAMPLE_RATE {
                 1.0
             } else {
                 1.0 + 0.5 * (sr / RNNOISE_SAMPLE_RATE)
             };
-            let dry_delay_samples =
-                (wet_ring_pad as f64 + frame_native + lpf_delay_samples + interp_delay_samples)
-                    .round() as usize;
-            let dry_delay_samples = dry_delay_samples.min(RESAMPLE_RING_CAP - 64);
-
-            let mut out_ring = FixedRing::new();
-            out_ring.prefill_zeros(wet_ring_pad);
-            let mut dry_ring = FixedRing::new();
-            dry_ring.prefill_zeros(dry_delay_samples);
-            ChannelPipeline::Resampled(Box::new(ResampledState {
-                step_in,
-                step_out,
-                in_phase: 0.0,
-                out_phase: 0.0,
-                prev_in: 0.0,
-                prev_48k_out: 0.0,
-                in_48k: Box::new([0.0_f32; RNNOISE_FRAME_SIZE]),
-                in_48k_len: 0,
-                out_ring,
-                dry_ring,
-                wet_ring_pad,
-                dry_delay_samples,
-                last_wet: 0.0,
-                filter_at_native_rate,
-                in_lpf,
-                out_lpf,
-            }))
+            (
+                RateStage::linear(sr, RNNOISE_SAMPLE_RATE, cutoff_hz),
+                RateStage::linear(RNNOISE_SAMPLE_RATE, sr, cutoff_hz),
+                lpf_delay_samples + interp_delay_samples,
+            )
+        } else {
+            let in_stage = RateStage::sinc(sr, RNNOISE_SAMPLE_RATE);
+            let out_stage = RateStage::sinc(RNNOISE_SAMPLE_RATE, sr);
+            let delay = match (&in_stage.interp, &out_stage.interp) {
+                (Interpolator::Sinc(i), Interpolator::Sinc(o)) => {
+                    i.lag_samples() + o.lag_samples() * sr / RNNOISE_SAMPLE_RATE
+                }
+                _ => 0.0,
+            };
+            (in_stage, out_stage, delay)
         };
-        Self { state, pipeline }
+
+        let dry_delay_samples =
+            (wet_ring_pad as f64 + frame_native + conversion_delay_samples).round() as usize;
+        let dry_delay_samples = dry_delay_samples.min(RESAMPLE_RING_CAP - 64);
+
+        let mut out_ring = FixedRing::new();
+        out_ring.prefill_zeros(wet_ring_pad);
+        let mut dry_ring = FixedRing::new();
+        dry_ring.prefill_zeros(dry_delay_samples);
+        ResampledState {
+            in_stage,
+            out_stage,
+            in_48k: Box::new([0.0_f32; RNNOISE_FRAME_SIZE]),
+            in_48k_len: 0,
+            out_ring,
+            dry_ring,
+            wet_ring_pad,
+            dry_delay_samples,
+            last_wet: 0.0,
+        }
+    }
+
+    #[cfg(test)]
+    fn pending_rnnoise_input(&self) -> (&[f32], usize) {
+        match &self.pipeline {
+            ChannelPipeline::Native48k {
+                in_buf, frame_pos, ..
+            } => (&in_buf[..], *frame_pos),
+            ChannelPipeline::Resampled(st) => (&st.in_48k[..], st.in_48k_len),
+        }
     }
 
     #[inline]
@@ -448,25 +693,23 @@ impl ChannelDenoiser {
                 *dry_pos = 0;
             }
             ChannelPipeline::Resampled(st) => {
-                st.in_phase = 0.0;
-                st.out_phase = 0.0;
-                st.prev_in = 0.0;
-                st.prev_48k_out = 0.0;
+                st.in_stage.reset();
+                st.out_stage.reset();
                 st.in_48k.fill(0.0);
                 st.in_48k_len = 0;
                 st.out_ring.prefill_zeros(st.wet_ring_pad);
                 st.dry_ring.prefill_zeros(st.dry_delay_samples);
                 st.last_wet = 0.0;
-                st.in_lpf.reset();
-                st.out_lpf.reset();
             }
         }
     }
 
-    /// Feeds one clean finite clamped sample `x` in `[-1.0, 1.0]` and returns
-    /// `(phase_aligned_dry, denoised_wet)`.
+    /// Feeds one finite live sample `x` (may exceed `[-1.0, 1.0]`) and returns
+    /// `(phase_aligned_dry, denoised_wet)`. Only RNNoise's copy of `x` is clamped.
     #[inline]
     fn process_sample(&mut self, x: f32) -> (f32, f32) {
+        let rnn_in = x.clamp(-1.0, 1.0);
+        let state = &mut self.state;
         match &mut self.pipeline {
             ChannelPipeline::Native48k {
                 in_buf,
@@ -486,19 +729,14 @@ impl ChannelDenoiser {
                 };
 
                 let wet = out_buf[fp];
-                in_buf[fp] = x * PCM_TO_RNNOISE;
+                in_buf[fp] = rnn_in * PCM_TO_RNNOISE;
 
                 let next_fp = fp + 1;
                 if next_fp == RNNOISE_FRAME_SIZE {
                     let mut tmp = [0.0_f32; RNNOISE_FRAME_SIZE];
-                    self.state.process_frame(&mut tmp, &in_buf[..]);
+                    state.process_frame(&mut tmp, in_buf);
                     for (dst, &src) in out_buf.iter_mut().zip(tmp.iter()) {
-                        let s = src * RNNOISE_TO_PCM;
-                        *dst = if s.is_finite() {
-                            s.clamp(-1.0, 1.0)
-                        } else {
-                            0.0
-                        };
+                        *dst = sanitize_wet(src * RNNOISE_TO_PCM);
                     }
                     *frame_pos = 0;
                 } else {
@@ -508,82 +746,34 @@ impl ChannelDenoiser {
             }
             ChannelPipeline::Resampled(st) => {
                 let ResampledState {
-                    step_in,
-                    step_out,
-                    in_phase,
-                    out_phase,
-                    prev_in,
-                    prev_48k_out,
+                    in_stage,
+                    out_stage,
                     in_48k,
                     in_48k_len,
                     out_ring,
                     dry_ring,
                     last_wet,
-                    filter_at_native_rate,
-                    in_lpf,
-                    out_lpf,
                     ..
                 } = st.as_mut();
                 dry_ring.push(x);
                 let aligned_dry = dry_ring.pop().unwrap_or(0.0);
 
-                // Downsampling from >48 kHz: anti-alias native input BEFORE decimation.
-                let src_in = if *filter_at_native_rate {
-                    in_lpf.process(x)
-                } else {
-                    x
-                };
-
-                while *in_phase < 1.0 {
-                    let f = *in_phase as f32;
-                    let interp = *prev_in + (src_in - *prev_in) * f;
-                    // Upsampling from <48 kHz: anti-image the 48 kHz stream before RNNoise.
-                    let s_48k = if *filter_at_native_rate {
-                        interp
-                    } else {
-                        in_lpf.process(interp)
-                    };
-                    in_48k[*in_48k_len] = s_48k.clamp(-1.0, 1.0) * PCM_TO_RNNOISE;
+                in_stage.push(rnn_in, |s_48k| {
+                    if let Some(slot) = in_48k.get_mut(*in_48k_len) {
+                        *slot = s_48k.clamp(-1.0, 1.0) * PCM_TO_RNNOISE;
+                    }
                     *in_48k_len += 1;
-                    if *in_48k_len == RNNOISE_FRAME_SIZE {
-                        let mut tmp = [0.0_f32; RNNOISE_FRAME_SIZE];
-                        self.state.process_frame(&mut tmp, &in_48k[..]);
+                    if *in_48k_len >= RNNOISE_FRAME_SIZE {
                         *in_48k_len = 0;
-                        for &raw_s in &tmp {
-                            let denoised_48k = {
-                                let v = raw_s * RNNOISE_TO_PCM;
-                                if v.is_finite() {
-                                    v.clamp(-1.0, 1.0)
-                                } else {
-                                    0.0
-                                }
-                            };
-                            // Downsampling 48 kHz -> <48 kHz: anti-alias BEFORE decimation.
-                            let cur_s = if *filter_at_native_rate {
-                                denoised_48k
-                            } else {
-                                out_lpf.process(denoised_48k)
-                            };
-                            while *out_phase < 1.0 {
-                                let f_out = *out_phase as f32;
-                                let interp_out = *prev_48k_out + (cur_s - *prev_48k_out) * f_out;
-                                // Upsampling 48 kHz -> >48 kHz: anti-image AFTER interpolation.
-                                let out_s = if *filter_at_native_rate {
-                                    out_lpf.process(interp_out)
-                                } else {
-                                    interp_out
-                                };
-                                out_ring.push(out_s.clamp(-1.0, 1.0));
-                                *out_phase += *step_out;
-                            }
-                            *out_phase -= 1.0;
-                            *prev_48k_out = cur_s;
+                        let mut tmp = [0.0_f32; RNNOISE_FRAME_SIZE];
+                        state.process_frame(&mut tmp, in_48k);
+                        for &raw in &tmp {
+                            out_stage.push(sanitize_wet(raw * RNNOISE_TO_PCM), |s| {
+                                out_ring.push(s.clamp(-1.0, 1.0));
+                            });
                         }
                     }
-                    *in_phase += *step_in;
-                }
-                *in_phase -= 1.0;
-                *prev_in = src_in;
+                });
 
                 let wet = if let Some(s) = out_ring.pop() {
                     *last_wet = s;
@@ -597,11 +787,8 @@ impl ChannelDenoiser {
     }
 }
 
-/// Stereo real-time neural voice denoiser owned exclusively by one `ProcessTapSession` RT callback.
-///
-/// Includes pre-allocated stereo staging buffers (`stage_l` / `stage_r`) so AU-only and dry taps
-/// pay zero extra staging memory when Voice Denoise is not attached.
-pub struct VoiceDenoiser {
+/// Channel pipelines plus enable/disable timeline state shared by every `VoiceDenoiser` entry point.
+struct DenoiseCore {
     left: ChannelDenoiser,
     right: ChannelDenoiser,
     mix_smoother: GainSmoother,
@@ -614,95 +801,33 @@ pub struct VoiceDenoiser {
     warmup_remaining: usize,
     right_warmup_remaining: usize,
     sample_rate_hz: f32,
+    /// False when built for an unsupported sample rate: audio passes through untouched.
+    supported: bool,
     was_active: bool,
     needs_reset: bool,
     last_mono_source: bool,
-    stage_l: Box<[f32]>,
-    stage_r: Box<[f32]>,
 }
 
-impl std::fmt::Debug for VoiceDenoiser {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("VoiceDenoiser")
-            .field("sample_rate_hz", &self.sample_rate_hz)
-            .field("was_active", &self.was_active)
-            .field("warmup_remaining", &self.warmup_remaining)
-            .field("mix", &self.mix_smoother.current())
-            .field("timeline", &self.timeline_smoother.current())
-            .finish_non_exhaustive()
-    }
-}
-
-impl VoiceDenoiser {
-    /// Allocates stereo RNNoise state, pre-warmed FFT plans, biquads, delay rings, and staging
-    /// buffers off the RT thread.
-    #[must_use]
-    pub fn new(
-        sample_rate_hz: f32,
-        initially_enabled: bool,
-        initial_strength: f32,
-        staging_frames: usize,
-    ) -> Self {
-        let init_mix = if initially_enabled && denoise_strength_is_active(initial_strength) {
-            sanitize_denoise_strength(initial_strength)
+impl DenoiseCore {
+    #[inline]
+    fn total_latency_samples(&self) -> usize {
+        if self.supported {
+            self.left.total_latency_samples()
         } else {
-            0.0
-        };
-        let clamped_sr = if denoise_supports_sample_rate(sample_rate_hz) {
-            sample_rate_hz
-        } else {
-            48_000.0
-        };
-        let left = ChannelDenoiser::new(clamped_sr);
-        let right = ChannelDenoiser::new(clamped_sr);
-        let warmup = left.total_latency_samples();
-        let stage_len = staging_frames.max(1);
-        Self {
-            left,
-            right,
-            mix_smoother: GainSmoother::new(init_mix, clamped_sr, MIX_RAMP_MS),
-            // Always start on the live dry timeline (`0.0`) until `warmup_remaining` primes
-            // the RNNoise delay lines, preventing a 20 ms silence dropout on enable/attach.
-            timeline_smoother: GainSmoother::new(0.0, clamped_sr, MIX_RAMP_MS),
-            right_timeline_smoother: GainSmoother::new(0.0, clamped_sr, MIX_RAMP_MS),
-            warmup_remaining: warmup,
-            right_warmup_remaining: warmup,
-            sample_rate_hz: clamped_sr,
-            was_active: init_mix > 0.0,
-            needs_reset: false,
-            last_mono_source: false,
-            stage_l: vec![0.0_f32; stage_len].into_boxed_slice(),
-            stage_r: vec![0.0_f32; stage_len].into_boxed_slice(),
+            0
         }
     }
 
-    /// Returns mutable access to the pre-allocated stereo staging buffers owned by this denoiser.
     #[inline]
-    pub fn staging_buffers_mut(&mut self) -> (&mut [f32], &mut [f32]) {
-        (&mut self.stage_l, &mut self.stage_r)
+    fn is_active_or_fading(&self, params: &AtomicDenoiseParams) -> bool {
+        self.supported
+            && (params.effective_mix() > 0.0
+                || self.timeline_smoother.current() > 0.0
+                || self.right_timeline_smoother.current() > 0.0)
     }
 
-    /// Returns the total aligned wet/dry latency in native samples.
     #[inline]
-    #[must_use]
-    pub fn total_latency_samples(&self) -> usize {
-        self.left.total_latency_samples()
-    }
-
-    /// Returns `true` if denoising is currently enabled OR still finishing a smooth fade-out
-    /// back to live un-delayed dry audio.
-    #[inline]
-    #[must_use]
-    pub fn is_active_or_fading(&self, params: &AtomicDenoiseParams) -> bool {
-        params.effective_mix() > 0.0
-            || self.timeline_smoother.current() > 0.0
-            || self.right_timeline_smoother.current() > 0.0
-    }
-
-    /// Marks the denoiser as bypassed when the RT callback takes the zero-latency dry fast path
-    /// so re-enabling later resets stale state cleanly.
-    #[inline]
-    pub fn note_bypassed(&mut self) {
+    fn note_bypassed(&mut self) {
         if self.was_active {
             self.needs_reset = true;
         }
@@ -712,27 +837,23 @@ impl VoiceDenoiser {
         self.mix_smoother.snap(0.0);
     }
 
-    /// Processes stereo planar buffers in-place with zero allocations, phase-aligned wet/dry
-    /// strength blending, and click-free enable/disable timeline transitions.
-    ///
-    /// When `mono_source` is true (e.g. mono call audio mirrored to stereo), runs RNNoise once
-    /// on channel 0 and copies the denoised result to channel 1 (halving CPU cost).
-    pub fn process_stereo_planar(
+    #[inline]
+    fn timelines_idle(&self) -> bool {
+        self.timeline_smoother.current() == 0.0 && self.right_timeline_smoother.current() == 0.0
+    }
+
+    fn process(
         &mut self,
         left: &mut [f32],
         right: &mut [f32],
         mono_source: bool,
         params: &AtomicDenoiseParams,
     ) {
-        let frames = left.len().min(right.len());
-        if frames == 0 {
+        if left.is_empty() || right.is_empty() || !self.supported {
             return;
         }
         let target_mix = params.effective_mix();
-        if target_mix == 0.0
-            && self.timeline_smoother.current() == 0.0
-            && self.right_timeline_smoother.current() == 0.0
-        {
+        if target_mix == 0.0 && self.timelines_idle() {
             if self.was_active {
                 self.needs_reset = true;
             }
@@ -766,133 +887,30 @@ impl VoiceDenoiser {
         }
 
         if mono_source {
-            for i in 0..frames {
-                let in_s = if left[i].is_finite() {
-                    left[i].clamp(-1.0, 1.0)
-                } else {
-                    0.0
-                };
-                let (dry, wet) = self.left.process_sample(in_s);
-                let out = self.blend_sample(in_s, dry, wet, target_mix);
-                left[i] = out;
-                right[i] = out;
+            for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+                let live = sanitize_live(*l);
+                let (dry, wet) = self.left.process_sample(live);
+                let out = self.blend_sample(live, dry, wet, target_mix);
+                *l = out;
+                *r = out;
             }
         } else {
-            for i in 0..frames {
-                let in_l = if left[i].is_finite() {
-                    left[i].clamp(-1.0, 1.0)
-                } else {
-                    0.0
-                };
-                let in_r = if right[i].is_finite() {
-                    right[i].clamp(-1.0, 1.0)
-                } else {
-                    0.0
-                };
-                let (dry_l, wet_l) = self.left.process_sample(in_l);
-                let (dry_r, wet_r) = self.right.process_sample(in_r);
-                let (out_l, out_r) =
-                    self.blend_stereo_sample(in_l, in_r, dry_l, wet_l, dry_r, wet_r, target_mix);
-                left[i] = out_l;
-                right[i] = out_r;
+            for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+                let live_l = sanitize_live(*l);
+                let live_r = sanitize_live(*r);
+                let (dry_l, wet_l) = self.left.process_sample(live_l);
+                let (dry_r, wet_r) = self.right.process_sample(live_r);
+                let (out_l, out_r) = self.blend_stereo_sample(
+                    (live_l, dry_l, wet_l),
+                    (live_r, dry_r, wet_r),
+                    target_mix,
+                );
+                *l = out_l;
+                *r = out_r;
             }
         }
 
-        if target_mix == 0.0
-            && self.timeline_smoother.current() == 0.0
-            && self.right_timeline_smoother.current() == 0.0
-        {
-            self.was_active = false;
-            self.needs_reset = true;
-        }
-    }
-
-    /// Processes the denoiser's own pre-allocated stereo staging buffers (`0..frames`) in-place.
-    pub fn process_staged_in_place(
-        &mut self,
-        frames: usize,
-        mono_source: bool,
-        params: &AtomicDenoiseParams,
-    ) {
-        let n = frames.min(self.stage_l.len()).min(self.stage_r.len());
-        if n == 0 {
-            return;
-        }
-        let target_mix = params.effective_mix();
-        if target_mix == 0.0
-            && self.timeline_smoother.current() == 0.0
-            && self.right_timeline_smoother.current() == 0.0
-        {
-            if self.was_active {
-                self.needs_reset = true;
-            }
-            self.was_active = false;
-            return;
-        }
-
-        if !self.was_active && target_mix > 0.0 {
-            if self.needs_reset {
-                self.left.reset();
-                self.right.reset();
-                self.needs_reset = false;
-            }
-            let lat = self.left.total_latency_samples();
-            self.warmup_remaining = lat;
-            self.right_warmup_remaining = lat;
-            self.timeline_smoother.snap(0.0);
-            self.right_timeline_smoother.snap(0.0);
-            self.mix_smoother.snap(target_mix);
-            self.was_active = true;
-            self.last_mono_source = mono_source;
-        } else if self.last_mono_source && !mono_source {
-            self.right.reset();
-            self.right_warmup_remaining = self.right.total_latency_samples();
-            self.right_timeline_smoother.snap(0.0);
-            self.last_mono_source = false;
-        } else {
-            self.last_mono_source = mono_source;
-        }
-
-        if mono_source {
-            for i in 0..n {
-                let raw = self.stage_l[i];
-                let in_s = if raw.is_finite() {
-                    raw.clamp(-1.0, 1.0)
-                } else {
-                    0.0
-                };
-                let (dry, wet) = self.left.process_sample(in_s);
-                let out = self.blend_sample(in_s, dry, wet, target_mix);
-                self.stage_l[i] = out;
-                self.stage_r[i] = out;
-            }
-        } else {
-            for i in 0..n {
-                let rl = self.stage_l[i];
-                let rr = self.stage_r[i];
-                let in_l = if rl.is_finite() {
-                    rl.clamp(-1.0, 1.0)
-                } else {
-                    0.0
-                };
-                let in_r = if rr.is_finite() {
-                    rr.clamp(-1.0, 1.0)
-                } else {
-                    0.0
-                };
-                let (dry_l, wet_l) = self.left.process_sample(in_l);
-                let (dry_r, wet_r) = self.right.process_sample(in_r);
-                let (out_l, out_r) =
-                    self.blend_stereo_sample(in_l, in_r, dry_l, wet_l, dry_r, wet_r, target_mix);
-                self.stage_l[i] = out_l;
-                self.stage_r[i] = out_r;
-            }
-        }
-
-        if target_mix == 0.0
-            && self.timeline_smoother.current() == 0.0
-            && self.right_timeline_smoother.current() == 0.0
-        {
+        if target_mix == 0.0 && self.timelines_idle() {
             self.was_active = false;
             self.needs_reset = true;
         }
@@ -928,11 +946,9 @@ impl VoiceDenoiser {
         self.right_timeline_smoother.next(timeline_target)
     }
 
+    /// Crossfades live input toward the strength-blended aligned signal by timeline `tl`.
     #[inline]
-    fn blend_sample(&mut self, live: f32, dry: f32, wet: f32, target_mix: f32) -> f32 {
-        let (tl, mix) = self.step_left_smoothers(target_mix);
-        // Keep right timeline synced to 0 while mono so a fade-out never hangs on stale right state.
-        self.right_timeline_smoother.snap(0.0);
+    fn blend(live: f32, dry: f32, wet: f32, mix: f32, tl: f32) -> f32 {
         if tl <= 0.0 {
             return live;
         }
@@ -945,40 +961,168 @@ impl VoiceDenoiser {
     }
 
     #[inline]
-    #[allow(clippy::too_many_arguments)]
+    fn blend_sample(&mut self, live: f32, dry: f32, wet: f32, target_mix: f32) -> f32 {
+        let (tl, mix) = self.step_left_smoothers(target_mix);
+        // Keep right timeline synced to 0 while mono so a fade-out never hangs on stale right state.
+        self.right_timeline_smoother.snap(0.0);
+        Self::blend(live, dry, wet, mix, tl)
+    }
+
+    /// Each channel tuple is `(live, aligned_dry, wet)`.
+    #[inline]
     fn blend_stereo_sample(
         &mut self,
-        live_l: f32,
-        live_r: f32,
-        dry_l: f32,
-        wet_l: f32,
-        dry_r: f32,
-        wet_r: f32,
+        (live_l, dry_l, wet_l): (f32, f32, f32),
+        (live_r, dry_r, wet_r): (f32, f32, f32),
         target_mix: f32,
     ) -> (f32, f32) {
         let (tl_l, mix) = self.step_left_smoothers(target_mix);
         let tl_r = self.step_right_timeline(target_mix);
-        let out_l = if tl_l <= 0.0 {
-            live_l
-        } else {
-            let aligned_l = dry_l + (wet_l - dry_l) * mix;
-            if tl_l >= 1.0 - 1e-6 {
-                aligned_l
+        (
+            Self::blend(live_l, dry_l, wet_l, mix, tl_l),
+            Self::blend(live_r, dry_r, wet_r, mix, tl_r),
+        )
+    }
+}
+
+/// Stereo real-time neural voice denoiser owned exclusively by one `ProcessTapSession` RT callback.
+///
+/// Includes pre-allocated stereo staging buffers (`stage_l` / `stage_r`) so AU-only and dry taps
+/// pay zero extra staging memory when Voice Denoise is not attached.
+pub struct VoiceDenoiser {
+    core: DenoiseCore,
+    stage_l: Box<[f32]>,
+    stage_r: Box<[f32]>,
+}
+
+impl std::fmt::Debug for VoiceDenoiser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VoiceDenoiser")
+            .field("sample_rate_hz", &self.core.sample_rate_hz)
+            .field("supported", &self.core.supported)
+            .field("was_active", &self.core.was_active)
+            .field("warmup_remaining", &self.core.warmup_remaining)
+            .field("mix", &self.core.mix_smoother.current())
+            .field("timeline", &self.core.timeline_smoother.current())
+            .finish_non_exhaustive()
+    }
+}
+
+impl VoiceDenoiser {
+    /// Allocates stereo RNNoise state, pre-warmed FFT plans, filters, delay rings, and staging
+    /// buffers off the RT thread.
+    ///
+    /// An unsupported `sample_rate_hz` (see [`denoise_supports_sample_rate`]) yields a pass-through
+    /// denoiser that never alters audio and reports zero latency.
+    #[must_use]
+    pub fn new(
+        sample_rate_hz: f32,
+        initially_enabled: bool,
+        initial_strength: f32,
+        staging_frames: usize,
+    ) -> Self {
+        let supported = denoise_supports_sample_rate(sample_rate_hz);
+        let init_mix =
+            if supported && initially_enabled && denoise_strength_is_active(initial_strength) {
+                sanitize_denoise_strength(initial_strength)
             } else {
-                live_l + (aligned_l - live_l) * tl_l
-            }
-        };
-        let out_r = if tl_r <= 0.0 {
-            live_r
+                0.0
+            };
+        let sr = if supported {
+            sample_rate_hz
         } else {
-            let aligned_r = dry_r + (wet_r - dry_r) * mix;
-            if tl_r >= 1.0 - 1e-6 {
-                aligned_r
-            } else {
-                live_r + (aligned_r - live_r) * tl_r
-            }
+            RNNOISE_SAMPLE_RATE as f32
         };
-        (out_l, out_r)
+        let left = ChannelDenoiser::new(sr);
+        let right = ChannelDenoiser::new(sr);
+        let warmup = left.total_latency_samples();
+        let stage_len = staging_frames.max(1);
+        Self {
+            core: DenoiseCore {
+                left,
+                right,
+                mix_smoother: GainSmoother::new(init_mix, sr, MIX_RAMP_MS),
+                // Always start on the live dry timeline (`0.0`) until `warmup_remaining` primes
+                // the RNNoise delay lines, preventing a 20 ms silence dropout on enable/attach.
+                timeline_smoother: GainSmoother::new(0.0, sr, MIX_RAMP_MS),
+                right_timeline_smoother: GainSmoother::new(0.0, sr, MIX_RAMP_MS),
+                warmup_remaining: warmup,
+                right_warmup_remaining: warmup,
+                sample_rate_hz: sr,
+                supported,
+                was_active: init_mix > 0.0,
+                needs_reset: false,
+                last_mono_source: false,
+            },
+            stage_l: vec![0.0_f32; stage_len].into_boxed_slice(),
+            stage_r: vec![0.0_f32; stage_len].into_boxed_slice(),
+        }
+    }
+
+    /// Returns mutable access to the pre-allocated stereo staging buffers owned by this denoiser.
+    #[inline]
+    pub fn staging_buffers_mut(&mut self) -> (&mut [f32], &mut [f32]) {
+        (&mut self.stage_l, &mut self.stage_r)
+    }
+
+    /// Returns the total aligned wet/dry latency in native samples (`0` when bypassing an
+    /// unsupported sample rate).
+    #[inline]
+    #[must_use]
+    pub fn total_latency_samples(&self) -> usize {
+        self.core.total_latency_samples()
+    }
+
+    /// Returns `true` if denoising is currently enabled OR still finishing a smooth fade-out
+    /// back to live un-delayed dry audio.
+    #[inline]
+    #[must_use]
+    pub fn is_active_or_fading(&self, params: &AtomicDenoiseParams) -> bool {
+        self.core.is_active_or_fading(params)
+    }
+
+    /// Marks the denoiser as bypassed when the RT callback takes the zero-latency dry fast path
+    /// so re-enabling later resets stale state cleanly.
+    #[inline]
+    pub fn note_bypassed(&mut self) {
+        self.core.note_bypassed();
+    }
+
+    /// Processes stereo planar buffers in-place with zero allocations, phase-aligned wet/dry
+    /// strength blending, and click-free enable/disable timeline transitions.
+    ///
+    /// When `mono_source` is true (e.g. mono call audio mirrored to stereo), runs RNNoise once
+    /// on channel 0 and copies the denoised result to channel 1 (halving CPU cost).
+    pub fn process_stereo_planar(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        mono_source: bool,
+        params: &AtomicDenoiseParams,
+    ) {
+        let frames = left.len().min(right.len());
+        self.core.process(
+            &mut left[..frames],
+            &mut right[..frames],
+            mono_source,
+            params,
+        );
+    }
+
+    /// Processes the denoiser's own pre-allocated stereo staging buffers (`0..frames`) in-place.
+    pub fn process_staged_in_place(
+        &mut self,
+        frames: usize,
+        mono_source: bool,
+        params: &AtomicDenoiseParams,
+    ) {
+        let n = frames.min(self.stage_l.len()).min(self.stage_r.len());
+        self.core.process(
+            &mut self.stage_l[..n],
+            &mut self.stage_r[..n],
+            mono_source,
+            params,
+        );
     }
 }
 
@@ -1308,6 +1452,134 @@ mod tests {
             rms(&vl[16_000..44_000]) > rms(&voice[16_000..44_000]) * 0.5,
             "RNNoise state was poisoned by extreme finite/non-finite samples"
         );
+    }
+
+    fn run_staged_mono(
+        denoiser: &mut VoiceDenoiser,
+        input: &[f32],
+        params: &AtomicDenoiseParams,
+    ) -> Vec<f32> {
+        let mut out = Vec::with_capacity(input.len());
+        for chunk in input.chunks(512) {
+            let (l, r) = denoiser.staging_buffers_mut();
+            l[..chunk.len()].copy_from_slice(chunk);
+            r[..chunk.len()].copy_from_slice(chunk);
+            denoiser.process_staged_in_place(chunk.len(), true, params);
+            out.extend_from_slice(&denoiser.staging_buffers_mut().0[..chunk.len()]);
+        }
+        out
+    }
+
+    #[test]
+    fn hot_input_above_full_scale_is_not_clipped_on_live_or_dry_path() {
+        let sr = 48_000.0_f32;
+        let hot: Vec<f32> = (0..48_000)
+            .map(|i| 1.5 * (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / sr).sin())
+            .collect();
+        let params = AtomicDenoiseParams::new(true, 0.05);
+        let mut denoiser = VoiceDenoiser::new(sr, true, 0.05, 512);
+        let out = run_staged_mono(&mut denoiser, &hot, &params);
+
+        let priming = denoiser.total_latency_samples();
+        for i in 0..priming {
+            assert_eq!(out[i], hot[i], "live priming audio altered at sample {i}");
+        }
+        let steady_peak = out[24_000..].iter().fold(0.0_f32, |m, s| m.max(s.abs()));
+        assert!(
+            steady_peak > 1.3,
+            "5% strength hard-clipped the >0 dBFS dry path: peak={steady_peak:.4}"
+        );
+    }
+
+    fn tone_level_db(samples: &[f32], freq_hz: f64, sample_rate: f64) -> f64 {
+        let n = samples.len() as f64;
+        let (mut re, mut im) = (0.0_f64, 0.0_f64);
+        for (i, &s) in samples.iter().enumerate() {
+            let w = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * (i as f64) / n).cos();
+            let ph = 2.0 * std::f64::consts::PI * freq_hz * (i as f64) / sample_rate;
+            re += f64::from(s) * w * ph.cos();
+            im -= f64::from(s) * w * ph.sin();
+        }
+        20.0 * (re.hypot(im).max(1e-300)).log10()
+    }
+
+    fn capture_rnnoise_input(ch: &mut ChannelDenoiser, input: &[f32]) -> Vec<f32> {
+        let mut captured = Vec::new();
+        let mut last_len = ch.pending_rnnoise_input().1;
+        for &x in input {
+            let _ = ch.process_sample(x);
+            let (buf, len) = ch.pending_rnnoise_input();
+            if len >= last_len {
+                captured.extend_from_slice(&buf[last_len..len]);
+            } else {
+                captured.extend_from_slice(&buf[last_len..]);
+                captured.extend_from_slice(&buf[..len]);
+            }
+            last_len = len;
+        }
+        captured
+    }
+
+    #[test]
+    fn upsampling_44k1_to_48k_does_not_alias_a_10khz_tone() {
+        let sr = 44_100.0_f64;
+        let tone: Vec<f32> = (0..(sr as usize))
+            .map(|i| 0.5 * (2.0 * std::f64::consts::PI * 10_000.0 * (i as f64) / sr).sin() as f32)
+            .collect();
+        let mut ch = ChannelDenoiser::new(sr as f32);
+        let stream_48k = capture_rnnoise_input(&mut ch, &tone);
+        let window = &stream_48k[4_800..4_800 + 32_768];
+
+        let fundamental = tone_level_db(window, 10_000.0, 48_000.0);
+        for alias_hz in [13_900.0, 6_100.0] {
+            let alias = tone_level_db(window, alias_hz, 48_000.0);
+            assert!(
+                alias - fundamental < -60.0,
+                "10 kHz at 44.1 kHz aliased to {alias_hz} Hz at {:.1} dB",
+                alias - fundamental
+            );
+        }
+    }
+
+    #[test]
+    fn downsampling_48k_to_44k1_does_not_alias_tones() {
+        let sr_out = 44_100.0_f64;
+        for (tone_hz, alias_hz) in [(10_000.0, 6_100.0), (18_000.0, 14_100.0)] {
+            let mut stage = RateStage::sinc(48_000.0, sr_out);
+            let mut out = Vec::new();
+            for i in 0..48_000 {
+                let x =
+                    0.5 * (2.0 * std::f64::consts::PI * tone_hz * f64::from(i) / 48_000.0).sin();
+                stage.push(x as f32, |s| out.push(s));
+            }
+            let window = &out[4_410..4_410 + 32_768];
+            let fundamental = tone_level_db(window, tone_hz, sr_out);
+            let alias = tone_level_db(window, alias_hz, sr_out);
+            assert!(
+                alias - fundamental < -60.0,
+                "{tone_hz} Hz at 48 kHz aliased to {alias_hz} Hz at {:.1} dB",
+                alias - fundamental
+            );
+            let full_scale = tone_level_db(&vec![0.5_f32; window.len()], 0.0, sr_out) - 6.02;
+            assert!(
+                (fundamental - full_scale).abs() < 0.5,
+                "{tone_hz} Hz passband level changed by {:.2} dB",
+                fundamental - full_scale
+            );
+        }
+    }
+
+    #[test]
+    fn unsupported_sample_rate_passes_audio_through_untouched() {
+        for sr in [4_000.0_f32, 384_000.0, f32::NAN] {
+            let params = AtomicDenoiseParams::new(true, 1.0);
+            let mut denoiser = VoiceDenoiser::new(sr, true, 1.0, 512);
+            let input = voiced_harmonic_signal(4_096, 48_000.0);
+            let out = run_staged_mono(&mut denoiser, &input, &params);
+            assert_eq!(out, input, "unsupported rate {sr} Hz altered audio");
+            assert_eq!(denoiser.total_latency_samples(), 0);
+            assert!(!denoiser.is_active_or_fading(&params));
+        }
     }
 
     #[test]

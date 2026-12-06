@@ -1,5 +1,4 @@
 #![forbid(unsafe_code)]
-#![allow(clippy::all, dead_code)]
 
 //! Real-time allocation-free RNNoise neural voice denoiser derived from Joe Neeman's
 //! `nnnoiseless 0.5.2` (BSD-3-Clause, see `COPYING`) and Xiph's RNNoise.
@@ -135,7 +134,7 @@ pub(crate) fn dct(out: &mut [f32], x: &[f32]) {
         for j in 0..NB_BANDS {
             sum += x[j] * c.dct_table[j * NB_BANDS + i];
         }
-        out[i] = (sum as f64 * (2.0 / NB_BANDS as f64).sqrt()) as f32;
+        out[i] = (f64::from(sum) * (2.0 / NB_BANDS as f64).sqrt()) as f32;
     }
 }
 
@@ -150,5 +149,110 @@ fn apply_window_in_place(xs: &mut [f32]) {
     let c = common();
     for (x, &w) in xs.iter_mut().zip(&c.window[..]) {
         *x *= w;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WEIGHTS: &[u8] = include_bytes!("weights.rnn");
+
+    fn sine_frame(frame: usize, freq_hz: f32, amplitude: f32) -> [f32; FRAME_SIZE] {
+        std::array::from_fn(|i| {
+            let t = ((frame * FRAME_SIZE + i) as f32) / 48_000.0;
+            amplitude * (2.0 * std::f32::consts::PI * freq_hz * t).sin()
+        })
+    }
+
+    #[test]
+    fn embedded_weights_parse_and_malformed_models_are_rejected() {
+        assert!(RnnModel::from_static_bytes(WEIGHTS).is_some());
+        assert!(RnnModel::from_static_bytes(&WEIGHTS[..WEIGHTS.len() - 1]).is_none());
+
+        let mut zero_width = WEIGHTS.to_vec();
+        zero_width[1] = 0;
+        let zero_width: &'static [u8] = Box::leak(zero_width.into_boxed_slice());
+        assert!(RnnModel::from_static_bytes(zero_width).is_none());
+    }
+
+    #[test]
+    fn digital_silence_stays_silent() {
+        let mut state = DenoiseState::new();
+        let mut out = [1.0_f32; FRAME_SIZE];
+        for _ in 0..50 {
+            let vad = state.process_frame(&mut out, &[0.0; FRAME_SIZE]);
+            assert!(vad.is_finite());
+            assert!(out.iter().all(|&s| s == 0.0), "silence produced output");
+        }
+    }
+
+    #[test]
+    fn sine_input_produces_finite_bounded_output() {
+        let mut state = DenoiseState::new();
+        let mut out = [0.0_f32; FRAME_SIZE];
+        let mut energy = 0.0_f64;
+        for frame in 0..100 {
+            let vad = state.process_frame(&mut out, &sine_frame(frame, 300.0, 10_000.0));
+            assert!((0.0..=1.0).contains(&vad), "vad out of range: {vad}");
+            for &s in &out {
+                assert!(s.is_finite() && s.abs() < 40_000.0, "unbounded output {s}");
+                energy += f64::from(s) * f64::from(s);
+            }
+        }
+        assert!(energy > 0.0, "sine was fully muted");
+    }
+
+    #[test]
+    fn reset_in_place_matches_a_fresh_state() {
+        let mut reused = DenoiseState::new();
+        let mut scratch = [0.0_f32; FRAME_SIZE];
+        for frame in 0..20 {
+            reused.process_frame(&mut scratch, &sine_frame(frame, 440.0, 8_000.0));
+        }
+        reused.reset_in_place();
+
+        let mut fresh = DenoiseState::new();
+        let (mut a, mut b) = ([0.0_f32; FRAME_SIZE], [0.0_f32; FRAME_SIZE]);
+        for frame in 0..20 {
+            let input = sine_frame(frame, 220.0, 6_000.0);
+            let vad_a = reused.process_frame(&mut a, &input);
+            let vad_b = fresh.process_frame(&mut b, &input);
+            assert_eq!(a, b, "reset state diverged at frame {frame}");
+            assert_eq!(vad_a.to_bits(), vad_b.to_bits());
+        }
+    }
+
+    #[test]
+    fn high_pass_state_never_goes_subnormal_while_decaying() {
+        let mut mem = [0.0_f32; 2];
+        let mut out = [0.0_f32; 1];
+        util::BIQUAD_HP.filter(&mut out, &mut mem, &[30_000.0]);
+        for n in 0..200_000 {
+            util::BIQUAD_HP.filter(&mut out, &mut mem, &[0.0]);
+            for v in [mem[0], mem[1], out[0]] {
+                assert!(
+                    v == 0.0 || v.is_normal(),
+                    "subnormal {v:e} after {n} silent samples"
+                );
+            }
+        }
+        assert_eq!(mem, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn decaying_tail_never_yields_subnormal_output() {
+        let mut state = DenoiseState::new();
+        let mut out = [0.0_f32; FRAME_SIZE];
+        state.process_frame(&mut out, &sine_frame(0, 1_000.0, 20_000.0));
+        for frame in 0..600 {
+            state.process_frame(&mut out, &[0.0; FRAME_SIZE]);
+            for &s in &out {
+                assert!(
+                    s == 0.0 || s.is_normal(),
+                    "subnormal output {s:e} in frame {frame}"
+                );
+            }
+        }
     }
 }

@@ -7,15 +7,16 @@ pub mod au;
 pub mod device;
 pub mod ducking;
 pub mod error;
+pub mod file_sync;
 pub mod group;
 pub mod listener;
 pub mod process;
 pub mod tap;
 
 pub use au::{
-    APPLE_SOUND_ISOLATION_ID, AppleSoundIsolationDenoiser, AuComponentId, AuEffectChain,
-    AuParamInfo, AuSlotHandle, AuSlotSpec, AuSlotStatus, AudioUnitInfo, MAX_AU_EXPOSED_PARAMS,
-    MAX_AU_SLOTS, inspect_audio_unit_params, list_audio_unit_effects,
+    APPLE_SOUND_ISOLATION_ID, AuComponentId, AuEffectChain, AuInstantiation, AuParamInfo,
+    AuSlotHandle, AuSlotSpec, AuSlotStatus, AudioUnitInfo, MAX_AU_EXPOSED_PARAMS, MAX_AU_SLOTS,
+    inspect_audio_unit_params, list_audio_unit_effects,
 };
 
 pub use device::{
@@ -26,6 +27,7 @@ pub use device::{
 };
 pub use ducking::{CallDuckingGuard, DuckFn};
 pub use error::{HalError, Result};
+pub use file_sync::fsync;
 pub use group::{
     GroupMemberPlan, GroupOwnerLock, OutputGroupSession, destroy_orphan_output_groups,
     select_group_members,

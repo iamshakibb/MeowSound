@@ -33,12 +33,12 @@ pub fn soft_limit(sample: f32) -> f32 {
 /// waveform shape ahead of `soft_limit`'s `0.99` safety ceiling.
 const ENVELOPE_LIMIT_TARGET: f32 = 0.985;
 const LIMITER_ATTACK_MS: f32 = 0.5;
-const LIMITER_RELEASE_MS: f32 = 80.0;
+pub(crate) const LIMITER_RELEASE_MS: f32 = 80.0;
 
 /// Zero-allocation, stereo-linked envelope gain-reduction limiter for the RT audio thread.
 ///
 /// Tracks peak amplitude with a fast `0.5 ms` attack and musical `80 ms` release, smoothly
-/// reducing gain whenever boosted audio exceeds `-0.72 dBFS` (`0.92`) instead of waveshaping
+/// reducing gain whenever boosted audio exceeds `-0.13 dBFS` (`0.985`) instead of waveshaping
 /// continuous audio into a clipped square wave. `soft_limit` runs immediately after as a
 /// transparent safety net for sub-millisecond attack transients.
 #[derive(Debug, Clone)]

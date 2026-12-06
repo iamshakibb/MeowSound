@@ -9,7 +9,9 @@
 //! When the active output has native hardware volume (e.g. MacBook Pro Speakers), every event
 //! passes through untouched so macOS handles volume natively with zero interference.
 
+use std::cell::Cell;
 use std::ffi::c_void;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -17,7 +19,7 @@ use crossbeam_channel::Sender;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSEvent, NSEventModifierFlags};
 use objc2_foundation::NSString;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 /// Hardware media key actions intercepted for software-volume outputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +120,60 @@ pub fn prompt_accessibility_trust() -> bool {
     }
 }
 
+/// Per-key record of how the current press's key-downs were routed, so the matching key-up
+/// takes the same path and macOS never sees a key-down without its key-up.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum KeyPress {
+    #[default]
+    Idle,
+    Swallowed,
+    Passed,
+}
+
+impl KeyPress {
+    /// Records a key-down routing decision; returns `true` when the event must be swallowed.
+    fn on_down(&mut self, swallow: bool) -> bool {
+        if !swallow {
+            *self = Self::Passed;
+        } else if *self != Self::Passed {
+            *self = Self::Swallowed;
+        }
+        swallow
+    }
+
+    /// Returns `true` when the key-up must be swallowed (every key-down of this press was).
+    fn on_up(&mut self) -> bool {
+        let swallow = *self == Self::Swallowed;
+        *self = Self::Idle;
+        swallow
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyEdge {
+    Down,
+    Repeat,
+    Up,
+}
+
+/// Routes one volume-key event; returns `true` when it must be swallowed. A press keeps the route
+/// its first key-down took (repeats included) until release, even if interception toggles mid-hold.
+/// A repeat with no observed key-down (the press began before the tap existed) passes through.
+fn route_key_event(
+    press: &mut KeyPress,
+    edge: KeyEdge,
+    intercept_active: bool,
+    try_intercept: impl FnOnce() -> bool,
+) -> bool {
+    match (edge, *press) {
+        (KeyEdge::Up, _) => press.on_up(),
+        (KeyEdge::Repeat, KeyPress::Passed) => false,
+        (KeyEdge::Repeat, KeyPress::Idle) => press.on_down(false),
+        (KeyEdge::Repeat, KeyPress::Swallowed) if !intercept_active => true,
+        _ => press.on_down(intercept_active && try_intercept()),
+    }
+}
+
 struct TapContext {
     tx: Sender<MediaKeyEvent>,
     intercept_active: Arc<AtomicBool>,
@@ -125,9 +181,26 @@ struct TapContext {
     disabled_by_system: Arc<AtomicBool>,
     disarmed: AtomicBool,
     tap_port: *mut c_void,
+    key_presses: [Cell<KeyPress>; 3],
 }
 
 unsafe extern "C" fn media_key_tap_callback(
+    proxy: *mut c_void,
+    event_type: u32,
+    event: *mut c_void,
+    user_info: *mut c_void,
+) -> *mut c_void {
+    // SAFETY: Forwards the exact arguments CoreGraphics passed to this tap callback.
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        handle_media_key_event(proxy, event_type, event, user_info)
+    }))
+    .unwrap_or_else(|_| {
+        error!("Super Volume Keys tap callback panicked; passing event through");
+        event
+    })
+}
+
+unsafe fn handle_media_key_event(
     _proxy: *mut c_void,
     event_type: u32,
     event: *mut c_void,
@@ -161,10 +234,11 @@ unsafe extern "C" fn media_key_tap_callback(
     if event_type != NX_SYSDEFINED_EVENT_TYPE || event.is_null() {
         return event;
     }
-    if !ctx.intercept_active.load(Ordering::Acquire) {
+    // A press passed while inactive may stay `Idle`; a later repeat or key-up still passes.
+    let intercept_active = ctx.intercept_active.load(Ordering::Acquire);
+    if !intercept_active && ctx.key_presses.iter().all(|p| p.get() == KeyPress::Idle) {
         return event;
     }
-
     // SAFETY: Callback runs on the main run loop (`CFRunLoopGetMain`); `event` is a valid
     // `CGEventRef` of type `NX_SYSDEFINED`.
     let Some(ns_event) = (unsafe { NSEvent::eventWithCGEvent(&*event.cast()) }) else {
@@ -174,62 +248,68 @@ unsafe extern "C" fn media_key_tap_callback(
         return event;
     }
 
-    // Preserve system modifier combinations (e.g. Option+Volume opens Sound Settings,
-    // Command/Control shortcuts pass through) while supporting macOS Option+Shift fine volume steps.
-    let flags = ns_event.modifierFlags();
-    if flags.contains(NSEventModifierFlags::Command)
-        || flags.contains(NSEventModifierFlags::Control)
-    {
-        return event;
-    }
-    let has_option = flags.contains(NSEventModifierFlags::Option);
-    let has_shift = flags.contains(NSEventModifierFlags::Shift);
-    if has_option && !has_shift {
-        return event;
-    }
-    let fine_step = has_option && has_shift;
-
     let data1 = ns_event.data1();
     let key_code = ((data1 & 0xFFFF_0000) >> 16) as i32;
     let key_flags = (data1 & 0x0000_FFFF) as i32;
     let key_state = (key_flags & 0xFF00) >> 8;
     let is_repeat = (key_flags & 0x1) != 0;
 
-    let action = match key_code {
-        NX_KEYTYPE_SOUND_UP => {
-            if fine_step {
-                MediaKeyAction::VolumeUpFine
-            } else {
-                MediaKeyAction::VolumeUp
-            }
-        }
-        NX_KEYTYPE_SOUND_DOWN => {
-            if fine_step {
-                MediaKeyAction::VolumeDownFine
-            } else {
-                MediaKeyAction::VolumeDown
-            }
-        }
-        NX_KEYTYPE_MUTE => MediaKeyAction::Mute,
+    let key_slot = match key_code {
+        NX_KEYTYPE_SOUND_UP => 0,
+        NX_KEYTYPE_SOUND_DOWN => 1,
+        NX_KEYTYPE_MUTE => 2,
         _ => return event,
     };
+    let press = &ctx.key_presses[key_slot];
+    let mut state = press.get();
 
-    // 0x0A = key down, 0x0B = key up. Swallow both so macOS does not display the prohibited HUD.
-    if key_state == 0x0A {
-        let ev = MediaKeyEvent {
-            action,
-            generation: ctx.generation.load(Ordering::Acquire),
-        };
-        if !(action == MediaKeyAction::Mute && is_repeat) && ctx.tx.try_send(ev).is_err() {
-            // Queue is full: do not silently drop a user key press.
-            return event;
-        }
-        return std::ptr::null_mut();
+    // 0x0A = key down, 0x0B = key up. Swallow both so macOS does not display the prohibited HUD,
+    // but a key-up always follows its key-down's route so macOS never sees a stuck key.
+    let edge = match key_state {
+        0x0A if is_repeat => KeyEdge::Repeat,
+        0x0A => KeyEdge::Down,
+        0x0B => KeyEdge::Up,
+        _ => return event,
+    };
+    let swallow = route_key_event(&mut state, edge, intercept_active, || {
+        intercepted_action(ns_event.modifierFlags(), key_code).is_some_and(|action| {
+            if action == MediaKeyAction::Mute && is_repeat {
+                return true;
+            }
+            let ev = MediaKeyEvent {
+                action,
+                generation: ctx.generation.load(Ordering::Acquire),
+            };
+            // Queue full: pass through rather than silently dropping a user key press.
+            ctx.tx.try_send(ev).is_ok()
+        })
+    });
+    press.set(state);
+    if swallow { std::ptr::null_mut() } else { event }
+}
+
+/// Preserves system modifier combinations (e.g. Option+Volume opens Sound Settings,
+/// Command/Control shortcuts pass through) while supporting macOS Option+Shift fine volume steps.
+fn intercepted_action(flags: NSEventModifierFlags, key_code: i32) -> Option<MediaKeyAction> {
+    if flags.contains(NSEventModifierFlags::Command)
+        || flags.contains(NSEventModifierFlags::Control)
+    {
+        return None;
     }
-    if key_state == 0x0B {
-        return std::ptr::null_mut();
+    let has_option = flags.contains(NSEventModifierFlags::Option);
+    let has_shift = flags.contains(NSEventModifierFlags::Shift);
+    if has_option && !has_shift {
+        return None;
     }
-    event
+    let fine_step = has_option && has_shift;
+    match key_code {
+        NX_KEYTYPE_SOUND_UP if fine_step => Some(MediaKeyAction::VolumeUpFine),
+        NX_KEYTYPE_SOUND_UP => Some(MediaKeyAction::VolumeUp),
+        NX_KEYTYPE_SOUND_DOWN if fine_step => Some(MediaKeyAction::VolumeDownFine),
+        NX_KEYTYPE_SOUND_DOWN => Some(MediaKeyAction::VolumeDown),
+        NX_KEYTYPE_MUTE => Some(MediaKeyAction::Mute),
+        _ => None,
+    }
 }
 
 /// Main-thread RAII manager for the opt-in `CGEventTap` intercepting F10/F11/F12 media keys.
@@ -387,6 +467,7 @@ impl MediaKeyTapManager {
             disabled_by_system: Arc::clone(&self.disabled_by_system),
             disarmed: AtomicBool::new(false),
             tap_port: std::ptr::null_mut(),
+            key_presses: Default::default(),
         }));
 
         let mask: u64 = 1u64 << NX_SYSDEFINED_EVENT_TYPE;
@@ -490,5 +571,110 @@ impl MediaKeyTapManager {
 impl Drop for MediaKeyTapManager {
     fn drop(&mut self) {
         self.teardown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swallowed_press_swallows_its_key_up() {
+        let mut press = KeyPress::default();
+        assert!(press.on_down(true));
+        assert!(press.on_down(true));
+        assert!(press.on_up());
+        assert_eq!(press, KeyPress::Idle);
+    }
+
+    #[test]
+    fn passed_key_down_always_passes_its_key_up() {
+        let mut press = KeyPress::default();
+        assert!(!press.on_down(false));
+        assert!(!press.on_up());
+
+        let mut press = KeyPress::default();
+        assert!(!press.on_down(false));
+        assert!(press.on_down(true));
+        assert!(!press.on_up());
+    }
+
+    #[test]
+    fn press_passed_while_inactive_keeps_route_after_interception_starts() {
+        let mut press = KeyPress::default();
+        assert!(!route_key_event(&mut press, KeyEdge::Down, false, || true));
+        assert!(!route_key_event(&mut press, KeyEdge::Repeat, true, || true));
+        assert!(!route_key_event(&mut press, KeyEdge::Up, true, || true));
+        assert_eq!(press, KeyPress::Idle);
+    }
+
+    #[test]
+    fn press_swallowed_while_active_keeps_route_after_interception_stops() {
+        let mut press = KeyPress::default();
+        assert!(route_key_event(&mut press, KeyEdge::Down, true, || true));
+        assert!(route_key_event(&mut press, KeyEdge::Repeat, false, || {
+            panic!("must not intercept while inactive")
+        }));
+        assert!(route_key_event(&mut press, KeyEdge::Up, false, || true));
+        assert_eq!(press, KeyPress::Idle);
+    }
+
+    #[test]
+    fn inactive_interception_never_swallows_a_fresh_press() {
+        let mut press = KeyPress::default();
+        assert!(!route_key_event(&mut press, KeyEdge::Down, false, || {
+            panic!("must not intercept while inactive")
+        }));
+        assert!(!route_key_event(&mut press, KeyEdge::Up, false, || true));
+    }
+
+    #[test]
+    fn repeat_without_observed_key_down_passes_until_release() {
+        let mut press = KeyPress::default();
+        assert!(!route_key_event(&mut press, KeyEdge::Repeat, true, || {
+            panic!("must not intercept a press whose key-down was not seen")
+        }));
+        assert!(!route_key_event(&mut press, KeyEdge::Repeat, true, || {
+            panic!("must not intercept a press whose key-down was not seen")
+        }));
+        assert!(!route_key_event(&mut press, KeyEdge::Up, true, || true));
+        assert_eq!(press, KeyPress::Idle);
+    }
+
+    #[test]
+    fn orphan_key_up_passes_through() {
+        let mut press = KeyPress::default();
+        assert!(!press.on_up());
+    }
+
+    #[test]
+    fn modifier_rules_match_system_shortcuts() {
+        let none = NSEventModifierFlags::empty();
+        let opt_shift = NSEventModifierFlags::Option | NSEventModifierFlags::Shift;
+        assert_eq!(
+            intercepted_action(none, NX_KEYTYPE_SOUND_UP),
+            Some(MediaKeyAction::VolumeUp)
+        );
+        assert_eq!(
+            intercepted_action(opt_shift, NX_KEYTYPE_SOUND_DOWN),
+            Some(MediaKeyAction::VolumeDownFine)
+        );
+        assert_eq!(
+            intercepted_action(opt_shift, NX_KEYTYPE_MUTE),
+            Some(MediaKeyAction::Mute)
+        );
+        assert_eq!(
+            intercepted_action(NSEventModifierFlags::Option, NX_KEYTYPE_SOUND_UP),
+            None
+        );
+        assert_eq!(
+            intercepted_action(NSEventModifierFlags::Command, NX_KEYTYPE_MUTE),
+            None
+        );
+        assert_eq!(
+            intercepted_action(NSEventModifierFlags::Control, NX_KEYTYPE_SOUND_DOWN),
+            None
+        );
+        assert_eq!(intercepted_action(none, 3), None);
     }
 }

@@ -5,8 +5,11 @@
 //! relentlessly after crashes or quit), MeowSound's LaunchAgent ONLY starts at login
 //! (`RunAtLoad = true`, `KeepAlive = false`) so quitting MeowSound always stays quit.
 
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const LAUNCH_AGENT_LABEL: &str = "dev.meowsound.app";
 const LEGACY_LAUNCH_AGENT_LABEL: &str = "dev.soundmix.app";
@@ -40,8 +43,41 @@ pub fn is_app_translocated(path: &Path) -> bool {
 /// Returns `true` when `path` points to a binary inside a real macOS `.app/Contents/MacOS/` bundle.
 #[must_use]
 pub fn is_bundled_app_executable(path: &Path) -> bool {
-    let s = path.to_string_lossy();
-    s.contains(".app/Contents/MacOS/") && !is_app_translocated(path)
+    let Some(macos_dir) = path.parent() else {
+        return false;
+    };
+    let Some(contents_dir) = macos_dir.parent() else {
+        return false;
+    };
+    let Some(bundle_dir) = contents_dir.parent() else {
+        return false;
+    };
+    path.file_name().is_some()
+        && macos_dir.file_name().is_some_and(|n| n == "MacOS")
+        && contents_dir.file_name().is_some_and(|n| n == "Contents")
+        && bundle_dir
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+        && !is_app_translocated(path)
+}
+
+fn validate_login_item_executable(exe: &Path) -> Result<(), String> {
+    if is_app_translocated(exe) {
+        return Err(
+            "Move MeowSound.app to /Applications before enabling Launch at Login (App Translocation path is temporary)."
+                .to_owned(),
+        );
+    }
+    if !is_bundled_app_executable(exe) {
+        return Err(
+            "Launch at Login is only available when running the installed MeowSound.app bundle."
+                .to_owned(),
+        );
+    }
+    if exe.to_str().is_none() {
+        return Err("Executable path contains non-UTF-8 characters".to_owned());
+    }
+    Ok(())
 }
 
 /// Extracts the first `<string>...</string>` entry inside `<key>ProgramArguments</key>` from a plist.
@@ -123,15 +159,7 @@ pub fn set_launch_at_login(enabled: bool) -> Result<(), String> {
 
     let exe = std::env::current_exe()
         .map_err(|err| format!("Failed to determine MeowSound executable path: {err}"))?;
-    if is_app_translocated(&exe) {
-        return Err(
-            "Move MeowSound.app to /Applications before enabling Launch at Login (App Translocation path is temporary)."
-                .to_owned(),
-        );
-    }
-    if exe.to_str().is_none() {
-        return Err("Executable path contains non-UTF-8 characters".to_owned());
-    }
+    validate_login_item_executable(&exe)?;
 
     write_plist(&plist_path, &exe)?;
     if let Some(legacy_plist) = legacy_launch_agent_plist_path() {
@@ -146,11 +174,51 @@ fn write_plist(plist_path: &Path, exe: &Path) -> Result<(), String> {
             .map_err(|err| format!("Failed to create ~/Library/LaunchAgents: {err}"))?;
     }
     let body = render_launch_agent_plist(exe);
-    let tmp = plist_path.with_extension("plist.tmp");
-    fs::write(&tmp, body).map_err(|err| format!("Failed to write LaunchAgent plist: {err}"))?;
-    fs::rename(&tmp, plist_path)
-        .map_err(|err| format!("Failed to install LaunchAgent plist: {err}"))?;
+    let (tmp, mut file) = create_unique_tmp(plist_path)
+        .map_err(|err| format!("Failed to write LaunchAgent plist: {err}"))?;
+    let written = file
+        .write_all(body.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Failed to write LaunchAgent plist: {err}"));
+    }
+    if let Err(err) = fs::rename(&tmp, plist_path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Failed to install LaunchAgent plist: {err}"));
+    }
     Ok(())
+}
+
+/// Exclusively creates (`O_CREAT | O_EXCL`, never following symlinks) a fresh hidden temp file
+/// next to `target` so the final `rename` stays atomic on the same filesystem.
+fn create_unique_tmp(target: &Path) -> io::Result<(PathBuf, File)> {
+    let dir = target.parent().unwrap_or_else(|| Path::new("."));
+    let name = target
+        .file_name()
+        .map_or_else(|| "launch-agent".into(), |n| n.to_string_lossy());
+    let pid = std::process::id();
+    for attempt in 0..16_u32 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        let tmp = dir.join(format!(".{name}.{pid}.{nanos}.{attempt}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&tmp)
+        {
+            Ok(file) => return Ok((tmp, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not create a unique temporary LaunchAgent file",
+    ))
 }
 
 /// Renders the user LaunchAgent plist XML (`RunAtLoad = true`, `KeepAlive = false`).
@@ -264,6 +332,71 @@ mod tests {
             parse_plist_program_path(&xml).as_deref(),
             Some(moved_bin.as_path())
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_at_login_requires_real_app_bundle_executable() {
+        let home = Path::new("/Users/someone");
+        assert!(
+            validate_login_item_executable(Path::new(
+                "/Applications/MeowSound.app/Contents/MacOS/MeowSound"
+            ))
+            .is_ok()
+        );
+        assert!(
+            validate_login_item_executable(
+                &home.join("Applications/MeowSound.app/Contents/MacOS/MeowSound")
+            )
+            .is_ok()
+        );
+        for rejected in [
+            "/Users/someone/src/sound-mix/target/debug/meow-sound-app",
+            "/Users/someone/src/sound-mix/target/release/meow-sound-app",
+            "/tmp/Fake.app/Contents/MacOS/nested/meow-sound-app",
+            "/tmp/x.app/Contents/MacOS/",
+            "/private/var/folders/xx/T/AppTranslocation/1/d/MeowSound.app/Contents/MacOS/MeowSound",
+        ] {
+            assert!(
+                validate_login_item_executable(Path::new(rejected)).is_err(),
+                "{rejected} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn write_plist_never_follows_a_planted_tmp_symlink() {
+        let dir =
+            std::env::temp_dir().join(format!("meowsound-login-symlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let plist = dir.join("dev.meowsound.app.plist");
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&victim, plist.with_extension("plist.tmp")).unwrap();
+
+        let exe = Path::new("/Applications/MeowSound.app/Contents/MacOS/MeowSound");
+        write_plist(&plist, exe).unwrap();
+
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+        assert!(
+            !fs::symlink_metadata(&plist)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let xml = fs::read_to_string(&plist).unwrap();
+        assert_eq!(parse_plist_program_path(&xml).as_deref(), Some(exe));
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name().to_string_lossy().ends_with(".tmp")
+                    && e.file_name() != "dev.meowsound.app.plist.tmp"
+            })
+            .collect();
+        assert!(leftovers.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

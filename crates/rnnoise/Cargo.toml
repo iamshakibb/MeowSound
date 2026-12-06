@@ -11,3 +11,4 @@ description = "Allocation-free real-time RNNoise voice denoiser derived from nnn
 realfft = "3.5"
 
 [lints]
+workspace = true

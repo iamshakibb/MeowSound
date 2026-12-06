@@ -2,15 +2,15 @@
 //! (hot-plug, default switch, process churn, sample-rate/liveness, volume/mute, call activity).
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::c_void;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
-use cidre::{core_audio as ca, os};
+use cidre::{arc, blocks, core_audio as ca, dispatch};
 use crossbeam_channel::Sender;
 use tracing::{debug, warn};
 
-use crate::error::{HalError, Result};
+use crate::device::{SEL_MUTE, SEL_VIRTUAL_MAIN_VOLUME, SEL_VOLUME_SCALAR};
+use crate::error::{HalError, K_AUDIO_HARDWARE_BAD_OBJECT_ERROR, Result};
 use crate::process::SEL_PROCESS_DEVICES;
 
 /// Hardware / process / control events pushed from Core Audio's listener queue.
@@ -36,89 +36,148 @@ const MONITORED_SYSTEM_SELECTORS: &[ca::PropSelector] = &[
 
 const SEL_DEVICE_IS_ALIVE: ca::PropSelector = ca::PropSelector(u32::from_be_bytes(*b"livn"));
 const SEL_NOMINAL_SAMPLE_RATE: ca::PropSelector = ca::PropSelector(u32::from_be_bytes(*b"nsrt"));
-const SEL_VIRTUAL_MAIN_VOLUME: ca::PropSelector = ca::PropSelector(u32::from_be_bytes(*b"vmvc"));
-const SEL_VOLUME_SCALAR: ca::PropSelector = ca::PropSelector(u32::from_be_bytes(*b"volm"));
-const SEL_MUTE: ca::PropSelector = ca::PropSelector(u32::from_be_bytes(*b"mute"));
 const SEL_PROCESS_IS_RUNNING: ca::PropSelector = ca::PropSelector(u32::from_be_bytes(*b"pir?"));
 const SEL_PROCESS_RUNNING_INPUT: ca::PropSelector = ca::PropSelector(u32::from_be_bytes(*b"piri"));
 const SEL_PROCESS_RUNNING_OUTPUT: ca::PropSelector = ca::PropSelector(u32::from_be_bytes(*b"piro"));
 
 /// `kAudioHardwareUnknownPropertyError` (`'who?'`) — selector/scope unsupported on this object.
 const K_AUDIO_HARDWARE_UNKNOWN_PROPERTY_ERROR: i32 = u32::from_be_bytes(*b"who?") as i32;
-/// `kAudioHardwareBadObjectError` (`'!obj'`) — object already destroyed by Core Audio.
-const K_AUDIO_HARDWARE_BAD_OBJECT_ERROR: i32 = u32::from_be_bytes(*b"!obj") as i32;
 /// Bounded retries for transient registration failures on a single `(object, address)` entry.
 const MAX_LISTENER_ADD_RETRIES: u8 = 5;
+/// Bounded retries for transient unregister failures on a single `(object, address)` entry (and per
+/// orphaned batch); exhausted entries are retried once more on `Drop` and otherwise left attached.
+const MAX_LISTENER_REMOVE_RETRIES: u8 = 5;
 
 const COV_GLOBAL: u8 = 1 << 0;
 const COV_OUTPUT: u8 = 1 << 1;
 const COV_INPUT: u8 = 1 << 2;
 
-type AddListenerFn = fn(u32, &ca::PropAddr, *mut c_void) -> i32;
-type RemoveListenerFn = fn(u32, &ca::PropAddr, *mut c_void) -> i32;
+/// `AudioObjectAddPropertyListenerBlock` / `AudioObjectRemovePropertyListenerBlock`, injectable
+/// for tests. Returns the raw `OSStatus`.
+type ListenerOpFn = fn(u32, &ca::PropAddr, &dispatch::Queue, &mut ca::PropListenerBlock) -> i32;
+
+type ListenerBlock = blocks::SendBlock<fn(u32, *const ca::PropAddr)>;
 
 struct ListenerCallbackContext {
     tx: Sender<HalEvent>,
     disarmed: AtomicBool,
 }
 
-/// Disarmed callback context whose Core Audio unregister failed transiently during rollback or
-/// `Drop`, retained so subsequent registrations/syncs retry removal and reclaim it once detached.
-struct OrphanedListenerBatch {
-    ctx_ptr: *mut ListenerCallbackContext,
-    pending: Vec<ListenerKey>,
-    remove_fn: RemoveListenerFn,
+/// A guard's listener block plus the private serial queue Core Audio runs it on.
+///
+/// The block owns the callback context, and Core Audio keeps its own reference to the block while
+/// it is registered and while a notification for it is queued or executing. The context is
+/// therefore freed by the final block release, after every in-flight notification has returned,
+/// with no timing assumption about when Core Audio stops calling it.
+struct ListenerRegistration {
+    ctx: Arc<ListenerCallbackContext>,
+    block: arc::R<ListenerBlock>,
+    queue: arc::R<dispatch::Queue>,
 }
 
-// SAFETY: `ctx_ptr` points to a heap `ListenerCallbackContext` (`Send + Sync`) reclaimed only
-// after every key in `pending` confirms detachment.
-unsafe impl Send for OrphanedListenerBatch {}
+// SAFETY: `SendBlock` requires a `Send` closure, block and dispatch object reference counts are
+// atomic, and dispatch queues are safe to use from any thread.
+unsafe impl Send for ListenerRegistration {}
+
+impl ListenerRegistration {
+    fn new(tx: Sender<HalEvent>) -> Self {
+        let ctx = Arc::new(ListenerCallbackContext {
+            tx,
+            disarmed: AtomicBool::new(false),
+        });
+        let cb_ctx = Arc::clone(&ctx);
+        let block = ListenerBlock::new2(move |number_addresses: u32, addresses| {
+            forward_notification(&cb_ctx, number_addresses, addresses);
+        });
+        Self {
+            ctx,
+            block,
+            queue: dispatch::Queue::new(),
+        }
+    }
+
+    fn retained(&self) -> Self {
+        Self {
+            ctx: Arc::clone(&self.ctx),
+            block: self.block.retained(),
+            queue: self.queue.retained(),
+        }
+    }
+
+    fn disarm(&self) {
+        self.ctx.disarmed.store(true, Ordering::Release);
+    }
+
+    fn apply(&mut self, op: ListenerOpFn, obj_id: u32, addr: &ca::PropAddr) -> i32 {
+        op(obj_id, addr, &self.queue, self.block.as_esc_mut())
+    }
+
+    /// Waits for every notification already queued on this registration's queue to finish.
+    /// Must not be called from that queue.
+    fn drain_queue(&self) {
+        self.queue.sync_mut(|| {});
+    }
+}
+
+/// Disarmed registration whose Core Audio unregister failed transiently during rollback or `Drop`,
+/// retained so subsequent registrations/syncs retry removal.
+struct OrphanedListenerBatch {
+    registration: ListenerRegistration,
+    pending: Vec<ListenerKey>,
+    remove_fn: ListenerOpFn,
+    attempts: u8,
+}
 
 static ORPHANED_LISTENERS: Mutex<Vec<OrphanedListenerBatch>> = Mutex::new(Vec::new());
 
 fn stash_orphaned_listeners(
-    ctx_ptr: *mut ListenerCallbackContext,
+    registration: ListenerRegistration,
     pending: Vec<ListenerKey>,
-    remove_fn: RemoveListenerFn,
+    remove_fn: ListenerOpFn,
 ) {
-    if pending.is_empty() || ctx_ptr.is_null() {
+    if pending.is_empty() {
         return;
     }
     if let Ok(mut guard) = ORPHANED_LISTENERS.lock() {
         guard.push(OrphanedListenerBatch {
-            ctx_ptr,
+            registration,
             pending,
             remove_fn,
+            attempts: 1,
         });
     }
 }
 
-/// Retries removal on any previously unconfirmed rollback/`Drop` listeners and frees each disarmed
-/// context once every remaining listener in its batch confirms detachment.
+/// Retries removal on any previously unconfirmed rollback/`Drop` listeners and releases each
+/// disarmed registration once every listener in its batch confirms detachment (or retries run out,
+/// leaving the disarmed block to Core Audio).
 fn drain_orphaned_listeners() {
-    let Ok(mut guard) = ORPHANED_LISTENERS.lock() else {
-        return;
-    };
-    if guard.is_empty() {
-        return;
-    }
-    guard.retain_mut(|batch| {
-        batch.pending.retain(|key| {
-            let addr = key.to_prop_addr();
-            let status = (batch.remove_fn)(key.obj_id, &addr, batch.ctx_ptr.cast());
-            !is_listener_detached(status)
-        });
-        if batch.pending.is_empty() {
-            if !batch.ctx_ptr.is_null() {
-                // SAFETY: Every listener referencing `batch.ctx_ptr` confirmed detachment.
-                unsafe { drop(Box::from_raw(batch.ctx_ptr)) };
-                batch.ctx_ptr = std::ptr::null_mut();
+    if let Ok(mut guard) = ORPHANED_LISTENERS.lock() {
+        guard.retain_mut(|batch| {
+            let OrphanedListenerBatch {
+                registration,
+                pending,
+                remove_fn,
+                attempts,
+            } = batch;
+            pending.retain(|key| {
+                let status = registration.apply(*remove_fn, key.obj_id, &key.to_prop_addr());
+                !is_listener_detached(status)
+            });
+            *attempts = attempts.saturating_add(1);
+            if pending.is_empty() {
+                false
+            } else if *attempts >= MAX_LISTENER_REMOVE_RETRIES {
+                warn!(
+                    pending = pending.len(),
+                    "Giving up on unregistering orphaned Core Audio listeners; they stay attached but disarmed"
+                );
+                false
+            } else {
+                true
             }
-            false
-        } else {
-            true
-        }
-    });
+        });
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -154,46 +213,26 @@ const fn is_listener_detached(status: i32) -> bool {
     status == 0 || status == K_AUDIO_HARDWARE_BAD_OBJECT_ERROR
 }
 
-#[link(name = "CoreAudio", kind = "framework")]
-unsafe extern "C" {
-    fn AudioObjectAddPropertyListener(
-        in_object_id: u32,
-        in_address: *const ca::PropAddr,
-        in_listener: unsafe extern "C" fn(u32, u32, *const ca::PropAddr, *mut c_void) -> os::Status,
-        in_client_data: *mut c_void,
-    ) -> i32;
-
-    fn AudioObjectRemovePropertyListener(
-        in_object_id: u32,
-        in_address: *const ca::PropAddr,
-        in_listener: unsafe extern "C" fn(u32, u32, *const ca::PropAddr, *mut c_void) -> os::Status,
-        in_client_data: *mut c_void,
-    ) -> i32;
+fn status_of(res: cidre::os::Result) -> i32 {
+    res.map_or_else(|e| e.0.get(), |()| 0)
 }
 
-fn system_add_listener(obj_id: u32, addr: &ca::PropAddr, client_data: *mut c_void) -> i32 {
-    // SAFETY: `client_data` points to `Box<ListenerCallbackContext>` kept alive until Drop confirms
-    // detachment of every registered listener (or left disarmed if detachment is unconfirmed).
-    unsafe {
-        AudioObjectAddPropertyListener(
-            obj_id,
-            std::ptr::addr_of!(*addr),
-            property_listener_cb,
-            client_data,
-        )
-    }
+fn system_add_listener(
+    obj_id: u32,
+    addr: &ca::PropAddr,
+    queue: &dispatch::Queue,
+    block: &mut ca::PropListenerBlock,
+) -> i32 {
+    status_of(ca::Obj(obj_id).add_prop_listener_block(addr, Some(queue), block))
 }
 
-fn system_remove_listener(obj_id: u32, addr: &ca::PropAddr, client_data: *mut c_void) -> i32 {
-    // SAFETY: Matching remove for a listener registered with `property_listener_cb` and `client_data`.
-    unsafe {
-        AudioObjectRemovePropertyListener(
-            obj_id,
-            std::ptr::addr_of!(*addr),
-            property_listener_cb,
-            client_data,
-        )
-    }
+fn system_remove_listener(
+    obj_id: u32,
+    addr: &ca::PropAddr,
+    queue: &dispatch::Queue,
+    block: &mut ca::PropListenerBlock,
+) -> i32 {
+    status_of(ca::Obj(obj_id).remove_prop_listener_block(addr, Some(queue), block))
 }
 
 #[must_use]
@@ -305,48 +344,37 @@ fn process_coverage_masks(registered: &HashSet<ListenerKey>) -> HashMap<u32, u8>
     masks
 }
 
-unsafe extern "C" fn property_listener_cb(
-    _obj_id: u32,
+/// Runs on the registration's private serial queue; never blocks, allocates, or panics.
+fn forward_notification(
+    ctx: &ListenerCallbackContext,
     number_addresses: u32,
     addresses: *const ca::PropAddr,
-    client_data: *mut c_void,
-) -> os::Status {
-    if client_data.is_null() || addresses.is_null() || number_addresses == 0 {
-        return os::Status::NO_ERR;
-    }
-    // SAFETY: `client_data` points to `Box<ListenerCallbackContext>` kept alive until every
-    // registered listener has confirmed detachment (or kept permanently disarmed on unregister failure).
-    let ctx = unsafe { &*client_data.cast::<ListenerCallbackContext>() };
-    if ctx.disarmed.load(Ordering::Acquire) {
-        return os::Status::NO_ERR;
+) {
+    if addresses.is_null() || number_addresses == 0 || ctx.disarmed.load(Ordering::Acquire) {
+        return;
     }
     // SAFETY: Core Audio passes `number_addresses` valid `PropAddr` elements.
     let addrs = unsafe { std::slice::from_raw_parts(addresses, number_addresses as usize) };
-
     for a in addrs {
         if let Some(ev) = event_for_selector(a.selector) {
-            // Non-blocking `try_send` so we never stall Core Audio's internal dispatch queue.
             let _ = ctx.tx.try_send(ev);
         }
     }
-    os::Status::NO_ERR
 }
 
 /// RAII guard owning system-wide Core Audio HAL listeners plus dynamically synced
 /// per-device (sample rate / liveness / volume / mute) and per-process (activity / devices) listeners.
 pub struct HalListenerGuard {
-    ctx_ptr: *mut ListenerCallbackContext,
+    registration: ListenerRegistration,
     system_registered: Vec<ca::PropAddr>,
     object_registered: HashSet<ListenerKey>,
     /// Failure counts per `(object, address)`; `u8::MAX` marks permanently unsupported (`'who?'`).
     failed_attempts: HashMap<ListenerKey, u8>,
-    add_fn: AddListenerFn,
-    remove_fn: RemoveListenerFn,
+    /// Unregister failure counts for obsolete entries still attached to the registration.
+    failed_removals: HashMap<ListenerKey, u8>,
+    add_fn: ListenerOpFn,
+    remove_fn: ListenerOpFn,
 }
-
-// SAFETY: `ctx_ptr` is an owned heap `ListenerCallbackContext` (`Send + Sync`) freed only after
-// every registered Core Audio listener has confirmed detachment in `Drop`.
-unsafe impl Send for HalListenerGuard {}
 
 impl std::fmt::Debug for HalListenerGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -365,25 +393,21 @@ impl HalListenerGuard {
 
     fn register_with_ops(
         tx: Sender<HalEvent>,
-        add_fn: AddListenerFn,
-        remove_fn: RemoveListenerFn,
+        add_fn: ListenerOpFn,
+        remove_fn: ListenerOpFn,
     ) -> Result<Self> {
         drain_orphaned_listeners();
-        let ctx_ptr = Box::into_raw(Box::new(ListenerCallbackContext {
-            tx,
-            disarmed: AtomicBool::new(false),
-        }));
+        let mut registration = ListenerRegistration::new(tx);
         let mut system_registered = Vec::with_capacity(MONITORED_SYSTEM_SELECTORS.len());
 
         for &sel in MONITORED_SYSTEM_SELECTORS {
             let addr = sel.global_addr();
-            let status = add_fn(ca::System::OBJ.0, &addr, ctx_ptr.cast());
+            let status = registration.apply(add_fn, ca::System::OBJ.0, &addr);
             if status != 0 {
-                // SAFETY: `ctx_ptr` is exclusively allocated here and still valid.
-                unsafe { (*ctx_ptr).disarmed.store(true, Ordering::Release) };
+                registration.disarm();
                 let mut undetached = Vec::new();
                 for prev in &system_registered {
-                    let rem_status = remove_fn(ca::System::OBJ.0, prev, ctx_ptr.cast());
+                    let rem_status = registration.apply(remove_fn, ca::System::OBJ.0, prev);
                     if !is_listener_detached(rem_status) {
                         warn!(
                             status = rem_status,
@@ -392,12 +416,7 @@ impl HalListenerGuard {
                         undetached.push(ListenerKey::from_obj_addr(ca::System::OBJ.0, prev));
                     }
                 }
-                if undetached.is_empty() {
-                    // SAFETY: Every previously registered listener confirmed detachment.
-                    unsafe { drop(Box::from_raw(ctx_ptr)) };
-                } else {
-                    stash_orphaned_listeners(ctx_ptr, undetached, remove_fn);
-                }
+                stash_orphaned_listeners(registration, undetached, remove_fn);
                 return Err(HalError::from_status(
                     status,
                     "AudioObjectAddPropertyListener",
@@ -411,10 +430,11 @@ impl HalListenerGuard {
             "Registered Core Audio system HAL listeners"
         );
         Ok(Self {
-            ctx_ptr,
+            registration,
             system_registered,
             object_registered: HashSet::new(),
             failed_attempts: HashMap::new(),
+            failed_removals: HashMap::new(),
             add_fn,
             remove_fn,
         })
@@ -465,7 +485,7 @@ impl HalListenerGuard {
                 continue;
             }
             let addr = key.to_prop_addr();
-            let status = (self.add_fn)(key.obj_id, &addr, self.ctx_ptr.cast());
+            let status = self.registration.apply(self.add_fn, key.obj_id, &addr);
             if status == 0 {
                 self.object_registered.insert(key);
                 self.failed_attempts.remove(&key);
@@ -484,10 +504,15 @@ impl HalListenerGuard {
             .filter(|k| !desired.contains(k))
             .collect();
         for key in to_remove {
+            let prev_failures = self.failed_removals.get(&key).copied().unwrap_or(0);
+            if prev_failures >= MAX_LISTENER_REMOVE_RETRIES {
+                continue;
+            }
             let addr = key.to_prop_addr();
-            let status = (self.remove_fn)(key.obj_id, &addr, self.ctx_ptr.cast());
+            let status = self.registration.apply(self.remove_fn, key.obj_id, &addr);
             if is_listener_detached(status) {
                 self.object_registered.remove(&key);
+                self.failed_removals.remove(&key);
             } else {
                 debug!(
                     obj_id = key.obj_id,
@@ -495,10 +520,14 @@ impl HalListenerGuard {
                     status,
                     "AudioObjectRemovePropertyListener failed; keeping tracked for retry"
                 );
+                self.failed_removals
+                    .insert(key, prev_failures.saturating_add(1));
             }
         }
 
         self.failed_attempts.retain(|k, _| desired.contains(k));
+        self.failed_removals
+            .retain(|k, _| !desired.contains(k) && self.object_registered.contains(k));
 
         let now_masks = process_coverage_masks(&self.object_registered);
         let mut added_process_objs = Vec::new();
@@ -515,50 +544,43 @@ impl HalListenerGuard {
 
 impl Drop for HalListenerGuard {
     fn drop(&mut self) {
-        if !self.ctx_ptr.is_null() {
-            // SAFETY: `ctx_ptr` remains valid until confirmed detachment below.
-            unsafe { (*self.ctx_ptr).disarmed.store(true, Ordering::Release) };
-        }
+        self.registration.disarm();
         let mut undetached = Vec::new();
         for key in self.object_registered.drain() {
             let addr = key.to_prop_addr();
-            let status = (self.remove_fn)(key.obj_id, &addr, self.ctx_ptr.cast());
+            let status = self.registration.apply(self.remove_fn, key.obj_id, &addr);
             if !is_listener_detached(status) {
                 warn!(
                     obj_id = key.obj_id,
                     selector = key.selector,
                     status,
-                    "AudioObjectRemovePropertyListener failed on Drop; retaining disarmed context for retry"
+                    "AudioObjectRemovePropertyListenerBlock failed on Drop; retaining disarmed registration for retry"
                 );
                 undetached.push(key);
             }
         }
         for addr in &self.system_registered {
-            let status = (self.remove_fn)(ca::System::OBJ.0, addr, self.ctx_ptr.cast());
+            let status = self
+                .registration
+                .apply(self.remove_fn, ca::System::OBJ.0, addr);
             if !is_listener_detached(status) {
                 warn!(
                     selector = addr.selector.0,
                     status,
-                    "System AudioObjectRemovePropertyListener failed on Drop; retaining disarmed context for retry"
+                    "System AudioObjectRemovePropertyListenerBlock failed on Drop; retaining disarmed registration for retry"
                 );
                 undetached.push(ListenerKey::from_obj_addr(ca::System::OBJ.0, addr));
             }
         }
-        if undetached.is_empty() {
-            if !self.ctx_ptr.is_null() {
-                // SAFETY: Every registered listener confirmed detachment; safe to reclaim context.
-                unsafe { drop(Box::from_raw(self.ctx_ptr)) };
-            }
-        } else {
-            stash_orphaned_listeners(self.ctx_ptr, undetached, self.remove_fn);
-        }
-        self.ctx_ptr = std::ptr::null_mut();
+        self.registration.drain_queue();
+        stash_orphaned_listeners(self.registration.retained(), undetached, self.remove_fn);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use std::sync::Mutex;
 
     #[derive(Debug, Clone, Copy)]
@@ -580,10 +602,21 @@ mod tests {
     }
 
     static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    thread_local! {
+        /// Block references a mock "Core Audio" still holds (registered or mid-notification).
+        static HAL_HELD_BLOCKS: RefCell<Vec<arc::R<ca::PropListenerBlock>>> =
+            const { RefCell::new(Vec::new()) };
+    }
     static OPS_LOG: Mutex<Vec<MockOp>> = Mutex::new(Vec::new());
     static FAIL_RULE: Mutex<Option<MockFailRule>> = Mutex::new(None);
 
-    fn mock_add(obj_id: u32, addr: &ca::PropAddr, _ctx: *mut c_void) -> i32 {
+    fn mock_add(
+        obj_id: u32,
+        addr: &ca::PropAddr,
+        _queue: &dispatch::Queue,
+        _block: &mut ca::PropListenerBlock,
+    ) -> i32 {
         OPS_LOG.lock().unwrap().push(MockOp {
             op: "add",
             obj_id,
@@ -604,7 +637,12 @@ mod tests {
         0
     }
 
-    fn mock_remove(obj_id: u32, addr: &ca::PropAddr, _ctx: *mut c_void) -> i32 {
+    fn mock_remove(
+        obj_id: u32,
+        addr: &ca::PropAddr,
+        _queue: &dispatch::Queue,
+        _block: &mut ca::PropListenerBlock,
+    ) -> i32 {
         OPS_LOG.lock().unwrap().push(MockOp {
             op: "rem",
             obj_id,
@@ -625,10 +663,29 @@ mod tests {
         0
     }
 
+    fn mock_add_holding_block(
+        obj_id: u32,
+        addr: &ca::PropAddr,
+        queue: &dispatch::Queue,
+        block: &mut ca::PropListenerBlock,
+    ) -> i32 {
+        HAL_HELD_BLOCKS.with(|held| held.borrow_mut().push(arc::Retain::retained(block)));
+        mock_add(obj_id, addr, queue, block)
+    }
+
+    fn call_held_blocks(addr: &ca::PropAddr) {
+        HAL_HELD_BLOCKS.with(|held| {
+            for block in held.borrow_mut().iter_mut() {
+                block.call(1, std::ptr::addr_of!(*addr));
+            }
+        });
+    }
+
     fn mock_remove_fail_hw_devices_once(
         obj_id: u32,
         addr: &ca::PropAddr,
-        ctx: *mut c_void,
+        queue: &dispatch::Queue,
+        block: &mut ca::PropListenerBlock,
     ) -> i32 {
         static ONCE: AtomicBool = AtomicBool::new(true);
         if obj_id == ca::System::OBJ.0
@@ -637,7 +694,7 @@ mod tests {
         {
             return u32::from_be_bytes(*b"stop") as i32;
         }
-        mock_remove(obj_id, addr, ctx)
+        mock_remove(obj_id, addr, queue, block)
     }
 
     #[test]
@@ -799,7 +856,9 @@ mod tests {
             .lock()
             .unwrap()
             .iter()
-            .filter(|e| e.op == "add" && e.obj_id == 204 && e.selector == SEL_PROCESS_RUNNING_OUTPUT.0)
+            .filter(|e| {
+                e.op == "add" && e.obj_id == 204 && e.selector == SEL_PROCESS_RUNNING_OUTPUT.0
+            })
             .count();
         assert_eq!(piro_attempts, usize::from(MAX_LISTENER_ADD_RETRIES));
 
@@ -854,13 +913,16 @@ mod tests {
         assert!(is_listener_detached(0));
         assert!(is_listener_detached(K_AUDIO_HARDWARE_BAD_OBJECT_ERROR));
         assert!(!is_listener_detached(not_running));
-        assert!(!is_listener_detached(K_AUDIO_HARDWARE_UNKNOWN_PROPERTY_ERROR));
+        assert!(!is_listener_detached(
+            K_AUDIO_HARDWARE_UNKNOWN_PROPERTY_ERROR
+        ));
 
-        // 1. Drop with 'stop' failure keeps context alive & disarmed, then next sync reclaims it.
+        // 1. Drop with 'stop' failure keeps the registration alive & disarmed, then the next
+        //    registration's orphan drain confirms removal and releases it.
         let (tx, rx) = crossbeam_channel::bounded(8);
         let mut guard = HalListenerGuard::register_with_ops(tx, mock_add, mock_remove).unwrap();
         let _ = guard.sync_watched_objects(vec![100], vec![]);
-        let raw_ctx = guard.ctx_ptr;
+        let mut late_block = guard.registration.block.retained();
 
         *FAIL_RULE.lock().unwrap() = Some(MockFailRule {
             op: "rem",
@@ -872,22 +934,13 @@ mod tests {
         });
         drop(guard);
 
-        // Receiver is still connected (Empty, NOT Disconnected), proving context was NOT freed yet.
-        assert_eq!(
-            rx.try_recv(),
-            Err(crossbeam_channel::TryRecvError::Empty)
-        );
-        // Late callback on the disarmed context is a safe no-op.
+        assert_eq!(rx.try_recv(), Err(crossbeam_channel::TryRecvError::Empty));
         let addr = SEL_DEVICE_IS_ALIVE.global_addr();
-        // SAFETY: `raw_ctx` is owned by `ORPHANED_LISTENERS` until detachment succeeds below.
-        let st = unsafe { property_listener_cb(100, 1, std::ptr::addr_of!(addr), raw_ctx.cast()) };
-        assert_eq!(st, os::Status::NO_ERR);
-        assert_eq!(
-            rx.try_recv(),
-            Err(crossbeam_channel::TryRecvError::Empty)
-        );
+        late_block.call(1, std::ptr::addr_of!(addr));
+        assert_eq!(rx.try_recv(), Err(crossbeam_channel::TryRecvError::Empty));
+        drop(late_block);
+        assert_eq!(rx.try_recv(), Err(crossbeam_channel::TryRecvError::Empty));
 
-        // Recovery registration drains orphaned listeners and frees the old context (disconnecting rx).
         let (tx2, _rx2) = crossbeam_channel::bounded(8);
         let guard2 = HalListenerGuard::register_with_ops(tx2, mock_add, mock_remove).unwrap();
         assert_eq!(
@@ -911,10 +964,7 @@ mod tests {
             HalListenerGuard::register_with_ops(tx3, mock_add, mock_remove_fail_hw_devices_once)
                 .is_err()
         );
-        assert_eq!(
-            rx3.try_recv(),
-            Err(crossbeam_channel::TryRecvError::Empty)
-        );
+        assert_eq!(rx3.try_recv(), Err(crossbeam_channel::TryRecvError::Empty));
 
         let (tx4, _rx4) = crossbeam_channel::bounded(8);
         let guard4 = HalListenerGuard::register_with_ops(tx4, mock_add, mock_remove).unwrap();
@@ -923,5 +973,106 @@ mod tests {
             Err(crossbeam_channel::TryRecvError::Disconnected)
         );
         drop(guard4);
+    }
+
+    #[test]
+    fn context_outlives_detach_while_core_audio_still_holds_the_block() {
+        let _serial = TEST_LOCK.lock().unwrap();
+        *FAIL_RULE.lock().unwrap() = None;
+        drain_orphaned_listeners();
+        HAL_HELD_BLOCKS.with(|held| held.borrow_mut().clear());
+
+        let (tx, rx) = crossbeam_channel::bounded(64);
+        let mut guard =
+            HalListenerGuard::register_with_ops(tx, mock_add_holding_block, mock_remove).unwrap();
+        let _ = guard.sync_watched_objects(vec![100], vec![]);
+        let addr = SEL_DEVICE_IS_ALIVE.global_addr();
+        call_held_blocks(&addr);
+        assert_eq!(rx.try_recv(), Ok(HalEvent::DeviceFormatOrAliveChanged));
+        while rx.try_recv().is_ok() {}
+
+        // Every removal succeeded, but "Core Audio" still holds the block for an in-flight
+        // notification: the context must stay alive, and the late notification is a no-op.
+        drop(guard);
+        assert_eq!(rx.try_recv(), Err(crossbeam_channel::TryRecvError::Empty));
+        call_held_blocks(&addr);
+        assert_eq!(rx.try_recv(), Err(crossbeam_channel::TryRecvError::Empty));
+
+        // Only the final block release frees the context (and its Sender).
+        HAL_HELD_BLOCKS.with(|held| held.borrow_mut().clear());
+        assert_eq!(
+            rx.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn notifications_forward_mapped_events_until_disarmed() {
+        let (tx, rx) = crossbeam_channel::bounded(8);
+        let mut registration = ListenerRegistration::new(tx);
+        let addrs = [
+            ca::PropSelector::HW_DEVICES.global_addr(),
+            ca::PropAddr {
+                selector: ca::PropSelector(u32::from_be_bytes(*b"zzzz")),
+                scope: ca::PropScope::GLOBAL,
+                element: ca::PropElement::MAIN,
+            },
+            SEL_PROCESS_IS_RUNNING.global_addr(),
+        ];
+        registration.block.call(3, addrs.as_ptr());
+        registration.block.call(0, addrs.as_ptr());
+        registration.block.call(1, std::ptr::null());
+        assert_eq!(rx.try_recv(), Ok(HalEvent::DevicesChanged));
+        assert_eq!(rx.try_recv(), Ok(HalEvent::ProcessActivityChanged));
+        assert!(rx.try_recv().is_err());
+        registration.disarm();
+        registration.block.call(3, addrs.as_ptr());
+        assert!(rx.try_recv().is_err());
+        registration.drain_queue();
+    }
+
+    #[test]
+    fn persistent_removal_failure_stops_retrying_but_stays_tracked_for_drop() {
+        let _serial = TEST_LOCK.lock().unwrap();
+        OPS_LOG.lock().unwrap().clear();
+        *FAIL_RULE.lock().unwrap() = None;
+
+        let (tx, _rx) = crossbeam_channel::bounded(8);
+        let mut guard = HalListenerGuard::register_with_ops(tx, mock_add, mock_remove).unwrap();
+        let _ = guard.sync_watched_objects(vec![], vec![300]);
+        *FAIL_RULE.lock().unwrap() = Some(MockFailRule {
+            op: "rem",
+            obj_id: 300,
+            selector: SEL_PROCESS_IS_RUNNING.0,
+            scope: 0,
+            status: -50,
+            remaining: 99,
+        });
+        OPS_LOG.lock().unwrap().clear();
+        for _ in 0..(usize::from(MAX_LISTENER_REMOVE_RETRIES) + 3) {
+            let _ = guard.sync_watched_objects(vec![], vec![]);
+        }
+        let attempts = OPS_LOG
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.op == "rem" && e.obj_id == 300 && e.selector == SEL_PROCESS_IS_RUNNING.0)
+            .count();
+        assert_eq!(attempts, usize::from(MAX_LISTENER_REMOVE_RETRIES));
+        assert!(
+            guard
+                .object_registered
+                .iter()
+                .any(|k| k.obj_id == 300 && k.selector == SEL_PROCESS_IS_RUNNING.0)
+        );
+
+        *FAIL_RULE.lock().unwrap() = None;
+        OPS_LOG.lock().unwrap().clear();
+        drop(guard);
+        assert!(
+            OPS_LOG.lock().unwrap().iter().any(|e| e.op == "rem"
+                && e.obj_id == 300
+                && e.selector == SEL_PROCESS_IS_RUNNING.0)
+        );
     }
 }

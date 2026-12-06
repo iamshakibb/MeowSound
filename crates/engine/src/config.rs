@@ -1,9 +1,12 @@
 //! Persistent configuration, Multi-Device Output Group definitions, and pure tap-eligibility rules.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Maximum Audio Unit slot `instance_id` representable in TOML's signed 64-bit integers.
 const MAX_TOML_SAFE_AU_ID: u64 = i64::MAX as u64;
@@ -46,9 +49,11 @@ use meow_sound_dsp::{
     find_eq_preset, sanitize_balance, sanitize_denoise_strength, sanitize_eq_bands,
     slider_to_linear_gain,
 };
-use meow_sound_hal::{AuComponentId, GROUP_UID_PREFIX, LEGACY_GROUP_UID_PREFIX, MAX_AU_SLOTS};
+use meow_sound_hal::{
+    AuComponentId, LEGACY_GROUP_UID_PREFIX, MAX_AU_SLOTS, fsync, group_uid_for_id,
+};
 use serde::{Deserialize, Serialize};
-use tracing::warn;
+use tracing::{error, warn};
 
 /// Persisted Audio Unit effect slot inside an application's effects chain.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -65,6 +70,10 @@ pub struct AuEffectSlot {
     /// string (TOML requires string table keys).
     #[serde(default)]
     pub params: BTreeMap<String, f32>,
+    /// Set after this slot was in flight during crashes on two consecutive launches; a quarantined
+    /// slot is never instantiated until the user re-enables it.
+    #[serde(default)]
+    pub quarantined: bool,
 }
 
 const MAX_AU_SAVED_PARAMS: usize = 64;
@@ -325,19 +334,35 @@ pub struct OutputGroupConfig {
 impl OutputGroupConfig {
     pub fn sanitize(&mut self) {
         self.id = sanitize_group_id(&self.id);
-        let trimmed = self.name.trim();
-        self.name = if trimmed.is_empty() {
+        let cleaned = clean_display_label(&self.name);
+        let chosen = if cleaned.is_empty() {
             format!("Group {}", self.id)
         } else {
-            trimmed.to_owned()
+            cleaned
         };
+        let capped: String = chosen.chars().take(MAX_GROUP_NAME_CHARS).collect();
+        capped.trim().clone_into(&mut self.name);
         let mut seen = HashSet::new();
         self.member_uids
             .retain(|u| !u.trim().is_empty() && seen.insert(u.clone()));
+        self.member_uids.truncate(MAX_GROUP_MEMBERS);
     }
 }
 
 const MAX_GROUP_ID_LEN: usize = 36;
+const MAX_GROUP_NAME_CHARS: usize = 64;
+const MAX_GROUP_MEMBERS: usize = 32;
+/// Maximum number of user-defined Multi-Device Output Groups persisted in `config.toml`.
+pub const MAX_OUTPUT_GROUPS: usize = 32;
+/// Maximum number of user-saved custom EQ presets persisted in `config.toml`.
+pub const MAX_CUSTOM_EQ_PRESETS: usize = 256;
+/// Maximum number of hidden device UIDs persisted in `config.toml`.
+pub const MAX_HIDDEN_DEVICE_UIDS: usize = 256;
+const MAX_KNOWN_DEVICE_NAMES: usize = 256;
+/// Larger files are treated as corrupt instead of being read into memory.
+const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+/// Schema version written by this build; files with a newer version are backed up before overwrite.
+const CURRENT_CONFIG_VERSION: u32 = 1;
 
 /// Sanitizes an arbitrary string into a safe ASCII slug fragment (`<= 36` chars),
 /// falling back to `fallback` if empty.
@@ -476,7 +501,9 @@ impl AppRule {
 
     #[must_use]
     pub fn has_active_au_effects(&self) -> bool {
-        self.au_effects.iter().any(|slot| slot.enabled)
+        self.au_effects
+            .iter()
+            .any(|slot| slot.enabled && !slot.quarantined)
     }
 
     #[must_use]
@@ -891,9 +918,21 @@ impl DeviceSoftwareVolume {
     }
 }
 
+/// Result of [`MeowSoundConfig::load_owned`].
+#[derive(Debug, Clone, PartialEq)]
+#[must_use]
+pub struct OwnedConfigLoad {
+    pub config: MeowSoundConfig,
+    /// False when the on-disk file needed a backup that could not be published.
+    pub preserved: bool,
+}
+
 /// Top-level persisted MeowSound configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MeowSoundConfig {
+    /// Schema version of the file this config was written as (`0` = written before versioning).
+    #[serde(default)]
+    pub config_version: u32,
     #[serde(default = "default_true")]
     pub keep_volume_during_calls: bool,
     /// When false (default), users can directly adjust output volume/EQ/route on voice/video
@@ -961,6 +1000,7 @@ pub struct MeowSoundConfig {
 impl Default for MeowSoundConfig {
     fn default() -> Self {
         Self {
+            config_version: CURRENT_CONFIG_VERSION,
             keep_volume_during_calls: true,
             auto_bypass_calls: false,
             global_hotkeys_enabled: true,
@@ -995,233 +1035,230 @@ impl MeowSoundConfig {
         }
     }
 
+    /// Loads the config without touching the filesystem beyond reading it, falling back to
+    /// defaults when the file is missing or unusable. Safe for read-only callers such as the CLI.
     #[must_use]
     pub fn load_from(path: &Path) -> Self {
-        let effective_path = if path.exists() {
-            path.to_path_buf()
-        } else if path == Self::default_path() {
-            let legacy_candidates = [
-                ProjectDirs::from("dev", "soundmix", "app")
-                    .map(|d| d.config_dir().join("config.toml")),
-                ProjectDirs::from("dev", "soundmix", "SoundMix")
-                    .map(|d| d.config_dir().join("config.toml")),
-            ];
-            match legacy_candidates
-                .into_iter()
-                .flatten()
-                .find(|candidate| candidate.exists())
-            {
-                Some(found) => found,
-                None => return Self::default(),
+        Self::load(path, false).0
+    }
+
+    /// Engine-only load performed while holding config ownership: before falling back to defaults
+    /// it copies unusable bytes to a unique `.corrupt-<ts>` file, and keeps a content-addressed
+    /// backup of configs written by a newer version. The live file is never moved.
+    ///
+    /// [`OwnedConfigLoad::preserved`] is false when a needed backup could not be published; the
+    /// caller must then never overwrite the live file.
+    pub fn load_owned(path: &Path) -> OwnedConfigLoad {
+        let (config, preserved) = Self::load(path, true);
+        OwnedConfigLoad { config, preserved }
+    }
+
+    fn load(path: &Path, owned: bool) -> (Self, bool) {
+        let (effective_path, bytes) = match read_effective_config(path) {
+            RawConfig::Missing => return (Self::default(), true),
+            RawConfig::Unusable {
+                path: effective_path,
+                bytes,
+                reason,
+            } => {
+                if owned {
+                    let preserved =
+                        backup_unusable_config(&effective_path, bytes.as_deref(), &reason);
+                    return (Self::default(), preserved);
+                }
+                warn!(path = %effective_path.display(), error = %reason, "Config unreadable; using defaults");
+                return (Self::default(), true);
             }
-        } else {
-            return Self::default();
+            RawConfig::Text { path, raw } => (path, raw),
         };
-        let Ok(raw) = fs::read_to_string(&effective_path) else {
-            return Self::default();
-        };
-        match toml::from_str::<Self>(&raw) {
-            Ok(mut cfg) => {
-                for rule in cfg.apps.values_mut() {
-                    if let Some(ref uid) = rule.output_uid
-                        && let Some(suffix) = uid.strip_prefix(LEGACY_GROUP_UID_PREFIX)
-                    {
-                        rule.output_uid = Some(format!("{GROUP_UID_PREFIX}{suffix}"));
-                    }
-                    rule.sanitize();
-                }
-                // Migrate any legacy `dev.soundmix.group.*` keys in device EQ, software volume, and priority lists.
-                let migrated_eq: BTreeMap<String, DeviceEqConfig> =
-                    std::mem::take(&mut cfg.device_eq)
-                        .into_iter()
-                        .map(|(k, v)| {
-                            let key = k
-                                .strip_prefix(LEGACY_GROUP_UID_PREFIX)
-                                .map_or(k.clone(), |s| format!("{GROUP_UID_PREFIX}{s}"));
-                            (key, v)
-                        })
-                        .collect();
-                cfg.device_eq = migrated_eq;
-                let migrated_sw: BTreeMap<String, DeviceSoftwareVolume> =
-                    std::mem::take(&mut cfg.device_software_volume)
-                        .into_iter()
-                        .map(|(k, v)| {
-                            let key = k
-                                .strip_prefix(LEGACY_GROUP_UID_PREFIX)
-                                .map_or(k.clone(), |s| format!("{GROUP_UID_PREFIX}{s}"));
-                            (key, v)
-                        })
-                        .collect();
-                cfg.device_software_volume = migrated_sw;
-                for uid in &mut cfg.device_priority.output_priority_uids {
-                    if let Some(suffix) = uid.strip_prefix(LEGACY_GROUP_UID_PREFIX) {
-                        *uid = format!("{GROUP_UID_PREFIX}{suffix}");
-                    }
-                }
-                let mut seen_group_ids = HashSet::new();
-                for group in &mut cfg.output_groups {
-                    group.sanitize();
-                }
-                cfg.output_groups
-                    .retain(|g| seen_group_ids.insert(g.id.clone()));
-                let raw_presets = std::mem::take(&mut cfg.custom_eq_presets);
-                let mut entries: Vec<(String, bool, CustomEqPreset)> =
-                    Vec::with_capacity(raw_presets.len());
-                let mut reserved_ids: HashSet<String> = HashSet::new();
-                // Pass 1: sanitize and reserve already-valid, unique custom IDs so existing
-                // non-colliding IDs (e.g. `podcast-2`) are never needlessly renamed.
-                for mut preset in raw_presets {
-                    let original_id = preset.id.clone();
-                    let name_was_blank = preset.name.trim().is_empty();
-                    preset.sanitize();
-                    let valid_as_is = find_eq_preset(&preset.id).is_none()
-                        && reserved_ids.insert(preset.id.clone());
-                    if name_was_blank {
-                        preset.name.clear();
-                    }
-                    entries.push((original_id, !valid_as_is, preset));
-                }
-                // Pass 2: allocate unique replacement IDs for any colliding/duplicate entries.
-                let mut all_used: Vec<CustomEqPreset> = entries
-                    .iter()
-                    .filter(|(_, needs_realloc, _)| !*needs_realloc)
-                    .map(|(_, _, p)| p.clone())
-                    .collect();
-                let mut loaded_origins: Vec<(String, String, [f32; EQ_BAND_COUNT])> =
-                    Vec::with_capacity(entries.len());
-                for (original_id, needs_realloc, mut preset) in entries {
-                    if needs_realloc {
-                        let new_id = allocate_unique_preset_id(&all_used, &preset.id);
-                        warn!(
-                            old_id = %original_id,
-                            new_id = %new_id,
-                            "Re-allocated colliding custom EQ preset ID on load"
-                        );
-                        preset.id = new_id;
-                        all_used.push(preset.clone());
-                    }
-                    // Ensure fallback name is capped to MAX_PRESET_NAME_CHARS after final ID.
-                    preset.sanitize();
-                    loaded_origins.push((original_id, preset.id.clone(), preset.gains_db));
-                    cfg.custom_eq_presets.push(preset);
-                }
-                // Reconcile app `eq_preset` markers against both built-ins and custom presets
-                // using stored bands so built-in curves and remapped custom curves never collide.
-                for rule in cfg.apps.values_mut() {
-                    let Some(ref pid) = rule.eq_preset else {
-                        continue;
-                    };
-                    let bands_match = |bands: &[f32; EQ_BAND_COUNT]| {
-                        bands
-                            .iter()
-                            .zip(rule.eq_bands_db.iter())
-                            .all(|(a, b)| (a - b).abs() <= 0.05)
-                    };
-                    let mut candidates: Vec<String> = Vec::new();
-                    if let Some(builtin) = find_eq_preset(pid)
-                        && bands_match(&builtin.gains_db)
-                    {
-                        candidates.push(builtin.id.to_owned());
-                    }
-                    for (orig_id, final_id, gains) in &loaded_origins {
-                        if (orig_id == pid || final_id == pid)
-                            && bands_match(gains)
-                            && !candidates.contains(final_id)
-                        {
-                            candidates.push(final_id.clone());
-                        }
-                    }
-                    rule.eq_preset = if candidates.len() == 1 {
-                        Some(candidates.remove(0))
-                    } else {
-                        None
-                    };
-                }
-                let mut seen_hidden = HashSet::new();
-                cfg.hidden_device_uids
-                    .retain(|u| !u.trim().is_empty() && seen_hidden.insert(u.clone()));
-                let mut seen_pinned = HashSet::new();
-                for pinned in &mut cfg.pinned_apps {
-                    pinned.sanitize();
-                }
-                cfg.pinned_apps.retain(|p| {
-                    !is_unpinnable_app_key(&p.app_key)
-                        && seen_pinned.insert(canonical_app_key(&p.app_key))
-                });
-                cfg.pinned_apps.truncate(MAX_PINNED_APPS);
-                for dev_eq in cfg.device_eq.values_mut() {
-                    dev_eq.sanitize();
-                    let Some(ref pid) = dev_eq.preset else {
-                        continue;
-                    };
-                    let bands_match = |bands: &[f32; EQ_BAND_COUNT]| {
-                        bands
-                            .iter()
-                            .zip(dev_eq.bands_db.iter())
-                            .all(|(a, b)| (a - b).abs() <= 0.05)
-                    };
-                    let mut candidates: Vec<String> = Vec::new();
-                    if let Some(builtin) = find_eq_preset(pid)
-                        && bands_match(&builtin.gains_db)
-                    {
-                        candidates.push(builtin.id.to_owned());
-                    }
-                    for (orig_id, final_id, gains) in &loaded_origins {
-                        if (orig_id == pid || final_id == pid)
-                            && bands_match(gains)
-                            && !candidates.contains(final_id)
-                        {
-                            candidates.push(final_id.clone());
-                        }
-                    }
-                    dev_eq.preset = if candidates.len() == 1 {
-                        Some(candidates.remove(0))
-                    } else {
-                        None
-                    };
-                }
-                cfg.device_eq.retain(|uid, _| !uid.trim().is_empty());
-                for sw in cfg.device_software_volume.values_mut() {
-                    sw.sanitize();
-                }
-                cfg.device_software_volume
-                    .retain(|uid, _| !uid.trim().is_empty());
-                cfg.device_priority.sanitize();
-                cfg.known_device_names.retain(|uid, name| {
-                    *name = clean_display_label(name);
-                    !uid.trim().is_empty() && !name.is_empty()
-                });
-                if let Some(ref pref_id) = cfg.preferred_default_output_group_id
-                    && !cfg.output_groups.iter().any(|g| &g.id == pref_id)
-                {
-                    cfg.preferred_default_output_group_id = None;
-                }
-                sanitize_hotkeys(
-                    &mut cfg.popover_hotkey,
-                    &mut cfg.mute_hotkey,
-                    &mut cfg.mic_mute_hotkey,
-                    &mut cfg.volume_up_hotkey,
-                    &mut cfg.volume_down_hotkey,
-                );
-                cfg
+        match toml::from_str::<Self>(&bytes) {
+            Ok(cfg) => {
+                let preserved = !owned
+                    || cfg.config_version <= CURRENT_CONFIG_VERSION
+                    || backup_newer_config(&effective_path, cfg.config_version, bytes.as_bytes());
+                (Self::finish_load(cfg), preserved)
             }
             Err(err) => {
-                warn!(path = %effective_path.display(), error = %err, "Failed to parse config; using defaults");
-                Self::default()
+                if owned {
+                    let preserved = backup_unusable_config(
+                        &effective_path,
+                        Some(bytes.as_bytes()),
+                        &err.to_string(),
+                    );
+                    return (Self::default(), preserved);
+                }
+                warn!(path = %effective_path.display(), error = %err, "Config unparsable; using defaults");
+                (Self::default(), true)
             }
         }
     }
 
-    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+    fn finish_load(mut cfg: Self) -> Self {
+        cfg.config_version = CURRENT_CONFIG_VERSION;
+        for rule in cfg.apps.values_mut() {
+            if let Some(uid) = rule.output_uid.as_mut() {
+                migrate_legacy_group_uid(uid);
+            }
+            rule.sanitize();
         }
-        let body = toml::to_string_pretty(self)
+        migrate_legacy_group_keys(&mut cfg.device_eq);
+        migrate_legacy_group_keys(&mut cfg.device_software_volume);
+        migrate_legacy_group_keys(&mut cfg.known_device_names);
+        for uid in cfg
+            .device_priority
+            .output_priority_uids
+            .iter_mut()
+            .chain(cfg.device_priority.input_priority_uids.iter_mut())
+            .chain(cfg.hidden_device_uids.iter_mut())
+        {
+            migrate_legacy_group_uid(uid);
+        }
+        let mut seen_group_ids = HashSet::new();
+        for group in &mut cfg.output_groups {
+            group.sanitize();
+        }
+        cfg.output_groups
+            .retain(|g| seen_group_ids.insert(g.id.clone()));
+        cfg.output_groups.truncate(MAX_OUTPUT_GROUPS);
+        let mut raw_presets = std::mem::take(&mut cfg.custom_eq_presets);
+        raw_presets.truncate(MAX_CUSTOM_EQ_PRESETS);
+        let mut entries: Vec<(String, bool, CustomEqPreset)> =
+            Vec::with_capacity(raw_presets.len());
+        let mut reserved_ids: HashSet<String> = HashSet::new();
+        // Pass 1: sanitize and reserve already-valid, unique custom IDs so existing
+        // non-colliding IDs (e.g. `podcast-2`) are never needlessly renamed.
+        for mut preset in raw_presets {
+            let original_id = preset.id.clone();
+            let name_was_blank = preset.name.trim().is_empty();
+            preset.sanitize();
+            let valid_as_is =
+                find_eq_preset(&preset.id).is_none() && reserved_ids.insert(preset.id.clone());
+            if name_was_blank {
+                preset.name.clear();
+            }
+            entries.push((original_id, !valid_as_is, preset));
+        }
+        // Pass 2: allocate unique replacement IDs for any colliding/duplicate entries.
+        let mut all_used: Vec<CustomEqPreset> = entries
+            .iter()
+            .filter(|(_, needs_realloc, _)| !*needs_realloc)
+            .map(|(_, _, p)| p.clone())
+            .collect();
+        let mut loaded_origins: Vec<(String, String, [f32; EQ_BAND_COUNT])> =
+            Vec::with_capacity(entries.len());
+        for (original_id, needs_realloc, mut preset) in entries {
+            if needs_realloc {
+                let new_id = allocate_unique_preset_id(&all_used, &preset.id);
+                warn!(
+                    old_id = %original_id,
+                    new_id = %new_id,
+                    "Re-allocated colliding custom EQ preset ID on load"
+                );
+                preset.id = new_id;
+                all_used.push(preset.clone());
+            }
+            // Ensure fallback name is capped to MAX_PRESET_NAME_CHARS after final ID.
+            preset.sanitize();
+            loaded_origins.push((original_id, preset.id.clone(), preset.gains_db));
+            cfg.custom_eq_presets.push(preset);
+        }
+        // Reconcile app `eq_preset` markers against both built-ins and custom presets
+        // using stored bands so built-in curves and remapped custom curves never collide.
+        for rule in cfg.apps.values_mut() {
+            reconcile_preset_marker(&mut rule.eq_preset, &rule.eq_bands_db, &loaded_origins);
+        }
+        let mut seen_hidden = HashSet::new();
+        cfg.hidden_device_uids
+            .retain(|u| !u.trim().is_empty() && seen_hidden.insert(u.clone()));
+        cfg.hidden_device_uids.truncate(MAX_HIDDEN_DEVICE_UIDS);
+        let mut seen_pinned = HashSet::new();
+        for pinned in &mut cfg.pinned_apps {
+            pinned.sanitize();
+        }
+        cfg.pinned_apps.retain(|p| {
+            !is_unpinnable_app_key(&p.app_key) && seen_pinned.insert(canonical_app_key(&p.app_key))
+        });
+        cfg.pinned_apps.truncate(MAX_PINNED_APPS);
+        for dev_eq in cfg.device_eq.values_mut() {
+            dev_eq.sanitize();
+            reconcile_preset_marker(&mut dev_eq.preset, &dev_eq.bands_db, &loaded_origins);
+        }
+        cfg.device_eq.retain(|uid, _| !uid.trim().is_empty());
+        for sw in cfg.device_software_volume.values_mut() {
+            sw.sanitize();
+        }
+        cfg.device_software_volume
+            .retain(|uid, _| !uid.trim().is_empty());
+        cfg.device_priority.sanitize();
+        cfg.known_device_names.retain(|uid, name| {
+            *name = clean_display_label(name);
+            !uid.trim().is_empty() && !name.is_empty()
+        });
+        cap_known_device_names(&mut cfg.known_device_names, &cfg.device_priority);
+        if let Some(ref pref_id) = cfg.preferred_default_output_group_id
+            && !cfg.output_groups.iter().any(|g| &g.id == pref_id)
+        {
+            cfg.preferred_default_output_group_id = None;
+        }
+        sanitize_hotkeys(
+            &mut cfg.popover_hotkey,
+            &mut cfg.mute_hotkey,
+            &mut cfg.mic_mute_hotkey,
+            &mut cfg.volume_up_hotkey,
+            &mut cfg.volume_down_hotkey,
+        );
+        cfg
+    }
+
+    /// Atomically writes the config with owner-only (`0600`) permissions.
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        let parent = parent_dir(path);
+        fs::create_dir_all(parent)?;
+        let mut persisted = self.clone();
+        persisted.prepare_for_save();
+        let body = toml::to_string_pretty(&persisted)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let tmp = path.with_extension("toml.tmp");
-        fs::write(&tmp, body)?;
-        fs::rename(tmp, path)?;
+        if body.len() as u64 > MAX_CONFIG_BYTES {
+            error!(
+                path = %path.display(),
+                bytes = body.len(),
+                limit = MAX_CONFIG_BYTES,
+                "Refusing to save config larger than the load limit; keeping the previous file"
+            );
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("config exceeds {MAX_CONFIG_BYTES} bytes"),
+            ));
+        }
+        let tmp = unique_tmp_sibling(path, "tmp");
+        let written = write_new_file(&tmp, |file| file.write_all(body.as_bytes()))
+            .and_then(|()| fs::rename(&tmp, path));
+        if let Err(err) = written {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        let _ = fsync_dir(parent);
         Ok(())
+    }
+
+    /// Bounds persisted collections and drops app rules that are indistinguishable from defaults.
+    fn prepare_for_save(&mut self) {
+        self.config_version = CURRENT_CONFIG_VERSION;
+        let default_rule = AppRule::default();
+        let match_class = |key: &str| (key.starts_with("exec:"), canonical_app_key(key));
+        let mut class_sizes: HashMap<(bool, String), usize> = HashMap::new();
+        for key in self.apps.keys() {
+            *class_sizes.entry(match_class(key)).or_default() += 1;
+        }
+        self.apps
+            .retain(|key, rule| *rule != default_rule || class_sizes[&match_class(key)] > 1);
+        self.custom_eq_presets.truncate(MAX_CUSTOM_EQ_PRESETS);
+        self.output_groups.truncate(MAX_OUTPUT_GROUPS);
+        for group in &mut self.output_groups {
+            group.member_uids.truncate(MAX_GROUP_MEMBERS);
+        }
+        self.hidden_device_uids.truncate(MAX_HIDDEN_DEVICE_UIDS);
+        cap_known_device_names(&mut self.known_device_names, &self.device_priority);
     }
 
     /// Resolves the canonical stored key in `self.apps` matching `app_key` (preferring exact match,
@@ -1319,6 +1356,353 @@ impl MeowSoundConfig {
 }
 
 /// Ensures all five global shortcut slots are valid and pairwise distinct.
+fn migrate_legacy_group_uid(uid: &mut String) {
+    if let Some(suffix) = uid.strip_prefix(LEGACY_GROUP_UID_PREFIX) {
+        *uid = group_uid_for_id(suffix);
+    }
+}
+
+/// Renames legacy group keys; an entry already stored under the current key always wins.
+fn migrate_legacy_group_keys<V>(map: &mut BTreeMap<String, V>) {
+    let (legacy, mut current): (BTreeMap<String, V>, BTreeMap<String, V>) = std::mem::take(map)
+        .into_iter()
+        .partition(|(key, _)| key.starts_with(LEGACY_GROUP_UID_PREFIX));
+    for (mut key, value) in legacy {
+        migrate_legacy_group_uid(&mut key);
+        current.entry(key).or_insert(value);
+    }
+    *map = current;
+}
+
+/// Keeps an EQ preset marker only when exactly one built-in or loaded custom preset with that ID
+/// still matches the stored bands, so built-in curves and remapped custom curves never collide.
+fn reconcile_preset_marker(
+    marker: &mut Option<String>,
+    bands: &[f32; EQ_BAND_COUNT],
+    loaded_origins: &[(String, String, [f32; EQ_BAND_COUNT])],
+) {
+    let Some(pid) = marker.as_deref() else {
+        return;
+    };
+    let bands_match = |gains: &[f32; EQ_BAND_COUNT]| {
+        gains
+            .iter()
+            .zip(bands.iter())
+            .all(|(a, b)| (a - b).abs() <= 0.05)
+    };
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(builtin) = find_eq_preset(pid)
+        && bands_match(&builtin.gains_db)
+    {
+        candidates.push(builtin.id.to_owned());
+    }
+    for (orig_id, final_id, gains) in loaded_origins {
+        if (orig_id == pid || final_id == pid)
+            && bands_match(gains)
+            && !candidates.contains(final_id)
+        {
+            candidates.push(final_id.clone());
+        }
+    }
+    *marker = if candidates.len() == 1 {
+        candidates.pop()
+    } else {
+        None
+    };
+}
+
+/// Caps cached device names, always keeping names for devices still in a priority list.
+fn cap_known_device_names(names: &mut BTreeMap<String, String>, priority: &DevicePriorityConfig) {
+    if names.len() <= MAX_KNOWN_DEVICE_NAMES {
+        return;
+    }
+    let tracked: HashSet<&str> = priority
+        .output_priority_uids
+        .iter()
+        .chain(priority.input_priority_uids.iter())
+        .map(String::as_str)
+        .collect();
+    let mut untracked_budget = MAX_KNOWN_DEVICE_NAMES.saturating_sub(
+        names
+            .keys()
+            .filter(|k| tracked.contains(k.as_str()))
+            .count(),
+    );
+    names.retain(|uid, _| {
+        if tracked.contains(uid.as_str()) {
+            return true;
+        }
+        if untracked_budget == 0 {
+            return false;
+        }
+        untracked_budget -= 1;
+        true
+    });
+}
+
+enum RawConfig {
+    Missing,
+    /// `bytes` holds exactly what was read when the failure happened after reading.
+    Unusable {
+        path: PathBuf,
+        bytes: Option<Vec<u8>>,
+        reason: String,
+    },
+    Text {
+        path: PathBuf,
+        raw: String,
+    },
+}
+
+/// Resolves the config file to read (falling back to legacy locations for the default path) and
+/// reads it without modifying anything on disk.
+fn read_effective_config(path: &Path) -> RawConfig {
+    let effective_path = if path.exists() {
+        path.to_path_buf()
+    } else if path == MeowSoundConfig::default_path() {
+        let legacy_candidates = [
+            ProjectDirs::from("dev", "soundmix", "app").map(|d| d.config_dir().join("config.toml")),
+            ProjectDirs::from("dev", "soundmix", "SoundMix")
+                .map(|d| d.config_dir().join("config.toml")),
+        ];
+        match legacy_candidates
+            .into_iter()
+            .flatten()
+            .find(|candidate| candidate.exists())
+        {
+            Some(found) => found,
+            None => return RawConfig::Missing,
+        }
+    } else {
+        return RawConfig::Missing;
+    };
+    match read_config_capped(&effective_path) {
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(raw) => RawConfig::Text {
+                path: effective_path,
+                raw,
+            },
+            Err(err) => RawConfig::Unusable {
+                path: effective_path,
+                reason: err.utf8_error().to_string(),
+                bytes: Some(err.into_bytes()),
+            },
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => RawConfig::Missing,
+        Err(err) => RawConfig::Unusable {
+            path: effective_path,
+            bytes: None,
+            reason: err.to_string(),
+        },
+    }
+}
+
+/// Reads the config file, rejecting files larger than [`MAX_CONFIG_BYTES`].
+fn read_config_capped(path: &Path) -> std::io::Result<Vec<u8>> {
+    let too_large = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("config exceeds {MAX_CONFIG_BYTES} bytes"),
+        )
+    };
+    let file = fs::File::open(path)?;
+    if file.metadata()?.len() > MAX_CONFIG_BYTES {
+        return Err(too_large());
+    }
+    let mut raw = Vec::new();
+    file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(too_large());
+    }
+    Ok(raw)
+}
+
+fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map_or_else(|| "config.toml".into(), std::ffi::OsStr::to_os_string);
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// Unique hidden sibling `.<name>.<tag>-<pid>-<n>` for staging a file before publishing it.
+fn unique_tmp_sibling(target: &Path, tag: &str) -> PathBuf {
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let file_name = target
+        .file_name()
+        .map_or_else(|| "config.toml".into(), |n| n.to_string_lossy());
+    parent_dir(target).join(format!(
+        ".{file_name}.{tag}-{}-{}",
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+fn fsync_dir(dir: &Path) -> std::io::Result<()> {
+    fsync(&fs::File::open(dir)?)
+}
+
+/// Creates `path` exclusively with owner-only permissions and fills it via `write_body`, removing the
+/// partial file on failure.
+fn write_new_file(
+    path: &Path,
+    write_body: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    let filled = write_body(&mut file).and_then(|()| fsync(&file));
+    if filled.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    filled
+}
+
+enum BackupSource<'a> {
+    Bytes(&'a [u8]),
+    CopyOf(&'a Path),
+}
+
+/// Publishes a complete, synced backup at `target` in one step: stages it in a unique temporary
+/// sibling, hard-links that into place (never replacing an existing file, which fails with
+/// `AlreadyExists`), and syncs the directory. A crash can leave only a stray temporary file.
+fn publish_backup(target: &Path, source: &BackupSource<'_>) -> std::io::Result<()> {
+    let tmp = unique_tmp_sibling(target, "backup-tmp");
+    write_new_file(&tmp, |file| match source {
+        BackupSource::Bytes(bytes) => file.write_all(bytes),
+        BackupSource::CopyOf(path) => std::io::copy(&mut fs::File::open(path)?, file).map(|_| ()),
+    })?;
+    let linked = fs::hard_link(&tmp, target);
+    let _ = fs::remove_file(&tmp);
+    linked?;
+    fsync_dir(parent_dir(target))
+}
+
+/// Publishes `source` at the first unused sibling name `suffix(0)`, `suffix(1)`, ... (1000 tries).
+/// With `reuse_if_matches`, an existing candidate holding exactly those bytes counts as the backup
+/// and yields `Ok(None)`.
+fn publish_unique_backup(
+    path: &Path,
+    source: &BackupSource<'_>,
+    reuse_if_matches: Option<&[u8]>,
+    suffix: impl Fn(u32) -> String,
+) -> std::io::Result<Option<PathBuf>> {
+    for n in 0..1000u32 {
+        let backup = sibling_with_suffix(path, &suffix(n));
+        if reuse_if_matches.is_some_and(|bytes| file_has_content(&backup, bytes)) {
+            return Ok(None);
+        }
+        match publish_backup(&backup, source) {
+            Ok(()) => return Ok(Some(backup)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "no unused backup name",
+    ))
+}
+
+/// True when `path` holds exactly `bytes`.
+fn file_has_content(path: &Path, bytes: &[u8]) -> bool {
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut existing = Vec::with_capacity(bytes.len());
+    file.take(bytes.len() as u64 + 1)
+        .read_to_end(&mut existing)
+        .is_ok_and(|_| existing == bytes)
+}
+
+/// Copies an unreadable or unparsable config to a unique `<name>.corrupt-<unix-ts>` file so the
+/// next save of defaults can never destroy the user's original rules. Writes exactly `bytes` when
+/// the failure happened after reading; otherwise copies the file. The live file is never moved.
+/// Returns false when no complete backup could be published.
+fn backup_unusable_config(path: &Path, bytes: Option<&[u8]>, reason: &str) -> bool {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let source = bytes.map_or(BackupSource::CopyOf(path), BackupSource::Bytes);
+    let published = publish_unique_backup(path, &source, None, |n| {
+        if n == 0 {
+            format!(".corrupt-{ts}")
+        } else {
+            format!(".corrupt-{ts}-{n}")
+        }
+    });
+    match published {
+        Ok(None) => true,
+        Ok(Some(backup)) => {
+            error!(
+                path = %path.display(),
+                backup = %backup.display(),
+                error = %reason,
+                "Config unreadable; copied it aside and using defaults"
+            );
+            true
+        }
+        Err(err) => {
+            error!(
+                path = %path.display(),
+                error = %reason,
+                backup_error = %err,
+                "Config unreadable and could not be backed up; using defaults without saving"
+            );
+            false
+        }
+    }
+}
+
+/// Stable 64-bit FNV-1a digest naming content-addressed backups.
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &b| {
+        (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// Keeps a copy of each distinct config written by a newer build before this build rewrites it.
+/// An existing backup counts only when its content matches exactly; otherwise (e.g. a partial
+/// file from an older build) the copy goes to a fresh name. Returns false when no verified backup
+/// exists.
+fn backup_newer_config(path: &Path, version: u32, bytes: &[u8]) -> bool {
+    let stem = format!(".v{version}-{:016x}", fnv1a64(bytes));
+    let published = publish_unique_backup(path, &BackupSource::Bytes(bytes), Some(bytes), |n| {
+        if n == 0 {
+            format!("{stem}.bak")
+        } else {
+            format!("{stem}-{n}.bak")
+        }
+    });
+    match published {
+        Ok(None) => true,
+        Ok(Some(backup)) => {
+            warn!(
+                version,
+                backup = %backup.display(),
+                "Config was written by a newer MeowSound; kept a backup before rewriting"
+            );
+            true
+        }
+        Err(err) => {
+            error!(
+                version,
+                error = %err,
+                "Config was written by a newer MeowSound and could not be backed up; not saving changes"
+            );
+            false
+        }
+    }
+}
+
 fn sanitize_hotkeys(
     popover: &mut HotkeyBinding,
     mute: &mut HotkeyBinding,
@@ -1490,6 +1874,7 @@ pub fn should_tap_app(input: TapDecisionInput<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use meow_sound_hal::GROUP_UID_PREFIX;
 
     #[test]
     fn au_slot_ids_never_reuse_deleted_id_and_stay_toml_serializable() {
@@ -1506,6 +1891,7 @@ mod tests {
             name: "AULowpass".into(),
             enabled: true,
             params: BTreeMap::new(),
+            quarantined: false,
         });
         rule.au_effects.clear();
         let id2 = rule.next_au_instance_id();
@@ -1523,6 +1909,7 @@ mod tests {
             name: "AULowpass".into(),
             enabled: true,
             params: BTreeMap::new(),
+            quarantined: false,
         });
         edge_rule.sanitize();
         let extra_id = edge_rule.next_au_instance_id();
@@ -1534,6 +1921,7 @@ mod tests {
             name: "AULowpass 2".into(),
             enabled: true,
             params: BTreeMap::new(),
+            quarantined: false,
         });
         cfg.apps.insert("com.example.edge".into(), edge_rule);
         let serialized = toml::to_string_pretty(&cfg).expect("TOML serialization must succeed");
@@ -1669,6 +2057,7 @@ mod tests {
                 name: "AULowpass".into(),
                 enabled: true,
                 params: BTreeMap::new(),
+                quarantined: false,
             }],
             ..Default::default()
         };
@@ -2105,6 +2494,7 @@ ignored = false
                     name: "AULowpass".into(),
                     enabled: true,
                     params: BTreeMap::from([("0".into(), 1200.0)]),
+                    quarantined: false,
                 }],
             },
         );
@@ -2419,5 +2809,465 @@ shift = false
             ),
             Some("airpods".to_owned())
         );
+    }
+
+    fn scratch_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir =
+            std::env::temp_dir().join(format!("meowsound-{label}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn corrupt_backups(dir: &Path) -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("config.toml.corrupt-"))
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn malformed_or_truncated_config_is_backed_up_before_defaults_can_overwrite_it() {
+        for (label, body) in [
+            (
+                "malformed",
+                "keep_volume_during_calls = = true\n".to_owned(),
+            ),
+            (
+                "truncated",
+                "[apps.\"com.spotify.client\"]\nvolume = 0.4\n[apps.\"com.apple.Music\"]\nvolu"
+                    .to_owned(),
+            ),
+        ] {
+            let dir = scratch_dir(label);
+            let path = dir.join("config.toml");
+            fs::write(&path, &body).unwrap();
+
+            assert_eq!(
+                MeowSoundConfig::load_from(&path),
+                MeowSoundConfig::default()
+            );
+            assert!(corrupt_backups(&dir).is_empty(), "{label}: load_from wrote");
+            assert_eq!(fs::read_to_string(&path).unwrap(), body);
+
+            assert_eq!(
+                MeowSoundConfig::load_owned(&path).config,
+                MeowSoundConfig::default()
+            );
+            let backups = corrupt_backups(&dir);
+            assert_eq!(backups.len(), 1, "{label}: expected one backup");
+            assert_eq!(fs::read_to_string(&backups[0]).unwrap(), body);
+            assert_eq!(fs::read_to_string(&path).unwrap(), body, "live file kept");
+
+            MeowSoundConfig::default().save_to(&path).unwrap();
+            assert_eq!(fs::read_to_string(&backups[0]).unwrap(), body);
+            assert_eq!(
+                MeowSoundConfig::load_from(&path),
+                MeowSoundConfig::default()
+            );
+            assert_eq!(corrupt_backups(&dir).len(), 1);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn oversized_config_is_treated_as_corrupt() {
+        let dir = scratch_dir("oversized");
+        let path = dir.join("config.toml");
+        let mut body = String::from("show_inactive_apps = true\n");
+        let filler = format!("# {}\n", "x".repeat(1022));
+        while body.len() as u64 <= MAX_CONFIG_BYTES {
+            body.push_str(&filler);
+        }
+        fs::write(&path, &body).unwrap();
+
+        assert!(!MeowSoundConfig::load_from(&path).show_inactive_apps);
+        assert_eq!(corrupt_backups(&dir), Vec::<PathBuf>::new());
+        let loaded = MeowSoundConfig::load_owned(&path).config;
+        assert!(!loaded.show_inactive_apps);
+        let backups = corrupt_backups(&dir);
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read_to_string(&backups[0]).unwrap(), body);
+        assert_eq!(fs::read_to_string(&path).unwrap(), body);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_utf8_backup_is_an_exact_copy_of_the_bytes_read() {
+        let dir = scratch_dir("utf8");
+        let path = dir.join("config.toml");
+        let body = b"show_inactive_apps = true\n# \xff\xfe\n".to_vec();
+        fs::write(&path, &body).unwrap();
+        assert_eq!(
+            MeowSoundConfig::load_owned(&path).config,
+            MeowSoundConfig::default()
+        );
+        let backups = corrupt_backups(&dir);
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read(&backups[0]).unwrap(), body);
+        assert_eq!(fs::read(&path).unwrap(), body);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_refuses_configs_larger_than_the_load_limit_and_keeps_the_old_file() {
+        let dir = scratch_dir("oversave");
+        let path = dir.join("config.toml");
+        let small = MeowSoundConfig {
+            show_inactive_apps: true,
+            ..MeowSoundConfig::default()
+        };
+        small.save_to(&path).unwrap();
+        let before = fs::read_to_string(&path).unwrap();
+
+        let mut huge = small.clone();
+        let long_name = "n".repeat(300);
+        for i in 0..20_000 {
+            huge.known_device_names
+                .insert(format!("uid-{i}-{}", "u".repeat(200)), long_name.clone());
+        }
+        huge.device_priority.output_priority_uids =
+            huge.known_device_names.keys().cloned().collect();
+        let err = huge.save_to(&path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        let entries = fs::read_dir(&dir).unwrap().count();
+        assert_eq!(entries, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_is_owner_only_atomic_and_leaves_no_temp_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = scratch_dir("perms");
+        let path = dir.join("config.toml");
+        fs::write(&path, "show_inactive_apps = false\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let cfg = MeowSoundConfig {
+            show_inactive_apps: true,
+            ..MeowSoundConfig::default()
+        };
+        cfg.save_to(&path).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(MeowSoundConfig::load_from(&path), cfg);
+
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let path = path.clone();
+                let cfg = cfg.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..25 {
+                        cfg.save_to(&path).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(MeowSoundConfig::load_from(&path), cfg);
+        let entries: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["config.toml".to_owned()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn version_backups(dir: &Path) -> Vec<String> {
+        let mut found: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("config.toml.v999-"))
+                    && p.extension().is_some_and(|e| e == "bak")
+            })
+            .map(|p| fs::read_to_string(p).unwrap())
+            .collect();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn config_version_is_written_and_each_distinct_newer_config_is_backed_up() {
+        let dir = scratch_dir("version");
+        let path = dir.join("config.toml");
+        fs::write(&path, "show_inactive_apps = true\n").unwrap();
+        let unversioned = MeowSoundConfig::load_from(&path);
+        assert_eq!(unversioned.config_version, CURRENT_CONFIG_VERSION);
+        unversioned.save_to(&path).unwrap();
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains(&format!("config_version = {CURRENT_CONFIG_VERSION}"))
+        );
+
+        let newer = "config_version = 999\nshow_inactive_apps = true\n";
+        fs::write(&path, newer).unwrap();
+        assert!(MeowSoundConfig::load_from(&path).show_inactive_apps);
+        assert_eq!(version_backups(&dir), Vec::<String>::new());
+        let loaded = MeowSoundConfig::load_owned(&path).config;
+        assert!(loaded.show_inactive_apps);
+        assert_eq!(version_backups(&dir), vec![newer.to_owned()]);
+        loaded.save_to(&path).unwrap();
+
+        let newer_again = "config_version = 999\nshow_inactive_apps = false\n";
+        fs::write(&path, newer_again).unwrap();
+        let _ = MeowSoundConfig::load_owned(&path).config;
+        let _ = MeowSoundConfig::load_owned(&path).config;
+        let mut expected = vec![newer.to_owned(), newer_again.to_owned()];
+        expected.sort();
+        assert_eq!(version_backups(&dir), expected);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn dir_entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn partial_newer_config_backup_is_not_trusted_and_a_complete_copy_is_published() {
+        let dir = scratch_dir("partial-backup");
+        let path = dir.join("config.toml");
+        let newer = "config_version = 999\nshow_inactive_apps = true\n";
+        fs::write(&path, newer).unwrap();
+        let content_addressed = sibling_with_suffix(
+            &path,
+            &format!(".v999-{:016x}.bak", fnv1a64(newer.as_bytes())),
+        );
+        fs::write(&content_addressed, &newer[..10]).unwrap();
+
+        let loaded = MeowSoundConfig::load_owned(&path);
+        assert!(loaded.preserved);
+        assert!(loaded.config.show_inactive_apps);
+        assert_eq!(
+            version_backups(&dir),
+            vec![newer[..10].to_owned(), newer.to_owned()]
+        );
+        assert_eq!(
+            fs::read_to_string(&content_addressed).unwrap(),
+            &newer[..10]
+        );
+
+        assert!(MeowSoundConfig::load_owned(&path).preserved);
+        assert_eq!(version_backups(&dir).len(), 2, "verified backup is reused");
+        assert!(
+            dir_entries(&dir).iter().all(|n| !n.contains("backup-tmp")),
+            "{:?}",
+            dir_entries(&dir)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_preservation_is_reported_so_the_live_file_is_never_overwritten() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for (label, body) in [
+            (
+                "unpreserved-newer",
+                "config_version = 999\nshow_inactive_apps = true\n",
+            ),
+            ("unpreserved-corrupt", "show_inactive_apps = = true\n"),
+        ] {
+            let dir = scratch_dir(label);
+            let path = dir.join("config.toml");
+            fs::write(&path, body).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+            let loaded = MeowSoundConfig::load_owned(&path);
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(!loaded.preserved, "{label}");
+            assert_eq!(dir_entries(&dir), vec!["config.toml".to_owned()], "{label}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), body, "{label}");
+
+            let loaded = MeowSoundConfig::load_owned(&path);
+            assert!(loaded.preserved, "{label}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn backup_publish_never_replaces_an_existing_file() {
+        let dir = scratch_dir("publish-excl");
+        let target = dir.join("config.toml.corrupt-1");
+        fs::write(&target, "original").unwrap();
+        let err = publish_backup(&target, &BackupSource::Bytes(b"new")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "original");
+        assert_eq!(dir_entries(&dir), vec!["config.toml.corrupt-1".to_owned()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_group_uids_migrate_in_hidden_known_names_and_input_priority() {
+        let dir = scratch_dir("legacy");
+        let path = dir.join("config.toml");
+        let legacy = format!("{LEGACY_GROUP_UID_PREFIX}desk");
+        let current = format!("{GROUP_UID_PREFIX}desk");
+        fs::write(
+            &path,
+            format!(
+                "hidden_device_uids = [\"{legacy}\"]\n\
+                 [device_priority]\ninput_priority_uids = [\"{legacy}\"]\n\
+                 [known_device_names]\n\"{legacy}\" = \"Desk\"\n"
+            ),
+        )
+        .unwrap();
+
+        let cfg = MeowSoundConfig::load_from(&path);
+        assert_eq!(cfg.hidden_device_uids, vec![current.clone()]);
+        assert_eq!(
+            cfg.device_priority.input_priority_uids,
+            vec![current.clone()]
+        );
+        assert_eq!(
+            cfg.known_device_names.get(&current).map(String::as_str),
+            Some("Desk")
+        );
+        assert!(!cfg.known_device_names.contains_key(&legacy));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn current_group_keys_win_over_remapped_legacy_keys() {
+        let dir = scratch_dir("legacy-precedence");
+        let path = dir.join("config.toml");
+        let legacy = format!("{LEGACY_GROUP_UID_PREFIX}desk");
+        let current = format!("{GROUP_UID_PREFIX}desk");
+        fs::write(
+            &path,
+            format!(
+                "[known_device_names]\n\"{current}\" = \"Current\"\n\"{legacy}\" = \"Stale\"\n\
+                 [device_software_volume.\"{legacy}\"]\nvolume = 0.1\n\
+                 [device_software_volume.\"{current}\"]\nvolume = 0.9\n\
+                 [device_eq.\"{current}\"]\nenabled = true\n\
+                 [device_eq.\"{legacy}\"]\nenabled = false\n"
+            ),
+        )
+        .unwrap();
+
+        let cfg = MeowSoundConfig::load_from(&path);
+        assert_eq!(
+            cfg.known_device_names.get(&current).map(String::as_str),
+            Some("Current")
+        );
+        assert!((cfg.device_software_volume[&current].volume - 0.9).abs() < 1e-6);
+        assert!(cfg.device_eq[&current].enabled);
+        assert!(!cfg.known_device_names.contains_key(&legacy));
+        assert!(!cfg.device_software_volume.contains_key(&legacy));
+        assert!(!cfg.device_eq.contains_key(&legacy));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loaded_collections_are_capped_and_default_rules_are_pruned_on_save() {
+        let dir = scratch_dir("caps");
+        let path = dir.join("config.toml");
+        let mut cfg = MeowSoundConfig {
+            hidden_device_uids: (0..400).map(|i| format!("hidden-{i}")).collect(),
+            custom_eq_presets: (0..400)
+                .map(|i| CustomEqPreset {
+                    id: format!("p{i}"),
+                    name: format!("P{i}"),
+                    gains_db: [0.0; EQ_BAND_COUNT],
+                })
+                .collect(),
+            output_groups: (0..50)
+                .map(|i| OutputGroupConfig {
+                    id: format!("g{i}"),
+                    name: format!("G{i}"),
+                    member_uids: (0..50).map(|m| format!("dev-{m}")).collect(),
+                })
+                .collect(),
+            device_priority: DevicePriorityConfig {
+                output_priority_uids: vec!["tracked".into()],
+                ..DevicePriorityConfig::default()
+            },
+            known_device_names: (0..400)
+                .map(|i| (format!("dev-{i:03}"), format!("Dev {i}")))
+                .chain(std::iter::once(("tracked".into(), "Tracked".into())))
+                .collect(),
+            ..MeowSoundConfig::default()
+        };
+        cfg.apps
+            .insert("com.default.app".into(), AppRule::default());
+        cfg.apps.insert("Com.Case.App".into(), AppRule::default());
+        cfg.apps.insert(
+            "com.case.app".into(),
+            AppRule {
+                volume: 0.5,
+                ..AppRule::default()
+            },
+        );
+        cfg.apps.insert(
+            "com.custom.app".into(),
+            AppRule {
+                muted: true,
+                ..AppRule::default()
+            },
+        );
+        let raw = toml::to_string_pretty(&cfg).unwrap();
+        fs::write(&path, raw).unwrap();
+
+        let loaded = MeowSoundConfig::load_from(&path);
+        assert_eq!(loaded.hidden_device_uids.len(), MAX_HIDDEN_DEVICE_UIDS);
+        assert_eq!(loaded.custom_eq_presets.len(), MAX_CUSTOM_EQ_PRESETS);
+        assert_eq!(loaded.output_groups.len(), MAX_OUTPUT_GROUPS);
+        assert!(
+            loaded
+                .output_groups
+                .iter()
+                .all(|g| g.member_uids.len() == MAX_GROUP_MEMBERS)
+        );
+        assert_eq!(loaded.known_device_names.len(), MAX_KNOWN_DEVICE_NAMES);
+        assert!(loaded.known_device_names.contains_key("tracked"));
+
+        loaded.save_to(&path).unwrap();
+        let reloaded = MeowSoundConfig::load_from(&path);
+        assert!(!reloaded.apps.contains_key("com.default.app"));
+        assert!(reloaded.apps.contains_key("Com.Case.App"));
+        assert!((reloaded.rule_for("com.case.app").volume - 0.5).abs() < 1e-6);
+        assert!(reloaded.rule_for("com.custom.app").muted);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn output_group_names_are_cleaned_and_capped() {
+        let mut group = OutputGroupConfig {
+            id: "desk".into(),
+            name: format!("\u{202e}Desk\u{0007} {}", "x".repeat(200)),
+            member_uids: Vec::new(),
+        };
+        group.sanitize();
+        assert!(group.name.starts_with("Desk "));
+        assert_eq!(group.name.chars().count(), MAX_GROUP_NAME_CHARS);
+        assert!(!group.name.chars().any(char::is_control));
+
+        let mut blank = OutputGroupConfig {
+            id: "desk".into(),
+            name: "\u{feff} \u{200e}".into(),
+            member_uids: Vec::new(),
+        };
+        blank.sanitize();
+        assert_eq!(blank.name, "Group desk");
     }
 }

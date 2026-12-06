@@ -1,5 +1,9 @@
 //! Utility functions.
 
+#[allow(
+    clippy::unreadable_literal,
+    reason = "verbatim tansig lookup table from the RNNoise C reference"
+)]
 const TANSIG_TABLE: [f32; 201] = [
     0.000000, 0.039979, 0.079830, 0.119427, 0.158649, 0.197375, 0.235496, 0.272905, 0.309507,
     0.345214, 0.379949, 0.413644, 0.446244, 0.477700, 0.507977, 0.537050, 0.564900, 0.591519,
@@ -27,11 +31,10 @@ const TANSIG_TABLE: [f32; 201] = [
 ];
 
 pub(crate) fn tansig_approx(x: f32) -> f32 {
-    // Tests are reversed to catch NaNs
-    if !(x < 8.0) {
+    if x.is_nan() || x >= 8.0 {
         return 1.0;
     }
-    if !(x > -8.0) {
+    if x <= -8.0 {
         return -1.0;
     }
 
@@ -42,6 +45,13 @@ pub(crate) fn tansig_approx(x: f32) -> f32 {
     let dy = 1.0 - y * y;
     let y = y + x * dy * (1.0 - y * x);
     sign * y
+}
+
+/// Flushes magnitudes below `1e-20` to zero so decaying state, and the FFT outputs derived from
+/// it, never reach subnormals (`1e-20` is hundreds of dB below one 16-bit LSB).
+#[inline]
+pub(crate) fn flush_denormal(x: f32) -> f32 {
+    if x.abs() < 1e-20 { 0.0 } else { x }
 }
 
 pub(crate) fn sigmoid_approx(x: f32) -> f32 {
@@ -93,15 +103,15 @@ impl Biquad {
     /// you had called it once with a longer `input`. The first time you call `filter` on a given
     /// signal, `mem` should be zero.
     pub fn filter(&self, output: &mut [f32], mem: &mut [f32; 2], input: &[f32]) {
-        let a0 = self.a[0] as f64;
-        let a1 = self.a[1] as f64;
-        let b0 = self.b[0] as f64;
-        let b1 = self.b[1] as f64;
+        let a0 = f64::from(self.a[0]);
+        let a1 = f64::from(self.a[1]);
+        let b0 = f64::from(self.b[0]);
+        let b1 = f64::from(self.b[1]);
         for (&x, y) in input.iter().zip(output) {
-            let x64 = x as f64;
-            let y64 = x64 + mem[0] as f64;
-            mem[0] = (mem[1] as f64 + (b0 * x64 - a0 * y64)) as f32;
-            mem[1] = (b1 * x64 - a1 * y64) as f32;
+            let x64 = f64::from(x);
+            let y64 = x64 + f64::from(mem[0]);
+            mem[0] = flush_denormal((f64::from(mem[1]) + (b0 * x64 - a0 * y64)) as f32);
+            mem[1] = flush_denormal((b1 * x64 - a1 * y64) as f32);
             *y = y64 as f32;
         }
     }
@@ -112,15 +122,15 @@ impl Biquad {
     // This is only used when the "train" feature is active.
     #[allow(dead_code)]
     pub fn filter_in_place(&self, data: &mut [f32], mem: &mut [f32; 2]) {
-        let a0 = self.a[0] as f64;
-        let a1 = self.a[1] as f64;
-        let b0 = self.b[0] as f64;
-        let b1 = self.b[1] as f64;
+        let a0 = f64::from(self.a[0]);
+        let a1 = f64::from(self.a[1]);
+        let b0 = f64::from(self.b[0]);
+        let b1 = f64::from(self.b[1]);
         for x in data {
-            let x64 = *x as f64;
-            let y64 = x64 + mem[0] as f64;
-            mem[0] = (mem[1] as f64 + (b0 * x64 - a0 * y64)) as f32;
-            mem[1] = (b1 * x64 - a1 * y64) as f32;
+            let x64 = f64::from(*x);
+            let y64 = x64 + f64::from(mem[0]);
+            mem[0] = flush_denormal((f64::from(mem[1]) + (b0 * x64 - a0 * y64)) as f32);
+            mem[1] = flush_denormal((b1 * x64 - a1 * y64) as f32);
             *x = y64 as f32;
         }
     }

@@ -86,19 +86,18 @@ impl DenoiseFeatures {
         self.pitch_finder.reset_in_place();
     }
 
-    pub fn features(&self) -> &[f32] {
-        &self.features[..]
+    pub fn features(&self) -> &[f32; NB_FEATURES] {
+        &self.features
     }
 
-    pub fn shift_and_filter_input(&mut self, input: &[f32]) {
-        assert_eq!(input.len(), FRAME_SIZE);
+    pub fn shift_and_filter_input(&mut self, input: &[f32; FRAME_SIZE]) {
         let new_idx = self.input_mem.len() - FRAME_SIZE;
         self.input_mem.copy_within(FRAME_SIZE.., 0);
         crate::util::BIQUAD_HP.filter(&mut self.input_mem[new_idx..], &mut self.mem_hp_x, input);
     }
 
     fn find_pitch(&mut self) -> usize {
-        let input = &self.input_mem[self.input_mem.len().checked_sub(PITCH_BUF_SIZE).unwrap()..];
+        let input = &self.input_mem[self.input_mem.len().saturating_sub(PITCH_BUF_SIZE)..];
         let (pitch, _gain) = self.pitch_finder.process(input);
         pitch
     }
@@ -252,7 +251,7 @@ impl DenoiseFeatures {
         }
     }
 
-    pub(crate) fn frame_synthesis(&mut self, out: &mut [f32]) {
+    pub(crate) fn frame_synthesis(&mut self, out: &mut [f32; FRAME_SIZE]) {
         self.fft_c_scratch.copy_from_slice(&self.x);
         // Real IFFT requires zero imaginary components at DC and Nyquist bins.
         self.fft_c_scratch[0].im = 0.0;
@@ -268,8 +267,8 @@ impl DenoiseFeatures {
 
         crate::apply_window_in_place(&mut self.window_buf[..]);
         for i in 0..FRAME_SIZE {
-            out[i] = self.window_buf[i] + self.synthesis_mem[i];
-            self.synthesis_mem[i] = self.window_buf[FRAME_SIZE + i];
+            out[i] = crate::util::flush_denormal(self.window_buf[i] + self.synthesis_mem[i]);
+            self.synthesis_mem[i] = crate::util::flush_denormal(self.window_buf[FRAME_SIZE + i]);
         }
     }
 }
@@ -285,7 +284,7 @@ fn transform_input(
     x: &mut [Complex; FREQ_SIZE],
     ex: &mut [f32],
 ) {
-    let input = &input[input.len().checked_sub(WINDOW_SIZE + lag).unwrap()..];
+    let input = &input[input.len().saturating_sub(WINDOW_SIZE + lag)..];
     crate::apply_window(&mut window_buf[..], input);
     fft_in_scratch.copy_from_slice(&window_buf[..]);
     let _ = fft_fwd.process_with_scratch(fft_in_scratch, x, fft_scratch_fwd);

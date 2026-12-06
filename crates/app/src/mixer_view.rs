@@ -10,22 +10,26 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, Global, Image, ImageFormat,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, img, px,
+    App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, Global, Hsla, Image,
+    ImageFormat, InteractiveElement, IntoElement, KeyDownEvent, ParentElement as _, Render, Role,
+    SharedString, StatefulInteractiveElement, Styled as _, Subscription, Task, Toggled, Window,
+    div, img, px, rgb,
 };
 use meow_sound_dsp::{
     EQ_BAND_COUNT, EQ_LABELS, EQ_MAX_DB, EQ_MIN_DB, EQ_PRESETS, denoise_strength_is_active,
 };
+use meow_sound_engine::config::{MAX_CUSTOM_EQ_PRESETS, MAX_HIDDEN_DEVICE_UIDS, MAX_OUTPUT_GROUPS};
 use meow_sound_engine::{
     AppMixerRow, DevicePriorityEdit, EngineClient, EngineCommand, HotkeyBinding, HotkeySlot,
     MixerSnapshot, OutputGroupConfig, OutputGroupStatus, canonical_app_key,
@@ -38,11 +42,156 @@ use meow_sound_hal::{
 use crate::login_item::{is_launch_at_login_enabled, set_launch_at_login};
 use crate::macos_hotkeys::HotkeyBindings;
 use crate::macos_tray::{
-    InstalledAppInfo, SystemPane, configure_popover_window, hide_popover_window, launch_app_bundle,
-    list_running_addable_apps, load_app_icon_png, merge_installed_mac_apps, open_system_pane,
+    InstalledAppInfo, SystemPane, configure_popover_window, hide_popover_window,
+    increase_contrast_enabled, launch_app_bundle, list_running_addable_apps, load_app_icon_png,
+    merge_installed_mac_apps, open_system_pane,
 };
 
 const MAX_CACHED_ICONS: usize = 64;
+const PIN_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
+const PIN_REPLY_POLL: Duration = Duration::from_millis(25);
+const CONFIRM_TIMEOUT: Duration = Duration::from_secs(4);
+const RUNNING_APPS_REFRESH: Duration = Duration::from_secs(2);
+const ENGINE_BUSY_MSG: &str = "Engine busy; please retry.";
+const STATUS_TEXT: u32 = 0x0a_0a_0a;
+const LIGHT_MUTED_TEXT: u32 = 0x52_52_52;
+const LIGHT_WARNING_TEXT: u32 = 0x85_4d_0e;
+const LIGHT_DANGER_TEXT: u32 = 0xb9_1c_1c;
+const HIGH_CONTRAST_LIGHT_WARNING_TEXT: u32 = 0x71_3f_12;
+const HIGH_CONTRAST_LIGHT_DANGER_TEXT: u32 = 0x99_1b_1b;
+const HIGH_CONTRAST_DARK_WARNING_TEXT: u32 = 0xfd_e0_47;
+const HIGH_CONTRAST_DARK_DANGER_TEXT: u32 = 0xfc_a5_a5;
+
+/// Cached System Settings "Increase contrast" flag, refreshed whenever the popover activates.
+static INCREASE_CONTRAST: AtomicBool = AtomicBool::new(false);
+
+fn refresh_increase_contrast() {
+    INCREASE_CONTRAST.store(increase_contrast_enabled(), Ordering::Relaxed);
+}
+
+/// Identifies the slider that owns the in-progress drag gesture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DragKey {
+    SysOut,
+    SysIn,
+    SysAlert,
+    AppVolume(String),
+    AppEqBand(usize),
+    DeviceEqBand(usize),
+    Balance(String),
+    Denoise(String),
+    AuParam { slot: u64, param: u32 },
+}
+
+impl DragKey {
+    fn is_app_drawer(&self) -> bool {
+        matches!(
+            self,
+            Self::AppEqBand(_) | Self::Balance(_) | Self::AuParam { .. } | Self::Denoise(_)
+        )
+    }
+}
+
+/// Destructive action awaiting a second click.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingConfirm {
+    DeleteGroup(String),
+    ResetApp(String),
+    DeletePreset(String),
+    RemoveAu { app_key: String, slot: u64 },
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PinFeedback {
+    AppRow,
+    AddPicker,
+}
+
+/// Text colours that keep WCAG AA (≥ 4.5:1) contrast on the popover's background and
+/// secondary surfaces in both light and dark themes.
+#[derive(Clone, Copy)]
+struct Palette {
+    muted: Hsla,
+    warning_text: Hsla,
+    danger_text: Hsla,
+    on_status: Hsla,
+    ring: Hsla,
+}
+
+impl Palette {
+    fn new(cx: &App) -> Self {
+        let theme = cx.theme();
+        let on_status: Hsla = rgb(STATUS_TEXT).into();
+        if INCREASE_CONTRAST.load(Ordering::Relaxed) {
+            let (warning, danger) = if theme.is_dark() {
+                (
+                    HIGH_CONTRAST_DARK_WARNING_TEXT,
+                    HIGH_CONTRAST_DARK_DANGER_TEXT,
+                )
+            } else {
+                (
+                    HIGH_CONTRAST_LIGHT_WARNING_TEXT,
+                    HIGH_CONTRAST_LIGHT_DANGER_TEXT,
+                )
+            };
+            return Self {
+                muted: theme.foreground,
+                warning_text: rgb(warning).into(),
+                danger_text: rgb(danger).into(),
+                on_status,
+                ring: theme.foreground,
+            };
+        }
+        if theme.is_dark() {
+            Self {
+                muted: theme.muted_foreground,
+                warning_text: theme.warning,
+                danger_text: theme.danger,
+                on_status,
+                ring: theme.ring,
+            }
+        } else {
+            Self {
+                muted: rgb(LIGHT_MUTED_TEXT).into(),
+                warning_text: rgb(LIGHT_WARNING_TEXT).into(),
+                danger_text: rgb(LIGHT_DANGER_TEXT).into(),
+                on_status,
+                ring: theme.ring,
+            }
+        }
+    }
+}
+
+trait AccessibleControl: StatefulInteractiveElement + Sized {
+    /// Exposes a clickable element to VoiceOver and keyboard navigation (Tab + Space/Enter)
+    /// without letting a mouse press steal focus from the popover root.
+    fn accessible_control(self, role: Role, label: impl Into<SharedString>, ring: Hsla) -> Self {
+        self.role(role)
+            .aria_label(label)
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(move |s| s.bg(ring.opacity(0.35)))
+            .on_any_mouse_down(|_, window, _| window.prevent_default())
+    }
+
+    fn accessible_toggle(
+        self,
+        role: Role,
+        label: impl Into<SharedString>,
+        on: bool,
+        ring: Hsla,
+    ) -> Self {
+        self.accessible_control(role, label, ring)
+            .aria_toggled(if on { Toggled::True } else { Toggled::False })
+    }
+
+    fn text_tooltip(self, text: impl Into<SharedString>) -> Self {
+        let text: SharedString = text.into();
+        self.tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+    }
+}
+
+impl<E: StatefulInteractiveElement> AccessibleControl for E {}
 
 /// Shared global status published by `HotKeyManager` so Settings can surface registration errors
 /// and immediately invalidate queued popover hotkeys when toggled off.
@@ -108,7 +257,6 @@ struct AuParamSliderEntry {
 
 struct AuDrawerState {
     app_key: String,
-    denoise_drag_tag: String,
     adding: bool,
     denoise_slider: Entity<SliderState>,
     _denoise_sub: Subscription,
@@ -120,6 +268,7 @@ struct GroupEditorState {
     /// Existing group ID when editing, or `None` when creating a new group.
     editing_id: Option<String>,
     selected_uids: Vec<String>,
+    save_error: Option<String>,
 }
 
 /// Root view inside the MeowSound menu bar popover window.
@@ -158,11 +307,12 @@ pub struct MeowSoundView {
     /// Inline "Save Custom EQ Preset" input inside the EQ drawer.
     saving_preset: bool,
     preset_name_input: Entity<InputState>,
+    preset_save_error: Option<String>,
     /// Tracks which slider is actively being dragged so lagging engine snapshots never jitter the thumb.
-    dragging_slider: Option<String>,
+    dragging_slider: Option<DragKey>,
     /// Suppresses surviving `Change` / `Release` events from a cancelled slider gesture until released
     /// or the popover/window reactivates.
-    cancelled_drag_key: Option<String>,
+    cancelled_drag_key: Option<DragKey>,
     /// Tracks the starting device UID of an output slider gesture and suppresses remaining events
     /// if the default output route or volume mode changes mid-drag.
     out_drag_start_uid: Option<String>,
@@ -170,6 +320,7 @@ pub struct MeowSoundView {
 
     // Native macOS app icons cached lazily by `.app` bundle path
     app_icons: HashMap<PathBuf, Option<Arc<Image>>>,
+    icon_loads_pending: HashSet<PathBuf>,
 
     // Multi-Device Output Group editor state inside Settings
     group_editor: Option<GroupEditorState>,
@@ -182,11 +333,14 @@ pub struct MeowSoundView {
     add_app_catalog: Vec<InstalledAppInfo>,
     add_app_error: Option<String>,
     add_app_scan_task: Option<Task<()>>,
+    add_app_running_checked: Option<Instant>,
     /// Brief inline error banner for row-level pin/launch failures.
     app_action_error: Option<String>,
     /// One-shot flag set when clicking "Open Privacy Settings" so returning focus automatically
     /// retries failed taps once without interrupting audio on ordinary popover opens.
     awaiting_tcc_return: bool,
+    pending_confirm: Option<PendingConfirm>,
+    confirm_task: Option<Task<()>>,
 
     _subs: Vec<Subscription>,
     meter_task: Option<Task<()>>,
@@ -242,14 +396,14 @@ impl MeowSoundView {
                         return;
                     }
                     let cur_uid = this.snapshot.default_output_uid.clone();
-                    if this.dragging_slider.as_deref() != Some("__sys_out__") {
+                    if this.dragging_slider != Some(DragKey::SysOut) {
                         this.out_drag_start_uid.clone_from(&cur_uid);
                     } else if this.out_drag_start_uid != cur_uid {
                         this.out_drag_invalidated = true;
                         this.cancel_active_drag();
                         return;
                     }
-                    this.dragging_slider = Some("__sys_out__".into());
+                    this.dragging_slider = Some(DragKey::SysOut);
                     let scalar = (val.start() / 100.0).clamp(0.0, 1.0);
                     this.last_out_vol = val.start();
                     if let Some(uid) = cur_uid {
@@ -264,9 +418,7 @@ impl MeowSoundView {
                     let was_invalidated = this.out_drag_invalidated;
                     this.out_drag_invalidated = false;
                     this.out_drag_start_uid = None;
-                    if this.dragging_slider.as_deref() == Some("__sys_out__") {
-                        this.dragging_slider = None;
-                    }
+                    this.end_simple_drag(&DragKey::SysOut);
                     if !was_invalidated && this.snapshot.output_volume_is_software {
                         this.engine.send(EngineCommand::FlushConfig);
                     }
@@ -277,7 +429,7 @@ impl MeowSoundView {
         subs.push(
             cx.subscribe(&in_slider, |this, _, ev: &SliderEvent, _| match ev {
                 SliderEvent::Change(val) => {
-                    this.dragging_slider = Some("__sys_in__".into());
+                    this.dragging_slider = Some(DragKey::SysIn);
                     let scalar = (val.start() / 100.0).clamp(0.0, 1.0);
                     this.last_in_vol = val.start();
                     if let Some(uid) = this.snapshot.default_input_uid.clone() {
@@ -288,27 +440,19 @@ impl MeowSoundView {
                         });
                     }
                 }
-                SliderEvent::Release(_) => {
-                    if this.dragging_slider.as_deref() == Some("__sys_in__") {
-                        this.dragging_slider = None;
-                    }
-                }
+                SliderEvent::Release(_) => this.end_simple_drag(&DragKey::SysIn),
             }),
         );
 
         subs.push(
             cx.subscribe(&alert_slider, |this, _, ev: &SliderEvent, _| match ev {
                 SliderEvent::Change(val) => {
-                    this.dragging_slider = Some("__sys_alert__".into());
+                    this.dragging_slider = Some(DragKey::SysAlert);
                     let scalar = (val.start() / 100.0).clamp(0.0, 1.0);
                     this.last_alert_vol = val.start();
                     this.engine.send(EngineCommand::SetAlertVolume(scalar));
                 }
-                SliderEvent::Release(_) => {
-                    if this.dragging_slider.as_deref() == Some("__sys_alert__") {
-                        this.dragging_slider = None;
-                    }
-                }
+                SliderEvent::Release(_) => this.end_simple_drag(&DragKey::SysAlert),
             }),
         );
 
@@ -316,6 +460,7 @@ impl MeowSoundView {
         // trust status + retry failed audio taps when returning focus from System Settings.
         subs.push(cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
+                refresh_increase_contrast();
                 this.cancelled_drag_key = None;
                 let uid = this.snapshot.default_output_uid.clone();
                 crate::apply_media_keys_now(
@@ -347,6 +492,7 @@ impl MeowSoundView {
             }));
         }
 
+        refresh_increase_contrast();
         let focus_handle = cx.focus_handle();
 
         let mut view = Self {
@@ -374,11 +520,13 @@ impl MeowSoundView {
             device_eq_drawer: None,
             saving_preset: false,
             preset_name_input,
+            preset_save_error: None,
             dragging_slider: None,
             cancelled_drag_key: None,
             out_drag_start_uid: None,
             out_drag_invalidated: false,
             app_icons: HashMap::new(),
+            icon_loads_pending: HashSet::new(),
             group_editor: None,
             group_name_input,
             add_app_open: false,
@@ -387,16 +535,20 @@ impl MeowSoundView {
             add_app_catalog: Vec::new(),
             add_app_error: None,
             add_app_scan_task: None,
+            add_app_running_checked: None,
             app_action_error: None,
             awaiting_tcc_return: false,
+            pending_confirm: None,
+            confirm_task: None,
             _subs: subs,
             meter_task: None,
         };
         view.sync_app_sliders(window, cx);
-        view.cache_visible_app_icons();
+        view.cache_visible_app_icons(cx);
         if initially_visible {
-            view.start_meter_loop(cx);
+            window.focus(&view.focus_handle, cx);
         }
+        view.update_meter_loop(cx);
         view
     }
 
@@ -415,25 +567,217 @@ impl MeowSoundView {
             return false;
         };
         self.cancelled_drag_key = Some(drag_key.clone());
-        if let Some(owner_key) = drag_key.strip_prefix("__bal__") {
-            self.engine.send(EngineCommand::EndAppBalanceDrag {
-                app_key: owner_key.to_owned(),
-            });
-        } else if let Some(owner_key) = drag_key.strip_prefix("__denoise__") {
-            self.engine.send(EngineCommand::EndAppDenoiseDrag {
-                app_key: owner_key.to_owned(),
-            });
-        } else if drag_key.starts_with("__sys_")
-            || drag_key.starts_with("__eq_")
-            || drag_key.starts_with("__dev_eq_")
-            || drag_key.starts_with("__au_")
-        {
-            self.engine.send(EngineCommand::FlushConfig);
-        } else {
-            self.engine
-                .send(EngineCommand::EndAppVolumeDrag { app_key: drag_key });
-        }
+        let cmd = match drag_key {
+            DragKey::Balance(app_key) => EngineCommand::EndAppBalanceDrag { app_key },
+            DragKey::Denoise(app_key) => EngineCommand::EndAppDenoiseDrag { app_key },
+            DragKey::AppVolume(app_key) => EngineCommand::EndAppVolumeDrag { app_key },
+            DragKey::SysOut
+            | DragKey::SysIn
+            | DragKey::SysAlert
+            | DragKey::AppEqBand(_)
+            | DragKey::DeviceEqBand(_)
+            | DragKey::AuParam { .. } => EngineCommand::FlushConfig,
+        };
+        self.engine.send(cmd);
         true
+    }
+
+    fn cancel_drag_if(&mut self, pred: impl FnOnce(&DragKey) -> bool) {
+        if self.dragging_slider.as_ref().is_some_and(pred) {
+            self.cancel_active_drag();
+        }
+    }
+
+    /// Claims the drag for `key` on a `Change` event of a gesture that holds an engine-side
+    /// drag. Returns `false` when the event belongs to a gesture that was already cancelled.
+    fn begin_owned_drag(&mut self, key: &DragKey) -> bool {
+        if self.cancelled_drag_key.as_ref() == Some(key) {
+            return false;
+        }
+        if self.dragging_slider.as_ref().is_some_and(|cur| cur != key) {
+            self.cancel_active_drag();
+        }
+        self.cancelled_drag_key = None;
+        self.dragging_slider = Some(key.clone());
+        true
+    }
+
+    /// Releases the drag for `key` on a `Release` event. Returns `false` when the release
+    /// belongs to a cancelled gesture or a gesture this slider does not own.
+    fn end_owned_drag(&mut self, key: &DragKey) -> bool {
+        if self.cancelled_drag_key.as_ref() == Some(key) {
+            self.cancelled_drag_key = None;
+            return false;
+        }
+        if self.dragging_slider.as_ref() != Some(key) {
+            return false;
+        }
+        self.dragging_slider = None;
+        true
+    }
+
+    fn end_simple_drag(&mut self, key: &DragKey) {
+        if self.dragging_slider.as_ref() == Some(key) {
+            self.dragging_slider = None;
+        }
+    }
+
+    fn arm_or_confirm(&mut self, target: PendingConfirm, cx: &mut Context<Self>) -> bool {
+        if self.pending_confirm.as_ref() == Some(&target) {
+            self.pending_confirm = None;
+            self.confirm_task = None;
+            cx.notify();
+            return true;
+        }
+        self.pending_confirm = Some(target);
+        self.confirm_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CONFIRM_TIMEOUT).await;
+            let _ = this.update(cx, |view, cx| {
+                view.pending_confirm = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+        false
+    }
+
+    fn clear_pending_confirm(&mut self) {
+        self.pending_confirm = None;
+        self.confirm_task = None;
+    }
+
+    fn pin_error_slot(&mut self, feedback: PinFeedback) -> &mut Option<String> {
+        match feedback {
+            PinFeedback::AppRow => &mut self.app_action_error,
+            PinFeedback::AddPicker => &mut self.add_app_error,
+        }
+    }
+
+    fn request_unpin(&mut self, app_key: String, feedback: PinFeedback, cx: &mut Context<Self>) {
+        let accepted = self.engine.send(EngineCommand::UnpinApp { app_key });
+        *self.pin_error_slot(feedback) = (!accepted).then(|| ENGINE_BUSY_MSG.to_owned());
+        cx.notify();
+    }
+
+    /// Pins an app (optionally launching it once the pin is persisted) and reports the outcome
+    /// in the row or add-picker error slot. Polls the engine reply instead of parking a
+    /// background thread on `recv_timeout`.
+    fn request_pin(
+        &mut self,
+        app_key: String,
+        display_name: String,
+        bundle_path: Option<PathBuf>,
+        launch_after: Option<(String, PathBuf)>,
+        feedback: PinFeedback,
+        cx: &mut Context<Self>,
+    ) {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let accepted = self.engine.send(EngineCommand::PinApp {
+            app_key,
+            display_name,
+            bundle_path,
+            reply: Some(tx),
+        });
+        if !accepted {
+            *self.pin_error_slot(feedback) = Some(ENGINE_BUSY_MSG.to_owned());
+            cx.notify();
+            return;
+        }
+        *self.pin_error_slot(feedback) = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let deadline = Instant::now() + PIN_REPLY_TIMEOUT;
+            let mut outcome = loop {
+                match rx.try_recv() {
+                    Ok(res) => break res,
+                    Err(std::sync::mpsc::TryRecvError::Empty) if Instant::now() < deadline => {
+                        cx.background_executor().timer(PIN_REPLY_POLL).await;
+                    }
+                    Err(_) => break Err("Timed out saving favorite.".to_owned()),
+                }
+            };
+            if outcome.is_ok()
+                && let Some((bundle_id, path)) = launch_after
+            {
+                outcome = cx
+                    .background_executor()
+                    .spawn(async move { launch_app_bundle(&bundle_id, Some(path.as_path())) })
+                    .await;
+            }
+            let _ = this.update(cx, |view, cx| {
+                match (feedback, outcome) {
+                    (PinFeedback::AddPicker, Ok(())) => view.close_add_app_picker(),
+                    (PinFeedback::AppRow, Ok(())) => {}
+                    (_, Err(msg)) => *view.pin_error_slot(feedback) = Some(msg),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Applies a priority-list edit locally only after the engine accepted it, so a full
+    /// command queue never leaves the list showing an order the engine never saw.
+    fn edit_device_priority(
+        &mut self,
+        is_input: bool,
+        edit: &DevicePriorityEdit,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.engine.send(EngineCommand::EditDevicePriority {
+            is_input,
+            edit: edit.clone(),
+        }) {
+            return;
+        }
+        let prio = &mut self.snapshot.config.device_priority;
+        let list = if is_input {
+            &mut prio.input_priority_uids
+        } else {
+            &mut prio.output_priority_uids
+        };
+        edit.apply(list);
+        cx.notify();
+    }
+
+    fn save_custom_preset(
+        &mut self,
+        app_key: &str,
+        fallback_bands: [f32; EQ_BAND_COUNT],
+        cx: &mut Context<Self>,
+    ) {
+        if self.custom_preset_limit_reached() {
+            return;
+        }
+        let name = self.preset_name_input.read(cx).value().trim().to_owned();
+        let live_bands = self
+            .snapshot
+            .apps
+            .iter()
+            .find(|a| a.info.app_key == app_key)
+            .map_or(fallback_bands, |a| a.rule.eq_bands_db);
+        let accepted = self.engine.send(EngineCommand::SaveCustomEqPreset {
+            name,
+            gains_db: live_bands,
+            apply_to_app: Some(app_key.to_owned()),
+        });
+        if accepted {
+            self.saving_preset = false;
+            self.preset_save_error = None;
+        } else {
+            self.preset_save_error = Some(ENGINE_BUSY_MSG.to_owned());
+        }
+        cx.notify();
+    }
+
+    fn custom_preset_limit_reached(&self) -> bool {
+        self.snapshot.config.custom_eq_presets.len() >= MAX_CUSTOM_EQ_PRESETS
+    }
+
+    fn output_group_limit_reached(&self, editing_id: Option<&str>) -> bool {
+        let groups = &self.snapshot.config.output_groups;
+        groups.len() >= MAX_OUTPUT_GROUPS
+            && editing_id.is_none_or(|id| !groups.iter().any(|g| g.id == id))
     }
 
     fn close_add_app_picker(&mut self) {
@@ -441,6 +785,7 @@ impl MeowSoundView {
         self.add_app_loading = false;
         self.add_app_error = None;
         self.add_app_scan_task = None;
+        self.add_app_running_checked = None;
         self.add_app_catalog.clear();
     }
 
@@ -466,10 +811,20 @@ impl MeowSoundView {
         }
     }
 
-    fn refresh_add_picker_running_flags(&mut self) {
+    /// Re-reads the running-app list (an `NSWorkspace` round trip) at most every
+    /// `RUNNING_APPS_REFRESH` unless `force` is set, since engine snapshots arrive at meter rate.
+    fn refresh_add_picker_running_flags(&mut self, force: bool) {
         if !self.add_app_open || self.add_app_catalog.is_empty() {
             return;
         }
+        if !force
+            && self
+                .add_app_running_checked
+                .is_some_and(|t| t.elapsed() < RUNNING_APPS_REFRESH)
+        {
+            return;
+        }
+        self.add_app_running_checked = Some(Instant::now());
         let fresh_running: HashSet<String> = list_running_addable_apps()
             .into_iter()
             .map(|a| canonical_app_key(&a.app_key))
@@ -491,6 +846,7 @@ impl MeowSoundView {
         self.add_app_error = None;
         let running = list_running_addable_apps();
         self.add_app_catalog.clone_from(&running);
+        self.add_app_running_checked = Some(Instant::now());
         self.add_app_loading = true;
         let fh = self.add_app_search.update(cx, |inp, cx| {
             inp.set_value(String::new(), window, cx);
@@ -507,7 +863,7 @@ impl MeowSoundView {
                 if view.add_app_open {
                     view.add_app_catalog = full_catalog;
                     view.add_app_loading = false;
-                    view.refresh_add_picker_running_flags();
+                    view.refresh_add_picker_running_flags(true);
                     cx.notify();
                 }
             });
@@ -528,11 +884,12 @@ impl MeowSoundView {
                 self.snapshot.output_volume_is_software,
                 uid.as_deref(),
             );
-            self.start_meter_loop(cx);
+            window.focus(&self.focus_handle, cx);
         } else {
             self.open_picker = None;
             self.saving_preset = false;
             self.app_action_error = None;
+            self.clear_pending_confirm();
             if let Some(ref mut d) = self.au_drawer {
                 d.adding = false;
             }
@@ -541,9 +898,9 @@ impl MeowSoundView {
             self.out_drag_invalidated = false;
             self.out_drag_start_uid = None;
             self.cancel_active_drag();
-            self.meter_task = None;
             hide_popover_window(window);
         }
+        self.update_meter_loop(cx);
         cx.notify();
     }
 
@@ -553,7 +910,7 @@ impl MeowSoundView {
             return;
         }
 
-        if self.dragging_slider.as_deref() == Some("__sys_out__")
+        if self.dragging_slider == Some(DragKey::SysOut)
             && (next.default_output_uid != self.snapshot.default_output_uid
                 || next.output_volume_is_software != self.snapshot.output_volume_is_software)
         {
@@ -563,7 +920,7 @@ impl MeowSoundView {
         }
 
         let new_out = (next.output_volume.unwrap_or(1.0) * 100.0).round();
-        if self.dragging_slider.as_deref() != Some("__sys_out__")
+        if self.dragging_slider != Some(DragKey::SysOut)
             && (new_out - self.last_out_vol).abs() >= 1.0
         {
             self.last_out_vol = new_out;
@@ -572,8 +929,7 @@ impl MeowSoundView {
         }
 
         let new_in = (next.input_volume.unwrap_or(1.0) * 100.0).round();
-        if self.dragging_slider.as_deref() != Some("__sys_in__")
-            && (new_in - self.last_in_vol).abs() >= 1.0
+        if self.dragging_slider != Some(DragKey::SysIn) && (new_in - self.last_in_vol).abs() >= 1.0
         {
             self.last_in_vol = new_in;
             self.in_slider
@@ -581,7 +937,7 @@ impl MeowSoundView {
         }
 
         let new_alert = (next.alert_volume * 100.0).round();
-        if self.dragging_slider.as_deref() != Some("__sys_alert__")
+        if self.dragging_slider != Some(DragKey::SysAlert)
             && (new_alert - self.last_alert_vol).abs() >= 1.0
         {
             self.last_alert_vol = new_alert;
@@ -605,14 +961,17 @@ impl MeowSoundView {
         self.sync_eq_sliders(window, cx);
         self.sync_au_drawer_sliders(window, cx);
         self.sync_device_eq_sliders(window, cx);
-        self.cache_visible_app_icons();
+        self.cache_visible_app_icons(cx);
         if self.add_app_open && !self.add_app_loading {
-            self.refresh_add_picker_running_flags();
+            self.refresh_add_picker_running_flags(false);
         }
+        self.update_meter_loop(cx);
         cx.notify();
     }
 
-    fn cache_visible_app_icons(&mut self) {
+    /// Decodes missing app icons on the background executor so `NSWorkspace` icon lookups and
+    /// bitmap rendering never block the UI thread; rows show initials until the icon arrives.
+    fn cache_visible_app_icons(&mut self, cx: &mut Context<Self>) {
         let visible = self.visible_apps();
         if self.app_icons.len() > MAX_CACHED_ICONS {
             let live_paths: HashSet<&PathBuf> = visible
@@ -621,15 +980,43 @@ impl MeowSoundView {
                 .collect();
             self.app_icons.retain(|p, _| live_paths.contains(p));
         }
-        for row in &visible {
-            if let Some(ref path) = row.info.bundle_path
-                && !self.app_icons.contains_key(path)
-            {
-                let loaded = load_app_icon_png(path)
-                    .map(|bytes| Arc::new(Image::from_bytes(ImageFormat::Png, bytes)));
-                self.app_icons.insert(path.clone(), loaded);
-            }
+        let missing: Vec<PathBuf> = visible
+            .iter()
+            .filter_map(|row| row.info.bundle_path.clone())
+            .filter(|path| {
+                !self.app_icons.contains_key(path) && !self.icon_loads_pending.contains(path)
+            })
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        if missing.is_empty() {
+            return;
         }
+        self.icon_loads_pending.extend(missing.iter().cloned());
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    missing
+                        .into_iter()
+                        .map(|path| {
+                            let png = load_app_icon_png(&path);
+                            (path, png)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                for (path, png) in loaded {
+                    view.icon_loads_pending.remove(&path);
+                    let image =
+                        png.map(|bytes| Arc::new(Image::from_bytes(ImageFormat::Png, bytes)));
+                    view.app_icons.insert(path, image);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn sync_app_sliders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -643,14 +1030,7 @@ impl MeowSoundView {
             .retain(|k, _| live_keys.contains(k.as_str()));
 
         // Clear drag guard if the dragged app slider was unmounted (e.g. call bypass, ignored, or removed).
-        if let Some(ref drag_key) = self.dragging_slider
-            && !drag_key.starts_with("__sys_")
-            && !drag_key.starts_with("__eq_")
-            && !drag_key.starts_with("__dev_eq_")
-            && !drag_key.starts_with("__au_")
-            && !drag_key.starts_with("__denoise__")
-            && !drag_key.starts_with("__bal__")
-        {
+        if let Some(DragKey::AppVolume(drag_key)) = &self.dragging_slider {
             let still_mountable = self.snapshot.apps.iter().any(|a| {
                 a.info.app_key == *drag_key
                     && !a.rule.ignored
@@ -670,7 +1050,7 @@ impl MeowSoundView {
         for row in &self.snapshot.apps {
             let pos = volume_to_slider_pos(row.rule.volume);
             if let Some(entry) = self.app_sliders.get_mut(&row.info.app_key) {
-                if self.dragging_slider.as_deref() != Some(row.info.app_key.as_str())
+                if !matches!(&self.dragging_slider, Some(DragKey::AppVolume(k)) if *k == row.info.app_key)
                     && (pos - entry.last_synced).abs() >= 1.0
                 {
                     entry.last_synced = pos;
@@ -680,6 +1060,7 @@ impl MeowSoundView {
                 }
             } else {
                 let app_key = row.info.app_key.clone();
+                let drag_key = DragKey::AppVolume(app_key.clone());
                 let slider = cx.new(|_| {
                     SliderState::new()
                         .min(0.0)
@@ -689,18 +1070,9 @@ impl MeowSoundView {
                 });
                 let sub = cx.subscribe(&slider, move |this, _, ev: &SliderEvent, _| match ev {
                     SliderEvent::Change(val) => {
-                        if this.cancelled_drag_key.as_deref() == Some(app_key.as_str()) {
+                        if !this.begin_owned_drag(&drag_key) {
                             return;
                         }
-                        if this
-                            .dragging_slider
-                            .as_deref()
-                            .is_some_and(|cur| cur != app_key.as_str())
-                        {
-                            this.cancel_active_drag();
-                        }
-                        this.cancelled_drag_key = None;
-                        this.dragging_slider = Some(app_key.clone());
                         let linear = slider_pos_to_volume(val.start());
                         if let Some(e) = this.app_sliders.get_mut(&app_key) {
                             e.last_synced = val.start();
@@ -712,14 +1084,9 @@ impl MeowSoundView {
                         });
                     }
                     SliderEvent::Release(val) => {
-                        if this.cancelled_drag_key.as_deref() == Some(app_key.as_str()) {
-                            this.cancelled_drag_key = None;
+                        if !this.end_owned_drag(&drag_key) {
                             return;
                         }
-                        if this.dragging_slider.as_deref() != Some(app_key.as_str()) {
-                            return;
-                        }
-                        this.dragging_slider = None;
                         let linear = slider_pos_to_volume(val.start());
                         if let Some(e) = this.app_sliders.get_mut(&app_key) {
                             e.last_synced = val.start();
@@ -756,14 +1123,7 @@ impl MeowSoundView {
     fn toggle_eq_drawer(&mut self, app_key: &str, cx: &mut Context<Self>) {
         self.saving_preset = false;
         // Cancel any active EQ, AU, denoise, or balance drag before closing OR replacing the current drawer.
-        if self.dragging_slider.as_deref().is_some_and(|k| {
-            k.starts_with("__eq_")
-                || k.starts_with("__bal__")
-                || k.starts_with("__au_")
-                || k.starts_with("__denoise__")
-        }) {
-            self.cancel_active_drag();
-        }
+        self.cancel_drag_if(DragKey::is_app_drawer);
         self.au_drawer = None;
         if self
             .eq_drawer
@@ -798,11 +1158,11 @@ impl MeowSoundView {
                     .default_value(init_db)
                     .step(0.5)
             });
-            let drag_tag = format!("__eq_{band_idx}__");
+            let drag_key = DragKey::AppEqBand(band_idx);
             let app_k = key_owned.clone();
             let sub = cx.subscribe(&slider, move |this, _, ev: &SliderEvent, _| match ev {
                 SliderEvent::Change(val) => {
-                    this.dragging_slider = Some(drag_tag.clone());
+                    this.dragging_slider = Some(drag_key.clone());
                     let db = val.start().clamp(EQ_MIN_DB, EQ_MAX_DB);
                     if let Some(ref mut drawer) = this.eq_drawer
                         && drawer.app_key == app_k
@@ -816,9 +1176,7 @@ impl MeowSoundView {
                     });
                 }
                 SliderEvent::Release(_) => {
-                    if this.dragging_slider.as_deref() == Some(drag_tag.as_str()) {
-                        this.dragging_slider = None;
-                    }
+                    this.end_simple_drag(&drag_key);
                     this.engine.send(EngineCommand::FlushConfig);
                 }
             });
@@ -837,23 +1195,14 @@ impl MeowSoundView {
                 .step(5.0)
         });
         let app_k_bal = key_owned.clone();
-        let bal_drag_tag = format!("__bal__{key_owned}");
+        let bal_drag_key = DragKey::Balance(key_owned.clone());
         let balance_sub = cx.subscribe(
             &balance_slider,
             move |this, _, ev: &SliderEvent, _| match ev {
                 SliderEvent::Change(val) => {
-                    if this.cancelled_drag_key.as_deref() == Some(bal_drag_tag.as_str()) {
+                    if !this.begin_owned_drag(&bal_drag_key) {
                         return;
                     }
-                    if this
-                        .dragging_slider
-                        .as_deref()
-                        .is_some_and(|cur| cur != bal_drag_tag.as_str())
-                    {
-                        this.cancel_active_drag();
-                    }
-                    this.cancelled_drag_key = None;
-                    this.dragging_slider = Some(bal_drag_tag.clone());
                     let pct = val.start().clamp(-100.0, 100.0);
                     if let Some(ref mut drawer) = this.eq_drawer
                         && drawer.app_key == app_k_bal
@@ -867,14 +1216,9 @@ impl MeowSoundView {
                     });
                 }
                 SliderEvent::Release(val) => {
-                    if this.cancelled_drag_key.as_deref() == Some(bal_drag_tag.as_str()) {
-                        this.cancelled_drag_key = None;
+                    if !this.end_owned_drag(&bal_drag_key) {
                         return;
                     }
-                    if this.dragging_slider.as_deref() != Some(bal_drag_tag.as_str()) {
-                        return;
-                    }
-                    this.dragging_slider = None;
                     let pct = val.start().clamp(-100.0, 100.0);
                     this.engine.send(EngineCommand::SetAppBalance {
                         app_key: app_k_bal.clone(),
@@ -896,14 +1240,7 @@ impl MeowSoundView {
     }
 
     fn toggle_au_drawer(&mut self, app_key: &str, cx: &mut Context<Self>) {
-        if self.dragging_slider.as_deref().is_some_and(|k| {
-            k.starts_with("__au_")
-                || k.starts_with("__denoise__")
-                || k.starts_with("__eq_")
-                || k.starts_with("__bal__")
-        }) {
-            self.cancel_active_drag();
-        }
+        self.cancel_drag_if(DragKey::is_app_drawer);
         self.eq_drawer = None;
         self.saving_preset = false;
         if self
@@ -932,24 +1269,14 @@ impl MeowSoundView {
                 .step(5.0)
         });
         let app_k_dn = app_key.to_owned();
-        let dn_drag_tag = format!("__denoise__{app_key}");
-        let dn_drag_tag_cb = dn_drag_tag.clone();
+        let dn_drag_key = DragKey::Denoise(app_key.to_owned());
         let denoise_sub = cx.subscribe(
             &denoise_slider,
             move |this, _, ev: &SliderEvent, _| match ev {
                 SliderEvent::Change(val) => {
-                    if this.cancelled_drag_key.as_deref() == Some(dn_drag_tag_cb.as_str()) {
+                    if !this.begin_owned_drag(&dn_drag_key) {
                         return;
                     }
-                    if this
-                        .dragging_slider
-                        .as_deref()
-                        .is_some_and(|cur| cur != dn_drag_tag_cb.as_str())
-                    {
-                        this.cancel_active_drag();
-                    }
-                    this.cancelled_drag_key = None;
-                    this.dragging_slider = Some(dn_drag_tag_cb.clone());
                     let pct = val.start().clamp(0.0, 100.0);
                     if let Some(ref mut d) = this.au_drawer
                         && d.app_key == app_k_dn
@@ -963,14 +1290,9 @@ impl MeowSoundView {
                     });
                 }
                 SliderEvent::Release(val) => {
-                    if this.cancelled_drag_key.as_deref() == Some(dn_drag_tag_cb.as_str()) {
-                        this.cancelled_drag_key = None;
+                    if !this.end_owned_drag(&dn_drag_key) {
                         return;
                     }
-                    if this.dragging_slider.as_deref() != Some(dn_drag_tag_cb.as_str()) {
-                        return;
-                    }
-                    this.dragging_slider = None;
                     let pct = val.start().clamp(0.0, 100.0);
                     if let Some(ref mut d) = this.au_drawer
                         && d.app_key == app_k_dn
@@ -987,7 +1309,6 @@ impl MeowSoundView {
         );
         let mut drawer = AuDrawerState {
             app_key: app_key.to_owned(),
-            denoise_drag_tag: dn_drag_tag,
             adding: false,
             denoise_slider,
             _denoise_sub: denoise_sub,
@@ -1049,11 +1370,14 @@ impl MeowSoundView {
                         let pid = info.id;
                         let min_v = info.min;
                         let max_v = info.max;
-                        let drag_tag = format!("__au_{slot_id}_{pid}__");
+                        let drag_key = DragKey::AuParam {
+                            slot: slot_id,
+                            param: pid,
+                        };
                         let sub =
                             cx.subscribe(&slider, move |this, _, ev: &SliderEvent, _| match ev {
                                 SliderEvent::Change(val) => {
-                                    this.dragging_slider = Some(drag_tag.clone());
+                                    this.dragging_slider = Some(drag_key.clone());
                                     let clamped = val.start().clamp(min_v, max_v);
                                     if let Some(ref mut d) = this.au_drawer
                                         && d.app_key == app_k
@@ -1070,9 +1394,7 @@ impl MeowSoundView {
                                     });
                                 }
                                 SliderEvent::Release(_) => {
-                                    if this.dragging_slider.as_deref() == Some(drag_tag.as_str()) {
-                                        this.dragging_slider = None;
-                                    }
+                                    this.end_simple_drag(&drag_key);
                                     this.engine.send(EngineCommand::FlushConfig);
                                 }
                             });
@@ -1097,13 +1419,7 @@ impl MeowSoundView {
             .iter()
             .any(|a| a.info.app_key == app_key && !a.rule.ignored && !a.bypassed_for_call);
         if !valid {
-            if self
-                .dragging_slider
-                .as_deref()
-                .is_some_and(|k| k.starts_with("__au_") || k.starts_with("__denoise__"))
-            {
-                self.cancel_active_drag();
-            }
+            self.cancel_drag_if(|k| matches!(k, DragKey::AuParam { .. } | DragKey::Denoise(_)));
             self.au_drawer = None;
             return;
         }
@@ -1112,32 +1428,23 @@ impl MeowSoundView {
         };
         self.populate_au_sliders(&mut drawer, cx);
         // Cancel any active AU slider drag whose slot/parameter disappeared (e.g. removed or reset).
-        if let Some(ref drag_key) = self.dragging_slider
-            && let Some(rest) = drag_key.strip_prefix("__au_")
-        {
-            let still_present = rest
-                .strip_suffix("__")
-                .and_then(|pair| pair.split_once('_'))
-                .and_then(|(s, p)| Some((s.parse::<u64>().ok()?, p.parse::<u32>().ok()?)))
-                .is_some_and(|(sid, pid)| {
-                    drawer
-                        .param_sliders
-                        .keys()
-                        .any(|(k_sid, _, k_pid)| *k_sid == sid && *k_pid == pid)
-                });
+        if let Some(DragKey::AuParam { slot, param }) = self.dragging_slider {
+            let still_present = drawer
+                .param_sliders
+                .keys()
+                .any(|(k_sid, _, k_pid)| *k_sid == slot && *k_pid == param);
             if !still_present {
                 self.cancel_active_drag();
             }
         }
+        let denoise_key = DragKey::Denoise(drawer.app_key.clone());
         let denoise_disabled_in_snap = self
             .snapshot
             .apps
             .iter()
             .find(|a| a.info.app_key == drawer.app_key)
             .is_some_and(|a| !a.rule.denoise_enabled);
-        if denoise_disabled_in_snap
-            && self.dragging_slider.as_deref() == Some(drawer.denoise_drag_tag.as_str())
-        {
+        if denoise_disabled_in_snap && self.dragging_slider.as_ref() == Some(&denoise_key) {
             self.cancel_active_drag();
         }
         if let Some(row) = self
@@ -1149,7 +1456,7 @@ impl MeowSoundView {
             let next_dn_pct = (row.rule.denoise_strength * 100.0)
                 .round()
                 .clamp(0.0, 100.0);
-            if self.dragging_slider.as_deref() != Some(drawer.denoise_drag_tag.as_str())
+            if self.dragging_slider.as_ref() != Some(&denoise_key)
                 && (next_dn_pct - drawer.last_synced_denoise_pct).abs() >= 1.0
             {
                 drawer.last_synced_denoise_pct = next_dn_pct;
@@ -1164,14 +1471,17 @@ impl MeowSoundView {
                     continue;
                 };
                 for info in infos.iter().take(MAX_AU_EXPOSED_PARAMS) {
-                    let drag_tag = format!("__au_{slot_id}_{}__", info.id);
+                    let drag_key = DragKey::AuParam {
+                        slot: slot_id,
+                        param: info.id,
+                    };
                     let target = slot
                         .param_value(info.id)
                         .unwrap_or(info.default)
                         .clamp(info.min, info.max);
                     let eps = ((info.max - info.min).abs() / 1000.0).clamp(1e-5, 1e-3);
                     if let Some(entry) = drawer.param_sliders.get_mut(&(slot_id, comp_id, info.id))
-                        && self.dragging_slider.as_deref() != Some(drag_tag.as_str())
+                        && self.dragging_slider.as_ref() != Some(&drag_key)
                         && (target - entry.last_synced).abs() >= eps
                     {
                         entry.last_synced = target;
@@ -1189,11 +1499,12 @@ impl MeowSoundView {
         if self.open_picker.as_ref() == Some(&picker) {
             self.open_picker = None;
         } else {
-            if self.dragging_slider.as_deref().is_some_and(|k| {
-                k.starts_with("__dev_eq_") || k.starts_with("__au_") || k.starts_with("__denoise__")
-            }) {
-                self.cancel_active_drag();
-            }
+            self.cancel_drag_if(|k| {
+                matches!(
+                    k,
+                    DragKey::DeviceEqBand(_) | DragKey::AuParam { .. } | DragKey::Denoise(_)
+                )
+            });
             self.device_eq_drawer = None;
             self.open_picker = Some(picker);
         }
@@ -1201,13 +1512,7 @@ impl MeowSoundView {
     }
 
     fn toggle_device_eq_drawer(&mut self, device_uid: &str, cx: &mut Context<Self>) {
-        if self
-            .dragging_slider
-            .as_deref()
-            .is_some_and(|k| k.starts_with("__dev_eq_"))
-        {
-            self.cancel_active_drag();
-        }
+        self.cancel_drag_if(|k| matches!(k, DragKey::DeviceEqBand(_)));
         if self
             .device_eq_drawer
             .as_ref()
@@ -1235,10 +1540,10 @@ impl MeowSoundView {
                     .step(0.5)
             });
             let u_cb = uid_owned.clone();
-            let drag_tag = format!("__dev_eq_{band_idx}__");
+            let drag_key = DragKey::DeviceEqBand(band_idx);
             let sub = cx.subscribe(&slider, move |this, _, ev: &SliderEvent, _| match ev {
                 SliderEvent::Change(val) => {
-                    this.dragging_slider = Some(drag_tag.clone());
+                    this.dragging_slider = Some(drag_key.clone());
                     let db = val.start().clamp(EQ_MIN_DB, EQ_MAX_DB);
                     if let Some(ref mut drawer) = this.device_eq_drawer
                         && drawer.device_uid == u_cb
@@ -1252,9 +1557,7 @@ impl MeowSoundView {
                     });
                 }
                 SliderEvent::Release(_) => {
-                    if this.dragging_slider.as_deref() == Some(drag_tag.as_str()) {
-                        this.dragging_slider = None;
-                    }
+                    this.end_simple_drag(&drag_key);
                     this.engine.send(EngineCommand::FlushConfig);
                 }
             });
@@ -1285,13 +1588,7 @@ impl MeowSoundView {
             .map(ToOwned::to_owned);
         let Some(ref active_uid) = active_eq_uid else {
             if self.device_eq_drawer.is_some() {
-                if self
-                    .dragging_slider
-                    .as_deref()
-                    .is_some_and(|k| k.starts_with("__dev_eq_"))
-                {
-                    self.cancel_active_drag();
-                }
+                self.cancel_drag_if(|k| matches!(k, DragKey::DeviceEqBand(_)));
                 self.device_eq_drawer = None;
             }
             return;
@@ -1301,13 +1598,7 @@ impl MeowSoundView {
             .as_ref()
             .is_some_and(|d| d.device_uid != *active_uid);
         if needs_switch {
-            if self
-                .dragging_slider
-                .as_deref()
-                .is_some_and(|k| k.starts_with("__dev_eq_"))
-            {
-                self.cancel_active_drag();
-            }
+            self.cancel_drag_if(|k| matches!(k, DragKey::DeviceEqBand(_)));
             self.open_device_eq_drawer(active_uid, cx);
             return;
         }
@@ -1316,9 +1607,8 @@ impl MeowSoundView {
         };
         let cfg = self.snapshot.config.device_eq_for(&drawer.device_uid);
         for (band_idx, entry) in drawer.bands.iter_mut().enumerate() {
-            let drag_tag = format!("__dev_eq_{band_idx}__");
             let next_db = (cfg.bands_db[band_idx] * 2.0).round() / 2.0;
-            if self.dragging_slider.as_deref() != Some(drag_tag.as_str())
+            if self.dragging_slider != Some(DragKey::DeviceEqBand(band_idx))
                 && (next_db - entry.last_synced).abs() >= 0.25
             {
                 entry.last_synced = next_db;
@@ -1340,8 +1630,8 @@ impl MeowSoundView {
         else {
             if self
                 .dragging_slider
-                .as_deref()
-                .is_some_and(|k| k.starts_with("__eq_") || k.starts_with("__bal__"))
+                .as_ref()
+                .is_some_and(|k| matches!(k, DragKey::AppEqBand(_) | DragKey::Balance(_)))
             {
                 self.cancel_active_drag();
             }
@@ -1351,8 +1641,8 @@ impl MeowSoundView {
         };
 
         let next_bal_pct = (row.rule.balance * 100.0).round().clamp(-100.0, 100.0);
-        let expected_bal_tag = format!("__bal__{}", drawer.app_key);
-        if self.dragging_slider.as_deref() != Some(expected_bal_tag.as_str())
+        let expected_bal_key = DragKey::Balance(drawer.app_key.clone());
+        if self.dragging_slider.as_ref() != Some(&expected_bal_key)
             && (next_bal_pct - drawer.last_synced_balance_pct).abs() >= 1.0
         {
             drawer.last_synced_balance_pct = next_bal_pct;
@@ -1362,9 +1652,8 @@ impl MeowSoundView {
         }
 
         for (i, band) in drawer.bands.iter_mut().enumerate() {
-            let drag_tag = format!("__eq_{i}__");
             let next_db = row.rule.eq_bands_db[i].clamp(EQ_MIN_DB, EQ_MAX_DB);
-            if self.dragging_slider.as_deref() != Some(drag_tag.as_str())
+            if self.dragging_slider != Some(DragKey::AppEqBand(i))
                 && (next_db - band.last_synced).abs() >= 0.25
             {
                 band.last_synced = next_db;
@@ -1374,7 +1663,17 @@ impl MeowSoundView {
         }
     }
 
-    fn start_meter_loop(&mut self, cx: &mut Context<Self>) {
+    fn meters_wanted(&self) -> bool {
+        self.visible && self.snapshot.apps.iter().any(|a| a.is_tapped)
+    }
+
+    /// Runs the ~15 Hz meter poll only while the popover is visible AND at least one app has a
+    /// live tap; called whenever visibility or the snapshot changes.
+    fn update_meter_loop(&mut self, cx: &mut Context<Self>) {
+        if !self.meters_wanted() {
+            self.meter_task = None;
+            return;
+        }
         if self.meter_task.is_some() {
             return;
         }
@@ -1384,18 +1683,14 @@ impl MeowSoundView {
                 cx.background_executor()
                     .timer(Duration::from_millis(66))
                     .await;
-                let keep_going = weak
+                let alive = weak
                     .update(cx, |this, _cx| {
-                        if !this.visible {
-                            return false;
-                        }
-                        if this.snapshot.apps.iter().any(|a| a.is_tapped) {
+                        if this.meters_wanted() {
                             engine.send(EngineCommand::PollMeters);
                         }
-                        true
                     })
-                    .unwrap_or(false);
-                if !keep_going {
+                    .is_ok();
+                if !alive {
                     break;
                 }
             }
@@ -1458,7 +1753,7 @@ impl MeowSoundView {
                         .is_some_and(|d| d.app_key == a.info.app_key)
                     || self.open_picker.as_ref()
                         == Some(&OpenPicker::AppOutput(a.info.app_key.clone()))
-                    || self.dragging_slider.as_deref() == Some(a.info.app_key.as_str());
+                    || matches!(&self.dragging_slider, Some(DragKey::AppVolume(k)) if *k == a.info.app_key);
                 should_show_app_row(a, show_inactive, self.show_daemons, is_editing)
             })
             .cloned()
@@ -1466,6 +1761,7 @@ impl MeowSoundView {
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = Palette::new(cx);
         let theme = cx.theme();
         let active_taps = self.snapshot.apps.iter().filter(|a| a.is_tapped).count();
         let call_exempt =
@@ -1497,7 +1793,7 @@ impl MeowSoundView {
                                 .rounded_sm()
                                 .bg(theme.warning)
                                 .text_xs()
-                                .text_color(theme.background)
+                                .text_color(pal.on_status)
                                 .child("Call Un-Duck"),
                         )
                     })
@@ -1509,7 +1805,7 @@ impl MeowSoundView {
                                 .rounded_sm()
                                 .bg(theme.secondary)
                                 .text_xs()
-                                .text_color(theme.muted_foreground)
+                                .text_color(pal.muted)
                                 .child(format!("{active_taps} active")),
                         )
                     }),
@@ -1523,6 +1819,9 @@ impl MeowSoundView {
                             .xsmall()
                             .ghost()
                             .label(if self.pinned { "Pinned" } else { "Pin" })
+                            .accessibility_label("Pin popover")
+                            .toggled(self.pinned)
+                            .tooltip("Keep the popover open when clicking elsewhere")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.pinned = !this.pinned;
                                 configure_popover_window(window, this.pinned);
@@ -1541,6 +1840,7 @@ impl MeowSoundView {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.cancel_active_drag();
                                 this.stop_hotkey_recording(cx);
+                                this.clear_pending_confirm();
                                 this.show_settings = !this.show_settings;
                                 this.open_picker = None;
                                 this.group_editor = None;
@@ -1561,6 +1861,7 @@ impl MeowSoundView {
     }
 
     fn render_permission_banner(cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = Palette::new(cx);
         let theme = cx.theme();
         div()
             .mx_3()
@@ -1577,13 +1878,13 @@ impl MeowSoundView {
                         div()
                             .text_xs()
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(theme.warning)
+                            .text_color(pal.warning_text)
                             .child("System Audio Recording permission needed"),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(theme.muted_foreground)
+                            .text_color(pal.muted)
                             .child("Tapped audio is streaming silence. Enable MeowSound under Privacy & Security → System Audio Recording. If already enabled after an update, toggle it off & on, then click Retry."),
                     )
                     .child(
@@ -1658,6 +1959,7 @@ impl MeowSoundView {
         let accent = theme.accent;
         let accent_fg = theme.accent_foreground;
         let fg = theme.foreground;
+        let ring = theme.ring;
         let picker_clone = picker.clone();
 
         v_flex()
@@ -1675,6 +1977,7 @@ impl MeowSoundView {
                 el.child(
                     h_flex()
                         .id("pick-default-route")
+                        .accessible_toggle(Role::RadioButton, "Follow System Output", is_sel, ring)
                         .items_center()
                         .gap_2()
                         .px_2()
@@ -1729,6 +2032,7 @@ impl MeowSoundView {
                 let radio = Self::render_radio_indicator(is_sel, cx);
                 h_flex()
                     .id(SharedString::from(format!("dev-opt-{picker_scope}-{uid}")))
+                    .accessible_toggle(Role::RadioButton, label.clone(), is_sel, ring)
                     .items_center()
                     .gap_2()
                     .px_2()
@@ -1776,7 +2080,7 @@ impl MeowSoundView {
     fn render_system_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let border = cx.theme().border;
         let fg = cx.theme().foreground;
-        let muted = cx.theme().muted_foreground;
+        let muted = Palette::new(cx).muted;
         let out_name = self.device_name(
             self.snapshot.default_output_uid.as_deref(),
             "No Output Device",
@@ -1925,6 +2229,12 @@ impl MeowSoundView {
                                                     ButtonVariants::ghost,
                                                 )
                                                 .label("EQ")
+                                                .accessibility_label(if dev_eq_active {
+                                                    "Output device EQ (active)"
+                                                } else {
+                                                    "Output device EQ"
+                                                })
+                                                .aria_expanded(dev_eq_open)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.toggle_device_eq_drawer(&eq_uid, cx);
                                                 })),
@@ -1938,6 +2248,12 @@ impl MeowSoundView {
                                                 "{} ▾",
                                                 truncate_label(&out_name, 22)
                                             ))
+                                            .accessibility_label(format!(
+                                                "Output device: {out_name}"
+                                            ))
+                                            .aria_expanded(
+                                                self.open_picker == Some(OpenPicker::SystemOutput),
+                                            )
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.toggle_picker(OpenPicker::SystemOutput, cx);
                                             })),
@@ -1954,6 +2270,8 @@ impl MeowSoundView {
                                     .xsmall()
                                     .ghost()
                                     .label(if out_muted { "Muted" } else { "Vol" })
+                                    .accessibility_label("Mute output volume")
+                                    .toggled(out_muted)
                                     .on_click(cx.listener(move |this, _, _, _| {
                                         if let Some(uid) = this.snapshot.default_output_uid.clone()
                                         {
@@ -1965,7 +2283,12 @@ impl MeowSoundView {
                                         }
                                     })),
                             )
-                            .child(div().flex_1().child(Slider::new(&self.out_slider)))
+                            .child(
+                                div().flex_1().child(
+                                    Slider::new(&self.out_slider)
+                                        .accessibility_label(format!("Output volume, {out_name}")),
+                                ),
+                            )
                             .child(
                                 div()
                                     .w(px(36.0))
@@ -1998,6 +2321,8 @@ impl MeowSoundView {
                                     .xsmall()
                                     .ghost()
                                     .label(format!("{in_name} ▾"))
+                                    .accessibility_label(format!("Input device: {in_name}"))
+                                    .aria_expanded(self.open_picker == Some(OpenPicker::SystemInput))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.toggle_picker(OpenPicker::SystemInput, cx);
                                     })),
@@ -2013,6 +2338,8 @@ impl MeowSoundView {
                                     .xsmall()
                                     .ghost()
                                     .label(if in_muted { "Muted" } else { "Mic" })
+                                    .accessibility_label("Mute mic")
+                                    .toggled(in_muted)
                                     .on_click(cx.listener(move |this, _, _, _| {
                                         if let Some(uid) = this.snapshot.default_input_uid.clone()
                                         {
@@ -2024,7 +2351,12 @@ impl MeowSoundView {
                                         }
                                     })),
                             )
-                            .child(div().flex_1().child(Slider::new(&self.in_slider)))
+                            .child(
+                                div().flex_1().child(
+                                    Slider::new(&self.in_slider)
+                                        .accessibility_label(format!("Input volume, {in_name}")),
+                                ),
+                            )
                             .child(
                                 div()
                                     .w(px(36.0))
@@ -2056,6 +2388,8 @@ impl MeowSoundView {
                                     .xsmall()
                                     .ghost()
                                     .label(format!("{sys_name} ▾"))
+                                    .accessibility_label(format!("Sound effects device: {sys_name}"))
+                                    .aria_expanded(self.open_picker == Some(OpenPicker::SystemAlert))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.toggle_picker(OpenPicker::SystemAlert, cx);
                                     })),
@@ -2073,7 +2407,12 @@ impl MeowSoundView {
                                     .text_color(muted)
                                     .child("Alert"),
                             )
-                            .child(div().flex_1().child(Slider::new(&self.alert_slider)))
+                            .child(
+                                div().flex_1().child(
+                                    Slider::new(&self.alert_slider)
+                                        .accessibility_label("Alert volume"),
+                                ),
+                            )
                             .child(
                                 div()
                                     .w(px(36.0))
@@ -2093,21 +2432,25 @@ impl MeowSoundView {
         drawer: &EqDrawerState,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let pal = Palette::new(cx);
+        let chip = ChipColors::new(cx);
         let theme = cx.theme();
         let border = theme.border;
         let bg = theme.background;
         let fg = theme.foreground;
-        let muted = theme.muted_foreground;
+        let muted = pal.muted;
         let accent = theme.accent;
         let accent_fg = theme.accent_foreground;
 
         let app_key = row.info.app_key.clone();
+        let app_name = row.info.display_name.clone();
         let eq_enabled = row.rule.eq_enabled;
         let mono_downmix = row.rule.mono_downmix;
         let bal_pct = drawer.last_synced_balance_pct;
         let bal_label = format_balance_label(bal_pct);
         let active_preset = row.rule.eq_preset.as_deref();
         let custom_presets = self.snapshot.config.custom_eq_presets.clone();
+        let preset_limit_reached = self.custom_preset_limit_reached();
         let current_bands = row.rule.eq_bands_db;
 
         let k_toggle = app_key.clone();
@@ -2147,6 +2490,7 @@ impl MeowSoundView {
                                                 .xsmall()
                                                 .ghost()
                                                 .label("Center")
+                                                .accessibility_label("Center balance")
                                                 .on_click(cx.listener(move |this, _, _, _| {
                                                     this.engine.send(EngineCommand::SetAppBalance {
                                                         app_key: k_bal_reset.clone(),
@@ -2175,7 +2519,12 @@ impl MeowSoundView {
                             .items_center()
                             .gap_1p5()
                             .child(div().text_xs().text_color(muted).child("L"))
-                            .child(div().flex_1().child(Slider::new(&drawer.balance_slider)))
+                            .child(
+                                div().flex_1().child(
+                                    Slider::new(&drawer.balance_slider)
+                                        .accessibility_label(format!("{app_name} balance")),
+                                ),
+                            )
                             .child(div().text_xs().text_color(muted).child("R")),
                     ),
             )
@@ -2204,9 +2553,20 @@ impl MeowSoundView {
                                 Button::new(("eq-save-toggle", row_idx))
                                     .xsmall()
                                     .ghost()
+                                    .disabled(preset_limit_reached && !self.saving_preset)
                                     .label(if self.saving_preset { "Cancel" } else { "+ Save" })
+                                    .accessibility_label(if self.saving_preset {
+                                        "Cancel saving custom preset".to_owned()
+                                    } else if preset_limit_reached {
+                                        format!(
+                                            "Save custom preset unavailable, limit of {MAX_CUSTOM_EQ_PRESETS} presets reached"
+                                        )
+                                    } else {
+                                        "Save custom preset".to_owned()
+                                    })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.saving_preset = !this.saving_preset;
+                                        this.preset_save_error = None;
                                         if this.saving_preset {
                                             let fh = this.preset_name_input.update(cx, |inp, cx| {
                                                 inp.set_value(String::new(), window, cx);
@@ -2243,25 +2603,7 @@ impl MeowSoundView {
                                 .flex_1()
                                 .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
                                     if ev.keystroke.key == "enter" {
-                                        let name = this
-                                            .preset_name_input
-                                            .read(cx)
-                                            .value()
-                                            .trim()
-                                            .to_owned();
-                                        let live_bands = this
-                                            .snapshot
-                                            .apps
-                                            .iter()
-                                            .find(|a| a.info.app_key == k_save_enter)
-                                            .map_or(current_bands, |a| a.rule.eq_bands_db);
-                                        this.saving_preset = false;
-                                        this.engine.send(EngineCommand::SaveCustomEqPreset {
-                                            name,
-                                            gains_db: live_bands,
-                                            apply_to_app: Some(k_save_enter.clone()),
-                                        });
-                                        cx.notify();
+                                        this.save_custom_preset(&k_save_enter, current_bands, cx);
                                     }
                                 }))
                                 .child(Input::new(&self.preset_name_input).xsmall()),
@@ -2270,30 +2612,21 @@ impl MeowSoundView {
                             Button::new(("eq-save-confirm", row_idx))
                                 .xsmall()
                                 .primary()
+                                .disabled(preset_limit_reached)
                                 .label("Save")
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    let name = this
-                                        .preset_name_input
-                                        .read(cx)
-                                        .value()
-                                        .trim()
-                                        .to_owned();
-                                    let live_bands = this
-                                        .snapshot
-                                        .apps
-                                        .iter()
-                                        .find(|a| a.info.app_key == k_save_apply)
-                                        .map_or(current_bands, |a| a.rule.eq_bands_db);
-                                    this.saving_preset = false;
-                                    this.engine.send(EngineCommand::SaveCustomEqPreset {
-                                        name,
-                                        gains_db: live_bands,
-                                        apply_to_app: Some(k_save_apply.clone()),
-                                    });
-                                    cx.notify();
+                                    this.save_custom_preset(&k_save_apply, current_bands, cx);
                                 })),
                         ),
                 )
+                .when_some(self.preset_save_error.clone(), |el, msg| {
+                    el.child(div().text_xs().text_color(pal.warning_text).child(msg))
+                })
+            })
+            .when(preset_limit_reached, |el| {
+                el.child(div().text_xs().text_color(muted).child(format!(
+                    "Limit of {MAX_CUSTOM_EQ_PRESETS} presets reached. Delete one to save another."
+                )))
             })
             // Built-in presets
             .child(
@@ -2305,27 +2638,21 @@ impl MeowSoundView {
                             .iter()
                             .filter(|p| p.id != "flat")
                             .map(|preset| {
-                                let is_selected = active_preset == Some(preset.id);
                                 let k_p = app_key.clone();
                                 let pid = preset.id.to_owned();
-                                div()
-                                    .id(SharedString::from(format!("eq-preset-{app_key}-{pid}")))
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .border_1()
-                                    .border_color(if is_selected { accent } else { border })
-                                    .when(is_selected, |d| d.bg(accent).text_color(accent_fg))
-                                    .when(!is_selected, |d| d.text_color(fg))
-                                    .child(compact_preset_label(preset.id, preset.name))
-                                    .on_click(cx.listener(move |this, _, _, _| {
-                                        this.engine.send(EngineCommand::ApplyAppEqPreset {
-                                            app_key: k_p.clone(),
-                                            preset_id: pid.clone(),
-                                        });
-                                    }))
+                                render_preset_chip(
+                                    SharedString::from(format!("eq-preset-{app_key}-{pid}")),
+                                    compact_preset_label(preset.id, preset.name),
+                                    format!("{} EQ preset", preset.name),
+                                    active_preset == Some(preset.id),
+                                    chip,
+                                )
+                                .on_click(cx.listener(move |this, _, _, _| {
+                                    this.engine.send(EngineCommand::ApplyAppEqPreset {
+                                        app_key: k_p.clone(),
+                                        preset_id: pid.clone(),
+                                    });
+                                }))
                             }),
                     ),
             )
@@ -2338,6 +2665,10 @@ impl MeowSoundView {
                             let k_p = app_key.clone();
                             let pid_apply = preset.id.clone();
                             let pid_del = preset.id.clone();
+                            let del_pending = matches!(
+                                &self.pending_confirm,
+                                Some(PendingConfirm::DeletePreset(id)) if *id == preset.id
+                            );
                             h_flex()
                                 .items_center()
                                 .gap_0p5()
@@ -2354,6 +2685,12 @@ impl MeowSoundView {
                                             "eq-custom-apply-{app_key}-{}",
                                             preset.id
                                         )))
+                                        .accessible_toggle(
+                                            Role::RadioButton,
+                                            format!("{} EQ preset", preset.name),
+                                            is_selected,
+                                            chip.ring,
+                                        )
                                         .cursor_pointer()
                                         .max_w(px(120.0))
                                         .overflow_hidden()
@@ -2373,15 +2710,48 @@ impl MeowSoundView {
                                             "eq-custom-del-{app_key}-{}",
                                             preset.id
                                         )))
+                                        .accessible_control(
+                                            Role::Button,
+                                            if del_pending {
+                                                format!("Confirm delete preset {}", preset.name)
+                                            } else {
+                                                format!("Delete preset {}", preset.name)
+                                            },
+                                            chip.ring,
+                                        )
+                                        .text_tooltip(if del_pending {
+                                            "Click again to delete"
+                                        } else {
+                                            "Delete preset"
+                                        })
                                         .cursor_pointer()
-                                        .pl_0p5()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .min_w(px(24.0))
+                                        .h(px(24.0))
+                                        .my(px(-4.0))
+                                        .rounded_sm()
                                         .text_xs()
-                                        .text_color(if is_selected { accent_fg } else { muted })
-                                        .child("×")
-                                        .on_click(cx.listener(move |this, _, _, _| {
-                                            this.engine.send(EngineCommand::DeleteCustomEqPreset {
-                                                preset_id: pid_del.clone(),
-                                            });
+                                        .text_color(if del_pending {
+                                            pal.danger_text
+                                        } else if is_selected {
+                                            accent_fg
+                                        } else {
+                                            muted
+                                        })
+                                        .child(if del_pending { "Delete?" } else { "×" })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if this.arm_or_confirm(
+                                                PendingConfirm::DeletePreset(pid_del.clone()),
+                                                cx,
+                                            ) {
+                                                this.engine.send(
+                                                    EngineCommand::DeleteCustomEqPreset {
+                                                        preset_id: pid_del.clone(),
+                                                    },
+                                                );
+                                            }
                                         })),
                                 )
                         }),
@@ -2396,27 +2766,7 @@ impl MeowSoundView {
                     .gap_0p5()
                     .pt_1()
                     .children(drawer.bands.iter().enumerate().map(|(b_idx, entry)| {
-                        let db_txt = format_eq_db(entry.last_synced);
-                        v_flex()
-                            .items_center()
-                            .flex_1()
-                            .gap_0p5()
-                            .child(div().text_xs().text_color(muted).child(db_txt))
-                            .child(
-                                div()
-                                    .w(px(22.0))
-                                    .h(px(74.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(Slider::new(&entry.slider).vertical().h(px(74.0))),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(EQ_LABELS[b_idx]),
-                            )
+                        render_eq_band_column(entry, b_idx, 74.0, &app_name, muted)
                     })),
             )
     }
@@ -2427,14 +2777,17 @@ impl MeowSoundView {
         drawer: &AuDrawerState,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let pal = Palette::new(cx);
         let theme = cx.theme();
         let bg = theme.background;
         let secondary = theme.secondary;
         let border = theme.border;
         let fg = theme.foreground;
-        let muted = theme.muted_foreground;
+        let muted = pal.muted;
+        let ring = theme.ring;
 
         let app_key = row.info.app_key.clone();
+        let app_name = row.info.display_name.clone();
         let denoise_enabled = row.rule.denoise_enabled;
         let denoise_pct = drawer.last_synced_denoise_pct.round().clamp(0.0, 100.0);
         let denoise_is_bypassed = !denoise_strength_is_active(denoise_pct / 100.0);
@@ -2446,7 +2799,7 @@ impl MeowSoundView {
         let denoise_paused_hint =
             row.rule.has_active_denoise() && row.info.is_playing_output && !row.denoise_live;
         let k_dn_toggle = app_key.clone();
-        let dn_tag_toggle = drawer.denoise_drag_tag.clone();
+        let dn_key_toggle = DragKey::Denoise(app_key.clone());
         let slots = &row.rule.au_effects;
         let total_slots = slots.len();
         let can_add = total_slots < MAX_AU_SLOTS && !self.snapshot.available_au_effects.is_empty();
@@ -2459,7 +2812,7 @@ impl MeowSoundView {
             .border_color(border)
             .bg(bg)
             .gap_1p5()
-            // Built-in Voice Denoise (RNNoise) output noise cancellation
+            // Built-in Voice Denoise output noise cancellation
             .child(
                 v_flex()
                     .pb_1p5()
@@ -2475,11 +2828,10 @@ impl MeowSoundView {
                                 Switch::new(SharedString::from(format!("dn-toggle-{app_key}")))
                                     .small()
                                     .checked(denoise_enabled)
-                                    .label("Voice Denoise (RNNoise)")
+                                    .label("Voice Denoise")
                                     .on_change(cx.listener(move |this, checked: &bool, _, _| {
                                         if !*checked
-                                            && this.dragging_slider.as_deref()
-                                                == Some(dn_tag_toggle.as_str())
+                                            && this.dragging_slider.as_ref() == Some(&dn_key_toggle)
                                         {
                                             this.cancel_active_drag();
                                         }
@@ -2512,7 +2864,13 @@ impl MeowSoundView {
                                 .items_center()
                                 .gap_2()
                                 .child(div().text_xs().text_color(muted).child("Strength"))
-                                .child(div().flex_1().child(Slider::new(&drawer.denoise_slider))),
+                                .child(
+                                    div().flex_1().child(
+                                        Slider::new(&drawer.denoise_slider).accessibility_label(
+                                            format!("{app_name} voice denoise strength"),
+                                        ),
+                                    ),
+                                ),
                         )
                     }),
             )
@@ -2534,6 +2892,12 @@ impl MeowSoundView {
                             .outline()
                             .disabled(!can_add && !drawer.adding)
                             .label(if drawer.adding { "Close" } else { "+ Add AU" })
+                            .accessibility_label(if drawer.adding {
+                                "Close Audio Unit list"
+                            } else {
+                                "Add Audio Unit effect"
+                            })
+                            .aria_expanded(drawer.adding)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(ref mut d) = this.au_drawer {
                                     d.adding = !d.adding;
@@ -2565,6 +2929,11 @@ impl MeowSoundView {
                                     .id(SharedString::from(format!(
                                         "au-pick-{k_click}-{fx_idx}"
                                     )))
+                                    .accessible_control(
+                                        Role::Button,
+                                        format!("Add {} by {}", fx.name, fx.manufacturer),
+                                        ring,
+                                    )
                                     .items_center()
                                     .justify_between()
                                     .gap_2()
@@ -2589,14 +2958,21 @@ impl MeowSoundView {
                                             .child(mfr),
                                     )
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(ref mut d) = this.au_drawer {
-                                            d.adding = false;
+                                        let accepted =
+                                            this.engine.send(EngineCommand::AddAppAuEffect {
+                                                app_key: k_click.clone(),
+                                                id: fx_id,
+                                                name: fx_name.clone(),
+                                            });
+                                        if accepted {
+                                            if let Some(ref mut d) = this.au_drawer {
+                                                d.adding = false;
+                                            }
+                                            this.app_action_error = None;
+                                        } else {
+                                            this.app_action_error =
+                                                Some(ENGINE_BUSY_MSG.to_owned());
                                         }
-                                        this.engine.send(EngineCommand::AddAppAuEffect {
-                                            app_key: k_click.clone(),
-                                            id: fx_id,
-                                            name: fx_name.clone(),
-                                        });
                                         cx.notify();
                                     }))
                             },
@@ -2616,11 +2992,27 @@ impl MeowSoundView {
                 let key_remove = app_key.clone();
                 let params_meta = self.snapshot.au_param_cache.get(&slot.id);
                 let danger = theme.danger;
-                let status_badge: Option<String> = match row.au_slot_statuses.get(slot_idx).copied()
-                {
-                    Some(AuSlotStatus::FailedInit) => Some("Failed".to_owned()),
-                    Some(AuSlotStatus::Faulted(n)) => Some(format!("Fault ({n})")),
-                    _ => None,
+                let slot_name = slot.name.clone();
+                let remove_pending = matches!(
+                    &self.pending_confirm,
+                    Some(PendingConfirm::RemoveAu { app_key: k, slot })
+                        if *k == app_key && *slot == slot_id
+                );
+                let status_badge: Option<(String, String)> = if slot.quarantined {
+                    Some((
+                        "Quarantined".to_owned(),
+                        format!("{slot_name} quarantined after a crash; enable to retry"),
+                    ))
+                } else {
+                    match row.au_slot_statuses.get(slot_idx).copied() {
+                        Some(AuSlotStatus::FailedInit) => {
+                            Some(("Failed".to_owned(), format!("{slot_name} failed")))
+                        }
+                        Some(AuSlotStatus::Faulted(n)) => {
+                            Some((format!("Fault ({n})"), format!("{slot_name} fault ({n})")))
+                        }
+                        _ => None,
+                    }
                 };
                 v_flex()
                     .p_1p5()
@@ -2645,7 +3037,7 @@ impl MeowSoundView {
                                             "au-en-{app_key}-{slot_id}"
                                         )))
                                         .small()
-                                        .checked(slot.enabled)
+                                        .checked(slot.enabled && !slot.quarantined)
                                         .label(slot.name.clone())
                                         .on_change(cx.listener(
                                             move |this, checked: &bool, _, _| {
@@ -2659,15 +3051,21 @@ impl MeowSoundView {
                                             },
                                         )),
                                     )
-                                    .when_some(status_badge, |el, txt| {
+                                    .when_some(status_badge, |el, (txt, a11y)| {
                                         el.child(
                                             div()
+                                                .id(SharedString::from(format!(
+                                                    "au-status-{app_key}-{slot_id}"
+                                                )))
+                                                .role(Role::Label)
+                                                .aria_label(a11y.clone())
+                                                .text_tooltip(a11y)
                                                 .flex_shrink_0()
                                                 .px_1()
                                                 .rounded_sm()
                                                 .bg(danger)
                                                 .text_xs()
-                                                .text_color(bg)
+                                                .text_color(pal.on_status)
                                                 .child(txt),
                                         )
                                     }),
@@ -2684,15 +3082,14 @@ impl MeowSoundView {
                                             )))
                                             .xsmall()
                                             .ghost()
+                                            .min_w(px(24.0))
                                             .label("↑")
+                                            .accessibility_label(format!("Move {slot_name} up"))
+                                            .tooltip("Move up")
                                             .on_click(cx.listener(move |this, _, _, _| {
-                                                if this
-                                                    .dragging_slider
-                                                    .as_deref()
-                                                    .is_some_and(|k| k.starts_with("__au_"))
-                                                {
-                                                    this.cancel_active_drag();
-                                                }
+                                                this.cancel_drag_if(|k| {
+                                                    matches!(k, DragKey::AuParam { .. })
+                                                });
                                                 this.engine.send(EngineCommand::MoveAppAuEffect {
                                                     app_key: key_move_up.clone(),
                                                     instance_id: slot_id,
@@ -2708,15 +3105,14 @@ impl MeowSoundView {
                                             )))
                                             .xsmall()
                                             .ghost()
+                                            .min_w(px(24.0))
                                             .label("↓")
+                                            .accessibility_label(format!("Move {slot_name} down"))
+                                            .tooltip("Move down")
                                             .on_click(cx.listener(move |this, _, _, _| {
-                                                if this
-                                                    .dragging_slider
-                                                    .as_deref()
-                                                    .is_some_and(|k| k.starts_with("__au_"))
-                                                {
-                                                    this.cancel_active_drag();
-                                                }
+                                                this.cancel_drag_if(|k| {
+                                                    matches!(k, DragKey::AuParam { .. })
+                                                });
                                                 this.engine.send(EngineCommand::MoveAppAuEffect {
                                                     app_key: key_move_down.clone(),
                                                     instance_id: slot_id,
@@ -2730,16 +3126,35 @@ impl MeowSoundView {
                                             "au-rm-{app_key}-{slot_id}"
                                         )))
                                         .xsmall()
-                                        .ghost()
-                                        .label("×")
-                                        .on_click(cx.listener(move |this, _, _, _| {
-                                            if this
-                                                .dragging_slider
-                                                .as_deref()
-                                                .is_some_and(|k| k.starts_with("__au_"))
-                                            {
-                                                this.cancel_active_drag();
+                                        .min_w(px(24.0))
+                                        .min_h(px(24.0))
+                                        .my(px(-2.0))
+                                        .when(remove_pending, ButtonVariants::danger)
+                                        .when(!remove_pending, ButtonVariants::ghost)
+                                        .label(if remove_pending { "Remove?" } else { "×" })
+                                        .accessibility_label(if remove_pending {
+                                            format!("Confirm remove {slot_name}")
+                                        } else {
+                                            format!("Remove {slot_name}")
+                                        })
+                                        .tooltip(if remove_pending {
+                                            "Click again to remove"
+                                        } else {
+                                            "Remove effect"
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if !this.arm_or_confirm(
+                                                PendingConfirm::RemoveAu {
+                                                    app_key: key_remove.clone(),
+                                                    slot: slot_id,
+                                                },
+                                                cx,
+                                            ) {
+                                                return;
                                             }
+                                            this.cancel_drag_if(|k| {
+                                                matches!(k, DragKey::AuParam { .. })
+                                            });
                                             this.engine.send(EngineCommand::RemoveAppAuEffect {
                                                 app_key: key_remove.clone(),
                                                 instance_id: slot_id,
@@ -2750,6 +3165,7 @@ impl MeowSoundView {
                     )
                     .when_some(params_meta, |el, list| {
                         let comp_id = slot.id;
+                        let slot_name = slot.name.clone();
                         el.children(list.iter().take(MAX_AU_EXPOSED_PARAMS).filter_map(move |p| {
                             let slider_entry = drawer.param_sliders.get(&(slot_id, comp_id, p.id))?;
                             let val_txt = format_au_param_value(
@@ -2781,7 +3197,10 @@ impl MeowSoundView {
                                                     .child(val_txt),
                                             ),
                                     )
-                                    .child(Slider::new(&slider_entry.slider)),
+                                    .child(
+                                        Slider::new(&slider_entry.slider)
+                                            .accessibility_label(format!("{slot_name} {}", p.name)),
+                                    ),
                             )
                         }))
                     })
@@ -2794,13 +3213,11 @@ impl MeowSoundView {
         drawer: &DeviceEqDrawerState,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let muted = Palette::new(cx).muted;
+        let chip = ChipColors::new(cx);
         let theme = cx.theme();
         let bg = theme.background;
         let border = theme.border;
-        let fg = theme.foreground;
-        let muted = theme.muted_foreground;
-        let accent = theme.accent;
-        let accent_fg = theme.accent_foreground;
 
         let uid = drawer.device_uid.clone();
         let cfg = self.snapshot.config.device_eq_for(&uid);
@@ -2841,6 +3258,7 @@ impl MeowSoundView {
                             .xsmall()
                             .ghost()
                             .label("Flat")
+                            .accessibility_label("Flat device EQ")
                             .on_click(cx.listener(move |this, _, _, _| {
                                 this.engine.send(EngineCommand::ResetDeviceEq {
                                     uid: u_flat.clone(),
@@ -2855,22 +3273,16 @@ impl MeowSoundView {
                         .iter()
                         .filter(|p| p.id != "flat")
                         .map(|preset| {
-                            let is_selected = active_preset == Some(preset.id);
                             let u_p = uid.clone();
                             let pid = preset.id.to_owned();
-                            div()
-                                .id(SharedString::from(format!("dev-eq-preset-{pid}")))
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
-                                .cursor_pointer()
-                                .text_xs()
-                                .border_1()
-                                .border_color(if is_selected { accent } else { border })
-                                .when(is_selected, |d| d.bg(accent).text_color(accent_fg))
-                                .when(!is_selected, |d| d.text_color(fg))
-                                .child(compact_preset_label(preset.id, preset.name))
-                                .on_click(cx.listener(move |this, _, _, _| {
+                            render_preset_chip(
+                                SharedString::from(format!("dev-eq-preset-{pid}")),
+                                compact_preset_label(preset.id, preset.name),
+                                format!("{} device EQ preset", preset.name),
+                                active_preset == Some(preset.id),
+                                chip,
+                            )
+                            .on_click(cx.listener(move |this, _, _, _| {
                                     this.engine.send(EngineCommand::ApplyDeviceEqPreset {
                                         uid: u_p.clone(),
                                         preset_id: pid.clone(),
@@ -2884,25 +3296,16 @@ impl MeowSoundView {
                 el.child(
                     h_flex().flex_wrap().gap_1().children(custom_presets.iter().map(
                         |preset| {
-                            let is_selected = active_preset == Some(preset.id.as_str());
                             let u_p = uid.clone();
                             let pid = preset.id.clone();
-                            div()
-                                .id(SharedString::from(format!(
-                                    "dev-eq-custom-{}",
-                                    preset.id
-                                )))
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
-                                .cursor_pointer()
-                                .text_xs()
-                                .border_1()
-                                .border_color(if is_selected { accent } else { border })
-                                .when(is_selected, |d| d.bg(accent).text_color(accent_fg))
-                                .when(!is_selected, |d| d.text_color(fg))
-                                .child(preset.name.clone())
-                                .on_click(cx.listener(move |this, _, _, _| {
+                            render_preset_chip(
+                                SharedString::from(format!("dev-eq-custom-{}", preset.id)),
+                                preset.name.clone(),
+                                format!("{} device EQ preset", preset.name),
+                                active_preset == Some(preset.id.as_str()),
+                                chip,
+                            )
+                            .on_click(cx.listener(move |this, _, _, _| {
                                     this.engine.send(EngineCommand::ApplyDeviceEqPreset {
                                         uid: u_p.clone(),
                                         preset_id: pid.clone(),
@@ -2920,27 +3323,7 @@ impl MeowSoundView {
                     .gap_0p5()
                     .pt_1()
                     .children(drawer.bands.iter().enumerate().map(|(b_idx, entry)| {
-                        let db_txt = format_eq_db(entry.last_synced);
-                        v_flex()
-                            .items_center()
-                            .flex_1()
-                            .gap_0p5()
-                            .child(div().text_xs().text_color(muted).child(db_txt))
-                            .child(
-                                div()
-                                    .w(px(22.0))
-                                    .h(px(66.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(Slider::new(&entry.slider).vertical().h(px(66.0))),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(EQ_LABELS[b_idx]),
-                            )
+                        render_eq_band_column(entry, b_idx, 66.0, device_name, muted)
                     })),
             )
     }
@@ -2995,11 +3378,13 @@ impl MeowSoundView {
         row: &AppMixerRow,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let pal = Palette::new(cx);
         let border = cx.theme().border;
         let bg = cx.theme().background;
         let secondary = cx.theme().secondary;
         let fg = cx.theme().foreground;
-        let muted_fg = cx.theme().muted_foreground;
+        let muted_fg = pal.muted;
+        let marker_muted = cx.theme().muted_foreground;
         let warning = cx.theme().warning;
         let danger = cx.theme().danger;
         let success = cx.theme().success;
@@ -3052,7 +3437,8 @@ impl MeowSoundView {
             .map(|d| self.render_au_drawer(row, d, cx).into_any_element());
 
         let peak = row.vu.mono_peak().clamp(0.0, 1.0);
-        let meter_color = if peak > 0.85 {
+        let clipping = peak > 0.85;
+        let meter_color = if clipping {
             danger
         } else if peak > 0.65 {
             warning
@@ -3088,16 +3474,21 @@ impl MeowSoundView {
             None
         };
 
-        let slider_el = self
-            .app_sliders
-            .get(&app_key)
-            .map(|e| Slider::new(&e.slider));
+        let slider_el = self.app_sliders.get(&app_key).map(|e| {
+            Slider::new(&e.slider).accessibility_label(format!("{} volume", row.info.display_name))
+        });
         let icon_el = self.render_app_icon(row, cx);
         let is_pinned = row.is_pinned;
         let launch_target = launchable_bid.map(|bid| (bid, row.info.bundle_path.clone()));
         let pin_key = app_key.clone();
-        let pin_name = row.info.display_name.clone();
+        let app_name = row.info.display_name.clone();
+        let pin_name = app_name.clone();
         let pin_bundle = row.info.bundle_path.clone();
+        let reset_pending = matches!(
+            &self.pending_confirm,
+            Some(PendingConfirm::ResetApp(k)) if *k == app_key
+        );
+        let route_open = self.open_picker.as_ref() == Some(&picker_key);
 
         v_flex()
             .id(SharedString::from(format!("app-row-{app_key}")))
@@ -3139,7 +3530,7 @@ impl MeowSoundView {
                                         .flex_shrink_0()
                                         .bg(if is_warn { warning } else { bg })
                                         .text_xs()
-                                        .text_color(if is_warn { bg } else { muted_fg })
+                                        .text_color(if is_warn { pal.on_status } else { muted_fg })
                                         .child(txt),
                                 )
                             })
@@ -3151,7 +3542,7 @@ impl MeowSoundView {
                                         .flex_shrink_0()
                                         .bg(success)
                                         .text_xs()
-                                        .text_color(bg)
+                                        .text_color(pal.on_status)
                                         .child("DENOISE"),
                                 )
                             }),
@@ -3164,54 +3555,44 @@ impl MeowSoundView {
                             .child(
                                 div()
                                     .id(SharedString::from(format!("star-app-{app_key}")))
-                                    .px_1()
+                                    .accessible_toggle(
+                                        Role::Button,
+                                        format!("Pin {app_name} to favorites"),
+                                        is_pinned,
+                                        pal.ring,
+                                    )
+                                    .text_tooltip(if is_pinned {
+                                        "Unpin from favorites"
+                                    } else {
+                                        "Pin to favorites"
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .min_w(px(24.0))
+                                    .h(px(24.0))
+                                    .my(px(-2.0))
+                                    .rounded_sm()
                                     .cursor_pointer()
                                     .text_xs()
-                                    .text_color(if is_pinned { warning } else { muted_fg })
+                                    .text_color(if is_pinned { pal.warning_text } else { muted_fg })
                                     .child(if is_pinned { "★" } else { "☆" })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.app_action_error = None;
                                         if is_pinned {
-                                            if !this.engine.try_send(EngineCommand::UnpinApp {
-                                                app_key: pin_key.clone(),
-                                            }) {
-                                                this.app_action_error =
-                                                    Some("Engine busy; please retry.".to_owned());
-                                            }
-                                            cx.notify();
+                                            this.request_unpin(
+                                                pin_key.clone(),
+                                                PinFeedback::AppRow,
+                                                cx,
+                                            );
                                         } else {
-                                            let (tx, rx) = std::sync::mpsc::sync_channel(1);
-                                            if !this.engine.try_send(EngineCommand::PinApp {
-                                                app_key: pin_key.clone(),
-                                                display_name: pin_name.clone(),
-                                                bundle_path: pin_bundle.clone(),
-                                                reply: Some(tx),
-                                            }) {
-                                                this.app_action_error =
-                                                    Some("Engine busy; please retry.".to_owned());
-                                                cx.notify();
-                                                return;
-                                            }
-                                            cx.notify();
-                                            cx.spawn(async move |this, cx| {
-                                                let outcome = cx
-                                                    .background_executor()
-                                                    .spawn(async move {
-                                                        rx.recv_timeout(Duration::from_secs(3))
-                                                            .unwrap_or_else(|_| {
-                                                                Err("Timed out saving favorite."
-                                                                    .to_owned())
-                                                            })
-                                                    })
-                                                    .await;
-                                                let _ = this.update(cx, |view, cx| {
-                                                    if let Err(msg) = outcome {
-                                                        view.app_action_error = Some(msg);
-                                                        cx.notify();
-                                                    }
-                                                });
-                                            })
-                                            .detach();
+                                            this.request_pin(
+                                                pin_key.clone(),
+                                                pin_name.clone(),
+                                                pin_bundle.clone(),
+                                                None,
+                                                PinFeedback::AppRow,
+                                                cx,
+                                            );
                                         }
                                     })),
                             )
@@ -3221,6 +3602,7 @@ impl MeowSoundView {
                                         .xsmall()
                                         .ghost()
                                         .label("Start")
+                                        .accessibility_label(format!("Start {app_name}"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.app_action_error = None;
                                             let bid_bg = bid.clone();
@@ -3260,6 +3642,17 @@ impl MeowSoundView {
                                         } else {
                                             "EQ"
                                         })
+                                        .accessibility_label(if has_fx {
+                                            format!("EQ and balance for {app_name} (active)")
+                                        } else {
+                                            format!("EQ and balance for {app_name}")
+                                        })
+                                        .tooltip(if has_fx {
+                                            "EQ & balance (customized)"
+                                        } else {
+                                            "EQ & balance"
+                                        })
+                                        .aria_expanded(eq_open)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.toggle_eq_drawer(&k_eq, cx);
                                         })),
@@ -3275,6 +3668,17 @@ impl MeowSoundView {
                                         } else {
                                             "FX"
                                         })
+                                        .accessibility_label(if has_au {
+                                            format!("Effects for {app_name} (active)")
+                                        } else {
+                                            format!("Effects for {app_name}")
+                                        })
+                                        .tooltip(if has_au {
+                                            "Denoise & Audio Unit effects (active)"
+                                        } else {
+                                            "Denoise & Audio Unit effects"
+                                        })
+                                        .aria_expanded(au_open)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.toggle_au_drawer(&k_au, cx);
                                         })),
@@ -3285,9 +3689,26 @@ impl MeowSoundView {
                                 el.child(
                                     Button::new(SharedString::from(format!("reset-app-{app_key}")))
                                         .xsmall()
-                                        .ghost()
-                                        .label("Reset")
-                                        .on_click(cx.listener(move |this, _, _, _| {
+                                        .when(reset_pending, ButtonVariants::danger)
+                                        .when(!reset_pending, ButtonVariants::ghost)
+                                        .label(if reset_pending { "Confirm" } else { "Reset" })
+                                        .accessibility_label(if reset_pending {
+                                            format!("Confirm reset {app_name}")
+                                        } else {
+                                            format!("Reset {app_name}")
+                                        })
+                                        .tooltip(if reset_pending {
+                                            "Click again to reset volume, EQ & effects"
+                                        } else {
+                                            "Reset volume, EQ & effects"
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if !this.arm_or_confirm(
+                                                PendingConfirm::ResetApp(k.clone()),
+                                                cx,
+                                            ) {
+                                                return;
+                                            }
                                             this.cancel_active_drag();
                                             this.engine.send(EngineCommand::ResetApp {
                                                 app_key: k.clone(),
@@ -3301,6 +3722,11 @@ impl MeowSoundView {
                                     .xsmall()
                                     .ghost()
                                     .label(if ignored { "Unignore" } else { "Ignore" })
+                                    .accessibility_label(if ignored {
+                                        format!("Unignore {app_name}")
+                                    } else {
+                                        format!("Ignore {app_name}")
+                                    })
                                     .on_click(cx.listener(move |this, _, _, _| {
                                         this.engine.send(EngineCommand::SetAppIgnored {
                                             app_key: k.clone(),
@@ -3323,6 +3749,8 @@ impl MeowSoundView {
                                 .xsmall()
                                 .ghost()
                                 .label(if muted { "Muted" } else { "Mute" })
+                                .accessibility_label(format!("Mute {app_name}"))
+                                .toggled(muted)
                                 .on_click(cx.listener(move |this, _, _, _| {
                                     this.engine.send(EngineCommand::SetAppMute {
                                         app_key: k_mute.clone(),
@@ -3361,7 +3789,7 @@ impl MeowSoundView {
                                         .bg(if is_boosted {
                                             warning.opacity(0.90)
                                         } else {
-                                            muted_fg.opacity(0.55)
+                                            marker_muted.opacity(0.55)
                                         }),
                                 )
                                 .children(slider_el)
@@ -3390,23 +3818,45 @@ impl MeowSoundView {
                                 .w(px(42.0))
                                 .text_right()
                                 .text_xs()
-                                .text_color(if is_boosted { warning } else { muted_fg })
+                                .text_color(if is_boosted { pal.warning_text } else { muted_fg })
                                 .child(format!("{pct:.0}%")),
                         ),
                 )
                 .when(row.is_tapped, |el| {
                     el.child(
-                        div()
-                            .h(px(3.0))
-                            .w_full()
-                            .rounded_full()
-                            .bg(bg)
+                        h_flex()
+                            .id(SharedString::from(format!("meter-{app_key}")))
+                            .role(Role::Meter)
+                            .aria_label(format!("{app_name} level"))
+                            .aria_min_numeric_value(0.0)
+                            .aria_max_numeric_value(100.0)
+                            .aria_numeric_value(f64::from((peak * 100.0).round()))
+                            .when(clipping, |m| m.aria_value("Clipping"))
+                            .items_center()
+                            .gap_1()
                             .child(
                                 div()
-                                    .h_full()
-                                    .w(gpui_kit::relative(peak))
+                                    .flex_1()
+                                    .h(px(3.0))
                                     .rounded_full()
-                                    .bg(meter_color),
+                                    .bg(bg)
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(gpui_kit::relative(peak))
+                                            .rounded_full()
+                                            .bg(meter_color),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(24.0))
+                                    .text_right()
+                                    .text_size(px(9.0))
+                                    .line_height(px(10.0))
+                                    .font_weight(gpui_kit::FontWeight::BOLD)
+                                    .text_color(pal.danger_text)
+                                    .when(clipping, |d| d.child("CLIP")),
                             ),
                     )
                 })
@@ -3420,6 +3870,8 @@ impl MeowSoundView {
                                 .xsmall()
                                 .ghost()
                                 .label(format!("{route_label} ▾"))
+                                .accessibility_label(format!("{app_name} route: {route_label}"))
+                                .aria_expanded(route_open)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.toggle_picker(k_route.clone(), cx);
                                 })),
@@ -3432,17 +3884,24 @@ impl MeowSoundView {
     }
 
     fn render_output_group_row(
+        &self,
         idx: usize,
         group: &OutputGroupStatus,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let pal = Palette::new(cx);
         let theme = cx.theme();
         let border = theme.border;
         let secondary = theme.secondary;
         let bg = theme.background;
         let fg = theme.foreground;
-        let muted = theme.muted_foreground;
+        let muted = pal.muted;
         let warning = theme.warning;
+        let delete_pending = matches!(
+            &self.pending_confirm,
+            Some(PendingConfirm::DeleteGroup(id)) if *id == group.id
+        );
+        let group_name = group.name.clone();
 
         let live_n = group.active_member_uids.len();
         let total_n = group.configured_member_uids.len();
@@ -3486,7 +3945,11 @@ impl MeowSoundView {
                                     .rounded_sm()
                                     .bg(if group.is_active { bg } else { warning })
                                     .text_xs()
-                                    .text_color(if group.is_active { muted } else { bg })
+                                    .text_color(if group.is_active {
+                                        muted
+                                    } else {
+                                        pal.on_status
+                                    })
                                     .child(status_txt),
                             )
                             .when(has_hfp, |el| {
@@ -3496,7 +3959,7 @@ impl MeowSoundView {
                                         .rounded_sm()
                                         .bg(warning)
                                         .text_xs()
-                                        .text_color(bg)
+                                        .text_color(pal.on_status)
                                         .child("BT 16kHz"),
                                 )
                             }),
@@ -3509,6 +3972,7 @@ impl MeowSoundView {
                                     .xsmall()
                                     .ghost()
                                     .label("Edit")
+                                    .accessibility_label(format!("Edit group {group_name}"))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         let name = edit_group.name.clone();
                                         this.group_name_input.update(cx, |inp, cx| {
@@ -3519,6 +3983,7 @@ impl MeowSoundView {
                                             selected_uids: edit_group
                                                 .configured_member_uids
                                                 .clone(),
+                                            save_error: None,
                                         });
                                         cx.notify();
                                     })),
@@ -3526,18 +3991,30 @@ impl MeowSoundView {
                             .child(
                                 Button::new(("og-del", idx))
                                     .xsmall()
-                                    .ghost()
-                                    .label("Delete")
-                                    .on_click(cx.listener(move |this, _, _, _| {
-                                        this.engine.send(EngineCommand::DeleteOutputGroup {
-                                            group_id: del_id.clone(),
-                                        });
+                                    .when(delete_pending, ButtonVariants::danger)
+                                    .when(!delete_pending, ButtonVariants::ghost)
+                                    .label(if delete_pending { "Confirm" } else { "Delete" })
+                                    .accessibility_label(if delete_pending {
+                                        format!("Confirm delete group {group_name}")
+                                    } else {
+                                        format!("Delete group {group_name}")
+                                    })
+                                    .when(delete_pending, |b| b.tooltip("Click again to delete"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.arm_or_confirm(
+                                            PendingConfirm::DeleteGroup(del_id.clone()),
+                                            cx,
+                                        ) {
+                                            this.engine.send(EngineCommand::DeleteOutputGroup {
+                                                group_id: del_id.clone(),
+                                            });
+                                        }
                                     })),
                             ),
                     ),
             )
             .when(has_hfp, |el| {
-                el.child(div().text_xs().text_color(warning).child(format!(
+                el.child(div().text_xs().text_color(pal.warning_text).child(format!(
                     "Bluetooth HFP 16 kHz mono active on: {}",
                     group.bt_hfp_degraded_names.join(", ")
                 )))
@@ -3549,12 +4026,14 @@ impl MeowSoundView {
         editor: &GroupEditorState,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let pal = Palette::new(cx);
         let theme = cx.theme();
         let secondary = theme.secondary;
         let fg = theme.foreground;
-        let muted = theme.muted_foreground;
+        let muted = pal.muted;
         let accent = theme.accent;
         let accent_fg = theme.accent_foreground;
+        let ring = theme.ring;
 
         let eligible = self.eligible_group_members();
         let live_uid_set: HashSet<&str> = eligible.iter().map(|d| d.uid.as_str()).collect();
@@ -3565,8 +4044,8 @@ impl MeowSoundView {
             .filter(|u| !live_uid_set.contains(u.as_str()))
             .cloned()
             .collect();
-        let can_save = !editor.selected_uids.is_empty();
-        let warning = theme.warning;
+        let group_limit_reached = self.output_group_limit_reached(editor.editing_id.as_deref());
+        let can_save = !editor.selected_uids.is_empty() && !group_limit_reached;
 
         v_flex()
             .p_2()
@@ -3604,6 +4083,12 @@ impl MeowSoundView {
                 );
                 div()
                     .id(("og-member", d_idx))
+                    .accessible_toggle(
+                        Role::CheckBox,
+                        format!("{} ({:.0} kHz)", dev.name, dev.sample_rate / 1000.0),
+                        is_checked,
+                        ring,
+                    )
                     .px_2()
                     .py_1()
                     .rounded_sm()
@@ -3631,12 +4116,17 @@ impl MeowSoundView {
                         let uid_click = uid.clone();
                         div()
                             .id(("og-offline-member", o_idx))
+                            .accessible_control(
+                                Role::Button,
+                                format!("Remove offline member {uid}"),
+                                ring,
+                            )
                             .px_2()
                             .py_1()
                             .rounded_sm()
                             .cursor_pointer()
                             .text_xs()
-                            .text_color(warning)
+                            .text_color(pal.warning_text)
                             .child(format!("☑ Offline ({uid}) — click to remove"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(ref mut ed) = this.group_editor {
@@ -3646,6 +4136,14 @@ impl MeowSoundView {
                             }))
                     }),
             )
+            .when(group_limit_reached, |el| {
+                el.child(div().text_xs().text_color(muted).child(format!(
+                    "Limit of {MAX_OUTPUT_GROUPS} groups reached. Delete one to add another."
+                )))
+            })
+            .when_some(editor.save_error.clone(), |el, msg| {
+                el.child(div().text_xs().text_color(pal.warning_text).child(msg))
+            })
             .child(
                 h_flex()
                     .justify_end()
@@ -3668,10 +4166,12 @@ impl MeowSoundView {
                             .disabled(!can_save)
                             .label("Save Group")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                let Some(ed) = this.group_editor.take() else {
+                                let Some(ed) = this.group_editor.as_ref() else {
                                     return;
                                 };
-                                if ed.selected_uids.is_empty() {
+                                if ed.selected_uids.is_empty()
+                                    || this.output_group_limit_reached(ed.editing_id.as_deref())
+                                {
                                     return;
                                 }
                                 let typed =
@@ -3697,16 +4197,21 @@ impl MeowSoundView {
                                 } else {
                                     typed
                                 };
-                                let editing_id = ed.editing_id;
+                                let editing_id = ed.editing_id.clone();
                                 let id = editing_id.clone().unwrap_or_default();
-                                this.engine.send(EngineCommand::SaveOutputGroup {
+                                let accepted = this.engine.send(EngineCommand::SaveOutputGroup {
                                     editing_id,
                                     group: OutputGroupConfig {
                                         id,
                                         name,
-                                        member_uids: ed.selected_uids,
+                                        member_uids: ed.selected_uids.clone(),
                                     },
                                 });
+                                if accepted {
+                                    this.group_editor = None;
+                                } else if let Some(ref mut ed) = this.group_editor {
+                                    ed.save_error = Some(ENGINE_BUSY_MSG.to_owned());
+                                }
                                 cx.notify();
                             })),
                     ),
@@ -3720,11 +4225,12 @@ impl MeowSoundView {
         binding: HotkeyBinding,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let pal = Palette::new(cx);
         let theme = cx.theme();
         let border = theme.border;
         let secondary = theme.secondary;
         let fg = theme.foreground;
-        let muted_fg = theme.muted_foreground;
+        let muted_fg = pal.muted;
         let accent = theme.accent;
         let accent_fg = theme.accent_foreground;
 
@@ -3742,6 +4248,11 @@ impl MeowSoundView {
         } else {
             binding.format_display()
         };
+        let pill_a11y = if is_recording {
+            format!("{label} shortcut: recording, press a new shortcut")
+        } else {
+            format!("{label} shortcut: {pill_text}")
+        };
 
         h_flex()
             .items_center()
@@ -3756,6 +4267,8 @@ impl MeowSoundView {
             .child(
                 div()
                     .id(pill_id)
+                    .accessible_toggle(Role::Button, pill_a11y, is_recording, pal.ring)
+                    .aria_description("Click to record a new shortcut; Esc cancels")
                     .px_2()
                     .py_0p5()
                     .rounded_sm()
@@ -3790,11 +4303,12 @@ impl MeowSoundView {
         priority_uids: &[String],
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let pal = Palette::new(cx);
         let theme = cx.theme();
         let border = theme.border;
         let secondary = theme.secondary;
         let fg = theme.foreground;
-        let muted = theme.muted_foreground;
+        let muted = pal.muted;
 
         let scope = if is_input { "in" } else { "out" };
         let switch_label = if is_input {
@@ -3859,6 +4373,7 @@ impl MeowSoundView {
                                 })
                                 .unwrap_or(uid.as_str())
                                 .to_owned();
+                            let spoken_name = display_name.clone();
                             let uid_key = uid.clone();
 
                             h_flex()
@@ -3913,35 +4428,17 @@ impl MeowSoundView {
                                                 )))
                                                 .xsmall()
                                                 .ghost()
+                                                .min_w(px(24.0))
                                                 .label("↑")
+                                                .accessibility_label(format!(
+                                                    "Move {spoken_name} up"
+                                                ))
+                                                .tooltip("Move up")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    let list = if is_input {
-                                                        &mut this
-                                                            .snapshot
-                                                            .config
-                                                            .device_priority
-                                                            .input_priority_uids
-                                                    } else {
-                                                        &mut this
-                                                            .snapshot
-                                                            .config
-                                                            .device_priority
-                                                            .output_priority_uids
-                                                    };
-                                                    if let Some(pos) =
-                                                        list.iter().position(|u| u == &uid_up)
-                                                        && pos > 0
-                                                    {
-                                                        list.swap(pos - 1, pos);
-                                                        cx.notify();
-                                                    }
-                                                    this.engine.send(
-                                                        EngineCommand::EditDevicePriority {
-                                                            is_input,
-                                                            edit: DevicePriorityEdit::MoveUp(
-                                                                uid_up.clone(),
-                                                            ),
-                                                        },
+                                                    this.edit_device_priority(
+                                                        is_input,
+                                                        &DevicePriorityEdit::MoveUp(uid_up.clone()),
+                                                        cx,
                                                     );
                                                 })),
                                             )
@@ -3954,35 +4451,19 @@ impl MeowSoundView {
                                                 )))
                                                 .xsmall()
                                                 .ghost()
+                                                .min_w(px(24.0))
                                                 .label("↓")
+                                                .accessibility_label(format!(
+                                                    "Move {spoken_name} down"
+                                                ))
+                                                .tooltip("Move down")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    let list = if is_input {
-                                                        &mut this
-                                                            .snapshot
-                                                            .config
-                                                            .device_priority
-                                                            .input_priority_uids
-                                                    } else {
-                                                        &mut this
-                                                            .snapshot
-                                                            .config
-                                                            .device_priority
-                                                            .output_priority_uids
-                                                    };
-                                                    if let Some(pos) =
-                                                        list.iter().position(|u| u == &uid_dn)
-                                                        && pos + 1 < list.len()
-                                                    {
-                                                        list.swap(pos, pos + 1);
-                                                        cx.notify();
-                                                    }
-                                                    this.engine.send(
-                                                        EngineCommand::EditDevicePriority {
-                                                            is_input,
-                                                            edit: DevicePriorityEdit::MoveDown(
-                                                                uid_dn.clone(),
-                                                            ),
-                                                        },
+                                                    this.edit_device_priority(
+                                                        is_input,
+                                                        &DevicePriorityEdit::MoveDown(
+                                                            uid_dn.clone(),
+                                                        ),
+                                                        cx,
                                                     );
                                                 })),
                                             )
@@ -3993,31 +4474,18 @@ impl MeowSoundView {
                                             )))
                                             .xsmall()
                                             .ghost()
+                                            .min_w(px(24.0))
                                             .label("×")
+                                            .accessibility_label(format!(
+                                                "Remove {spoken_name} from priority list"
+                                            ))
+                                            .tooltip("Remove from list")
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                let list = if is_input {
-                                                    &mut this
-                                                        .snapshot
-                                                        .config
-                                                        .device_priority
-                                                        .input_priority_uids
-                                                } else {
-                                                    &mut this
-                                                        .snapshot
-                                                        .config
-                                                        .device_priority
-                                                        .output_priority_uids
-                                                };
-                                                list.retain(|u| u != &uid_key);
-                                                this.engine.send(
-                                                    EngineCommand::EditDevicePriority {
-                                                        is_input,
-                                                        edit: DevicePriorityEdit::Remove(
-                                                            uid_key.clone(),
-                                                        ),
-                                                    },
+                                                this.edit_device_priority(
+                                                    is_input,
+                                                    &DevicePriorityEdit::Remove(uid_key.clone()),
+                                                    cx,
                                                 );
-                                                cx.notify();
                                             })),
                                         ),
                                 )
@@ -4033,6 +4501,11 @@ impl MeowSoundView {
                             let uid_add = uid.clone();
                             div()
                                 .id(SharedString::from(format!("prio-add-{scope}-{uid}")))
+                                .accessible_control(
+                                    Role::Button,
+                                    format!("Add {name} to priority list"),
+                                    pal.ring,
+                                )
                                 .px_1p5()
                                 .py_0p5()
                                 .rounded_sm()
@@ -4043,27 +4516,11 @@ impl MeowSoundView {
                                 .text_color(muted)
                                 .child(format!("+ {name}"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    let list = if is_input {
-                                        &mut this
-                                            .snapshot
-                                            .config
-                                            .device_priority
-                                            .input_priority_uids
-                                    } else {
-                                        &mut this
-                                            .snapshot
-                                            .config
-                                            .device_priority
-                                            .output_priority_uids
-                                    };
-                                    if !list.iter().any(|u| u == &uid_add) {
-                                        list.push(uid_add.clone());
-                                        cx.notify();
-                                    }
-                                    this.engine.send(EngineCommand::EditDevicePriority {
+                                    this.edit_device_priority(
                                         is_input,
-                                        edit: DevicePriorityEdit::Add(uid_add.clone()),
-                                    });
+                                        &DevicePriorityEdit::Add(uid_add.clone()),
+                                        cx,
+                                    );
                                 }))
                         })),
                 )
@@ -4071,9 +4528,8 @@ impl MeowSoundView {
     }
 
     fn render_device_priority_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let border = theme.border;
-        let muted = theme.muted_foreground;
+        let border = cx.theme().border;
+        let muted = Palette::new(cx).muted;
         let prio = &self.snapshot.config.device_priority;
 
         v_flex()
@@ -4106,11 +4562,12 @@ impl MeowSoundView {
     }
 
     fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = Palette::new(cx);
         let theme = cx.theme();
         let border = theme.border;
-        let muted_fg = theme.muted_foreground;
-        let danger = theme.danger;
-        let warning = theme.warning;
+        let muted_fg = pal.muted;
+        let danger = pal.danger_text;
+        let warning = pal.warning_text;
         let keep_calls = self.snapshot.config.keep_volume_during_calls;
         let auto_bypass = self.snapshot.config.auto_bypass_calls;
         let show_daemons = self.show_daemons;
@@ -4128,13 +4585,16 @@ impl MeowSoundView {
             .output_groups
             .iter()
             .enumerate()
-            .map(|(i, g)| Self::render_output_group_row(i, g, cx).into_any_element())
+            .map(|(i, g)| self.render_output_group_row(i, g, cx).into_any_element())
             .collect();
         let editor_el = self
             .group_editor
             .as_ref()
             .map(|ed| self.render_group_editor(ed, cx).into_any_element());
         let login_err = self.login_item_error.clone();
+        let group_limit_reached = self.output_group_limit_reached(None);
+        let hidden_limit_reached =
+            self.snapshot.config.hidden_device_uids.len() >= MAX_HIDDEN_DEVICE_UIDS;
 
         v_flex()
             .id("settings-scroll")
@@ -4231,14 +4691,21 @@ impl MeowSoundView {
                             .checked(self.snapshot.config.global_hotkeys_enabled)
                             .label("Global shortcuts")
                             .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                if !this.engine.send(EngineCommand::SetGlobalHotkeysEnabled(*checked))
+                                {
+                                    this.hotkey_record_hint = Some(ENGINE_BUSY_MSG.to_owned());
+                                    cx.notify();
+                                    return;
+                                }
                                 if !*checked {
                                     this.stop_hotkey_recording(cx);
+                                }
+                                if this.recording_hotkey.is_none() {
+                                    this.hotkey_record_hint = None;
                                 }
                                 this.snapshot.config.global_hotkeys_enabled = *checked;
                                 let bindings = this.current_hotkey_bindings();
                                 crate::apply_hotkeys_now(cx, *checked, bindings);
-                                this.engine
-                                    .send(EngineCommand::SetGlobalHotkeysEnabled(*checked));
                                 cx.notify();
                             })),
                     )
@@ -4257,8 +4724,16 @@ impl MeowSoundView {
                                     .xsmall()
                                     .ghost()
                                     .label("Reset")
+                                    .accessibility_label("Reset shortcuts to defaults")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.stop_hotkey_recording(cx);
+                                        if !this.engine.send(EngineCommand::ResetHotkeysToDefault) {
+                                            this.hotkey_record_hint =
+                                                Some(ENGINE_BUSY_MSG.to_owned());
+                                            cx.notify();
+                                            return;
+                                        }
+                                        this.hotkey_record_hint = None;
                                         this.snapshot.config.popover_hotkey =
                                             HotkeyBinding::default_popover();
                                         this.snapshot.config.mute_hotkey =
@@ -4275,7 +4750,6 @@ impl MeowSoundView {
                                             this.snapshot.config.global_hotkeys_enabled,
                                             bindings,
                                         );
-                                        this.engine.send(EngineCommand::ResetHotkeysToDefault);
                                         cx.notify();
                                     })),
                             )
@@ -4318,7 +4792,9 @@ impl MeowSoundView {
                     )),
             )
             .when_some(self.hotkey_record_hint.clone(), |el, msg| {
-                let is_warn = msg.starts_with("Already") || msg.starts_with("Unsupported");
+                let is_warn = msg.starts_with("Already")
+                    || msg.starts_with("Unsupported")
+                    || msg.starts_with("Engine busy");
                 el.child(
                     div()
                         .text_xs()
@@ -4341,10 +4817,7 @@ impl MeowSoundView {
                             .checked(self.snapshot.config.super_volume_keys_enabled)
                             .label("Super Volume Keys (F10/F11/F12 on HDMI/DAC)")
                             .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                if !this
-                                    .engine
-                                    .try_send(EngineCommand::SetSuperVolumeKeysEnabled(*checked))
-                                {
+                                if !this.engine.send(EngineCommand::SetSuperVolumeKeysEnabled(*checked)) {
                                     return;
                                 }
                                 this.snapshot.config.super_volume_keys_enabled = *checked;
@@ -4381,7 +4854,7 @@ impl MeowSoundView {
                                                     "Media key tap inactive — click Retry to re-enable."
                                                         .to_owned()
                                                 } else {
-                                                    "Accessibility permission needed for F10/F11/F12."
+                                                    "Accessibility permission needed for F10/F11/F12. macOS grants this broadly (system-wide input monitoring and control); MeowSound only reads the volume/mute media keys."
                                                         .to_owned()
                                                 }
                                             })),
@@ -4419,7 +4892,7 @@ impl MeowSoundView {
                         })
                         .when(healthy, |inner| {
                             inner.child(div().text_xs().text_color(muted_fg).child(
-                                "Accessibility granted — intercepts F10/F11/F12 only when active output lacks hardware volume.",
+                                "Accessibility granted — intercepts F10/F11/F12 only when active output lacks hardware volume. Revoke anytime in System Settings › Privacy & Security › Accessibility.",
                             ))
                         })
                     }),
@@ -4444,7 +4917,15 @@ impl MeowSoundView {
                             Button::new("og-new-btn")
                                 .xsmall()
                                 .outline()
+                                .disabled(group_limit_reached)
                                 .label("+ New Group")
+                                .accessibility_label(if group_limit_reached {
+                                    format!(
+                                        "New Output Group unavailable, limit of {MAX_OUTPUT_GROUPS} groups reached"
+                                    )
+                                } else {
+                                    "New Output Group".to_owned()
+                                })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.group_name_input.update(cx, |inp, cx| {
                                         inp.set_value(String::new(), window, cx);
@@ -4458,6 +4939,7 @@ impl MeowSoundView {
                                     this.group_editor = Some(GroupEditorState {
                                         editing_id: None,
                                         selected_uids: default_uids,
+                                        save_error: None,
                                     });
                                     cx.notify();
                                 })),
@@ -4471,6 +4953,11 @@ impl MeowSoundView {
                         .text_color(muted_fg)
                         .child("Play to multiple speakers/headphones at once. Offline Bluetooth devices auto-evict cleanly."),
                 )
+            })
+            .when(group_limit_reached && editor_el.is_none(), |el| {
+                el.child(div().text_xs().text_color(muted_fg).child(format!(
+                    "Limit of {MAX_OUTPUT_GROUPS} groups reached. Delete one to add another."
+                )))
             })
             .children(group_rows)
             .children(editor_el)
@@ -4487,6 +4974,11 @@ impl MeowSoundView {
                     .text_color(muted_fg)
                     .child("DEVICE VISIBILITY"),
             )
+            .when(hidden_limit_reached, |el| {
+                el.child(div().text_xs().text_color(muted_fg).child(format!(
+                    "Limit of {MAX_HIDDEN_DEVICE_UIDS} hidden devices reached. Show one to hide another."
+                )))
+            })
             .children(
                 self.snapshot
                     .devices
@@ -4527,7 +5019,18 @@ impl MeowSoundView {
                                 Button::new(("dev-vis-btn", v_idx))
                                     .xsmall()
                                     .ghost()
+                                    .disabled(!hidden && hidden_limit_reached)
                                     .label(if hidden { "Show" } else { "Hide" })
+                                    .accessibility_label(if hidden {
+                                        format!("Show {} in pickers", dev.name)
+                                    } else if hidden_limit_reached {
+                                        format!(
+                                            "Hide {} unavailable, limit of {MAX_HIDDEN_DEVICE_UIDS} hidden devices reached",
+                                            dev.name
+                                        )
+                                    } else {
+                                        format!("Hide {} from pickers", dev.name)
+                                    })
                                     .on_click(cx.listener(move |this, _, _, _| {
                                         this.engine.send(EngineCommand::SetDeviceHidden {
                                             uid: uid.clone(),
@@ -4589,14 +5092,15 @@ impl MeowSoundView {
             )
     }
     fn render_add_app_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = Palette::new(cx);
         let theme = cx.theme();
         let border = theme.border;
         let bg = theme.background;
         let secondary = theme.secondary;
         let fg = theme.foreground;
-        let muted = theme.muted_foreground;
-        let warning = theme.warning;
-        let danger = theme.danger;
+        let muted = pal.muted;
+        let warning = pal.warning_text;
+        let danger = pal.danger_text;
 
         let query = self.add_app_search.read(cx).value().trim().to_lowercase();
         let matches: Vec<InstalledAppInfo> = self
@@ -4650,6 +5154,7 @@ impl MeowSoundView {
                         let pin_key = app_key.clone();
                         let pin_name = app.display_name.clone();
                         let pin_path = app.bundle_path.clone();
+                        let a11y_name = app.display_name.clone();
                         let start_key = app_key.clone();
                         let start_name = app.display_name.clone();
                         let start_path = app.bundle_path.clone();
@@ -4703,66 +5208,37 @@ impl MeowSoundView {
                                                 .xsmall()
                                                 .ghost()
                                                 .label("Start")
+                                                .accessibility_label(format!(
+                                                    "Pin and start {a11y_name}"
+                                                ))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    let (tx, rx) =
-                                                        std::sync::mpsc::sync_channel(1);
-                                                    if !this.engine.try_send(
-                                                        EngineCommand::PinApp {
-                                                            app_key: start_key.clone(),
-                                                            display_name: start_name.clone(),
-                                                            bundle_path: Some(start_path.clone()),
-                                                            reply: Some(tx),
-                                                        },
-                                                    ) {
-                                                        this.add_app_error = Some(
-                                                            "Engine busy; please retry.".to_owned(),
-                                                        );
-                                                        cx.notify();
-                                                        return;
-                                                    }
-                                                    this.add_app_error = None;
-                                                    let bid_bg = start_key.clone();
-                                                    let path_bg = start_path.clone();
-                                                    cx.spawn(async move |this, cx| {
-                                                        let res = cx
-                                                            .background_executor()
-                                                            .spawn(async move {
-                                                                let pin_res = rx
-                                                                    .recv_timeout(
-                                                                        Duration::from_secs(3),
-                                                                    )
-                                                                    .unwrap_or_else(|_| {
-                                                                        Err(
-                                                                            "Timed out saving favorite."
-                                                                                .to_owned(),
-                                                                        )
-                                                                    });
-                                                                pin_res?;
-                                                                launch_app_bundle(
-                                                                    &bid_bg,
-                                                                    Some(path_bg.as_path()),
-                                                                )
-                                                            })
-                                                            .await;
-                                                        let _ = this.update(cx, |view, cx| {
-                                                            match res {
-                                                                Ok(()) => {
-                                                                    view.close_add_app_picker();
-                                                                }
-                                                                Err(msg) => {
-                                                                    view.add_app_error = Some(msg);
-                                                                }
-                                                            }
-                                                            cx.notify();
-                                                        });
-                                                    })
-                                                    .detach();
+                                                    this.request_pin(
+                                                        start_key.clone(),
+                                                        start_name.clone(),
+                                                        Some(start_path.clone()),
+                                                        Some((
+                                                            start_key.clone(),
+                                                            start_path.clone(),
+                                                        )),
+                                                        PinFeedback::AddPicker,
+                                                        cx,
+                                                    );
                                                 })),
                                         )
                                     })
                                     .child(
                                         div()
                                             .id(SharedString::from(format!("add-pin-{app_key}")))
+                                            .accessible_toggle(
+                                                Role::Button,
+                                                format!("Pin {a11y_name} to favorites"),
+                                                already_pinned,
+                                                pal.ring,
+                                            )
+                                            .flex()
+                                            .items_center()
+                                            .min_h(px(24.0))
+                                            .my(px(-4.0))
                                             .px_1p5()
                                             .py_0p5()
                                             .rounded_sm()
@@ -4775,64 +5251,21 @@ impl MeowSoundView {
                                                 "☆ Pin"
                                             })
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.add_app_error = None;
                                                 if already_pinned {
-                                                    if !this.engine.try_send(
-                                                        EngineCommand::UnpinApp {
-                                                            app_key: pin_key.clone(),
-                                                        },
-                                                    ) {
-                                                        this.add_app_error = Some(
-                                                            "Engine busy; please retry.".to_owned(),
-                                                        );
-                                                    }
-                                                    cx.notify();
+                                                    this.request_unpin(
+                                                        pin_key.clone(),
+                                                        PinFeedback::AddPicker,
+                                                        cx,
+                                                    );
                                                 } else {
-                                                    let (tx, rx) =
-                                                        std::sync::mpsc::sync_channel(1);
-                                                    if !this.engine.try_send(
-                                                        EngineCommand::PinApp {
-                                                            app_key: pin_key.clone(),
-                                                            display_name: pin_name.clone(),
-                                                            bundle_path: Some(pin_path.clone()),
-                                                            reply: Some(tx),
-                                                        },
-                                                    ) {
-                                                        this.add_app_error = Some(
-                                                            "Engine busy; please retry.".to_owned(),
-                                                        );
-                                                        cx.notify();
-                                                        return;
-                                                    }
-                                                    cx.notify();
-                                                    cx.spawn(async move |this, cx| {
-                                                        let outcome = cx
-                                                            .background_executor()
-                                                            .spawn(async move {
-                                                                rx.recv_timeout(
-                                                                    Duration::from_secs(3),
-                                                                )
-                                                                .unwrap_or_else(|_| {
-                                                                    Err(
-                                                                        "Timed out saving favorite."
-                                                                            .to_owned(),
-                                                                    )
-                                                                })
-                                                            })
-                                                            .await;
-                                                        let _ = this.update(cx, |view, cx| {
-                                                            match outcome {
-                                                                Ok(()) => {
-                                                                    view.close_add_app_picker();
-                                                                }
-                                                                Err(msg) => {
-                                                                    view.add_app_error = Some(msg);
-                                                                }
-                                                            }
-                                                            cx.notify();
-                                                        });
-                                                    })
-                                                    .detach();
+                                                    this.request_pin(
+                                                        pin_key.clone(),
+                                                        pin_name.clone(),
+                                                        Some(pin_path.clone()),
+                                                        None,
+                                                        PinFeedback::AddPicker,
+                                                        cx,
+                                                    );
                                                 }
                                             })),
                                     ),
@@ -4858,7 +5291,8 @@ impl Render for MeowSoundView {
         let fg = cx.theme().foreground;
         let border = cx.theme().border;
         let secondary = cx.theme().secondary;
-        let muted_fg = cx.theme().muted_foreground;
+        let pal = Palette::new(cx);
+        let muted_fg = pal.muted;
 
         let apps = self.visible_apps();
 
@@ -4888,7 +5322,7 @@ impl Render for MeowSoundView {
                     .py_1()
                     .rounded_sm()
                     .text_xs()
-                    .text_color(cx.theme().danger)
+                    .text_color(pal.danger_text)
                     .child(msg)
                     .into_any_element()
             });
@@ -4927,6 +5361,12 @@ impl Render for MeowSoundView {
                                                 } else {
                                                     "+ Add"
                                                 })
+                                                .accessibility_label(if self.add_app_open {
+                                                    "Done adding apps"
+                                                } else {
+                                                    "Add app"
+                                                })
+                                                .aria_expanded(self.add_app_open)
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     if this.add_app_open {
                                                         this.close_add_app_picker();
@@ -4968,6 +5408,8 @@ impl Render for MeowSoundView {
 
         v_flex()
             .id("meowsound-root")
+            .role(Role::Group)
+            .aria_label("MeowSound")
             .track_focus(&self.focus_handle)
             .size_full()
             .bg(bg)
@@ -5063,6 +5505,16 @@ impl Render for MeowSoundView {
                         cx.notify();
                         return;
                     }
+                    if !this.engine.send(EngineCommand::SetHotkeyBinding {
+                        slot,
+                        binding: candidate,
+                    }) {
+                        this.hotkey_record_hint = Some(
+                            "Engine busy — press the shortcut again (Esc to cancel)".to_owned(),
+                        );
+                        cx.notify();
+                        return;
+                    }
                     match slot {
                         HotkeySlot::Popover => this.snapshot.config.popover_hotkey = candidate,
                         HotkeySlot::Mute => this.snapshot.config.mute_hotkey = candidate,
@@ -5081,15 +5533,26 @@ impl Render for MeowSoundView {
                         this.snapshot.config.global_hotkeys_enabled,
                         bindings,
                     );
-                    this.engine.send(EngineCommand::SetHotkeyBinding {
-                        slot,
-                        binding: candidate,
-                    });
                     cx.notify();
                     return;
                 }
+                if ev.keystroke.key == "tab" {
+                    let mods = ev.keystroke.modifiers;
+                    if !(mods.platform || mods.control || mods.alt) {
+                        if mods.shift {
+                            window.focus_prev(cx);
+                        } else {
+                            window.focus_next(cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
                 if ev.keystroke.key == "escape" {
-                    if this.add_app_open {
+                    if this.pending_confirm.is_some() {
+                        this.clear_pending_confirm();
+                        cx.notify();
+                    } else if this.add_app_open {
                         this.close_add_app_picker();
                         cx.notify();
                     } else if this.au_drawer.as_ref().is_some_and(|d| d.adding) {
@@ -5103,6 +5566,9 @@ impl Render for MeowSoundView {
                     } else if this.open_picker.is_some() {
                         this.open_picker = None;
                         cx.notify();
+                    } else if this.group_editor.is_some() {
+                        this.group_editor = None;
+                        cx.notify();
                     } else if !this.pinned {
                         this.set_visible(false, window, cx);
                     }
@@ -5112,6 +5578,101 @@ impl Render for MeowSoundView {
             .children(perm_banner)
             .child(body)
     }
+}
+
+#[derive(Clone, Copy)]
+struct ChipColors {
+    accent: Hsla,
+    accent_fg: Hsla,
+    border: Hsla,
+    fg: Hsla,
+    ring: Hsla,
+}
+
+impl ChipColors {
+    fn new(cx: &App) -> Self {
+        let theme = cx.theme();
+        Self {
+            accent: theme.accent,
+            accent_fg: theme.accent_foreground,
+            border: theme.border,
+            fg: theme.foreground,
+            ring: theme.ring,
+        }
+    }
+}
+
+/// Selectable EQ preset pill shared by the per-app and per-device EQ drawers.
+fn render_preset_chip(
+    id: SharedString,
+    label: impl Into<SharedString>,
+    a11y_label: impl Into<SharedString>,
+    selected: bool,
+    colors: ChipColors,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let label: SharedString = label.into();
+    div()
+        .id(id)
+        .accessible_toggle(Role::RadioButton, a11y_label, selected, colors.ring)
+        .px_1p5()
+        .py_0p5()
+        .rounded_sm()
+        .cursor_pointer()
+        .text_xs()
+        .border_1()
+        .border_color(if selected {
+            colors.accent
+        } else {
+            colors.border
+        })
+        .when(selected, |d| {
+            d.bg(colors.accent).text_color(colors.accent_fg)
+        })
+        .when(!selected, |d| d.text_color(colors.fg))
+        .child(label)
+}
+
+/// Spoken band name for screen readers, e.g. `"1k"` → `"1 kHz"`.
+fn eq_band_spoken(b_idx: usize) -> String {
+    let label = EQ_LABELS[b_idx];
+    label
+        .strip_suffix('k')
+        .map_or_else(|| format!("{label} Hz"), |khz| format!("{khz} kHz"))
+}
+
+/// One vertical EQ band: gain readout, 24 px-wide slider hit area, and frequency label.
+fn render_eq_band_column(
+    entry: &EqBandSliderEntry,
+    b_idx: usize,
+    height: f32,
+    owner: &str,
+    muted: Hsla,
+) -> impl IntoElement {
+    v_flex()
+        .items_center()
+        .flex_1()
+        .gap_0p5()
+        .child(
+            div()
+                .text_xs()
+                .text_color(muted)
+                .child(format_eq_db(entry.last_synced)),
+        )
+        .child(
+            div()
+                .w(px(24.0))
+                .h(px(height))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    Slider::new(&entry.slider)
+                        .vertical()
+                        .h(px(height))
+                        .accessibility_label(format!("{owner} EQ {}", eq_band_spoken(b_idx))),
+                ),
+        )
+        .child(div().text_xs().text_color(muted).child(EQ_LABELS[b_idx]))
 }
 
 /// Compact single-row pill label for the 376pt popover while preserving canonical preset names in `meow-sound-dsp`.
@@ -5256,6 +5817,45 @@ mod tests {
         assert_eq!(format_au_param_value(12.5, "Hz"), "12.5 Hz");
         assert_eq!(format_au_param_value(1000.0, "Hz"), "1000 Hz");
         assert_eq!(format_au_param_value(f32::NAN, "dB"), "0");
+    }
+
+    fn contrast_ratio(a: u32, b: u32) -> f64 {
+        let luminance = |c: u32| {
+            let lin = |v: u32| {
+                let v = f64::from(v) / 255.0;
+                if v <= 0.039_28 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin((c >> 16) & 0xff) + 0.7152 * lin((c >> 8) & 0xff) + 0.0722 * lin(c & 0xff)
+        };
+        let (la, lb) = (luminance(a), luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn light_theme_text_colours_meet_wcag_aa() {
+        const WHITE: u32 = 0xff_ff_ff;
+        const SECONDARY: u32 = 0xe5_e5_e5;
+        const WARNING_BG: u32 = 0xea_b3_08;
+        const SUCCESS_BG: u32 = 0x22_c5_5e;
+        const DANGER_BG: u32 = 0xef_44_44;
+        for text in [LIGHT_MUTED_TEXT, LIGHT_WARNING_TEXT, LIGHT_DANGER_TEXT] {
+            assert!(contrast_ratio(text, WHITE) >= 4.5);
+            assert!(contrast_ratio(text, SECONDARY) >= 4.5);
+        }
+        for badge in [WARNING_BG, SUCCESS_BG, DANGER_BG] {
+            assert!(contrast_ratio(STATUS_TEXT, badge) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn eq_band_spoken_names_use_hz_units() {
+        assert_eq!(eq_band_spoken(0), "32 Hz");
+        assert_eq!(eq_band_spoken(5), "1 kHz");
+        assert_eq!(eq_band_spoken(EQ_BAND_COUNT - 1), "16 kHz");
     }
 
     #[test]

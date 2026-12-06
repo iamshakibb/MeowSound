@@ -177,7 +177,7 @@ pub struct AuSlotSpec {
 pub struct AuSlotHandle {
     pub instance_id: u64,
     pub id: AuComponentId,
-    pub param_infos: Vec<AuParamInfo>,
+    pub(crate) param_infos: Vec<AuParamInfo>,
     enabled: AtomicBool,
     faulted: AtomicBool,
     fault_count: AtomicU32,
@@ -538,15 +538,22 @@ pub fn list_audio_unit_effects() -> Vec<AudioUnitInfo> {
             });
         }
     }
-    out.sort_by(|a, b| {
+    sort_and_dedup_units(&mut out);
+    out
+}
+
+/// Sorts by manufacturer, name, then id (case-insensitive) and keeps only the first entry per
+/// component id, even when duplicates carry different names and so are not adjacent.
+fn sort_and_dedup_units(units: &mut Vec<AudioUnitInfo>) {
+    units.sort_by(|a, b| {
         a.manufacturer
             .to_lowercase()
             .cmp(&b.manufacturer.to_lowercase())
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
             .then_with(|| a.id.cmp(&b.id))
     });
-    out.dedup_by(|a, b| a.id == b.id);
-    out
+    let mut seen = HashSet::with_capacity(units.len());
+    units.retain(|u| seen.insert(u.id));
 }
 
 /// Queries up to `MAX_AU_EXPOSED_PARAMS` real-time-writable scalar parameters for an `AudioUnit`.
@@ -1263,6 +1270,13 @@ impl Drop for HostedAu {
     }
 }
 
+/// Phase of one slot's instantiation reported by [`AuEffectChain::build_observed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuInstantiation {
+    Starting,
+    Finished,
+}
+
 /// Real-time stereo Audio Unit effect chain with pre-allocated scratch buffers (zero RT allocations).
 pub struct AuEffectChain {
     slots: Vec<HostedAu>,
@@ -1297,13 +1311,27 @@ impl AuEffectChain {
         specs: &[AuSlotSpec],
         sample_rate: f64,
     ) -> (Option<Self>, Vec<Option<Arc<AuSlotHandle>>>) {
+        Self::build_observed(specs, sample_rate, &mut |_, _| {})
+    }
+
+    /// [`Self::build`], reporting to `observer` immediately before and after each slot (by index
+    /// into `specs`) runs third-party instantiation code.
+    #[must_use]
+    pub fn build_observed(
+        specs: &[AuSlotSpec],
+        sample_rate: f64,
+        observer: &mut dyn FnMut(usize, AuInstantiation),
+    ) -> (Option<Self>, Vec<Option<Arc<AuSlotHandle>>>) {
         if specs.is_empty() {
             return (None, Vec::new());
         }
         let mut slots = Vec::new();
         let mut handles = Vec::with_capacity(specs.len().min(MAX_AU_SLOTS));
-        for spec in specs.iter().take(MAX_AU_SLOTS) {
-            match HostedAu::create(spec, sample_rate) {
+        for (idx, spec) in specs.iter().take(MAX_AU_SLOTS).enumerate() {
+            observer(idx, AuInstantiation::Starting);
+            let created = HostedAu::create(spec, sample_rate);
+            observer(idx, AuInstantiation::Finished);
+            match created {
                 Ok(hosted) => {
                     handles.push(Some(Arc::clone(&hosted.handle)));
                     slots.push(hosted);
@@ -1334,7 +1362,7 @@ impl AuEffectChain {
 
     /// True if at least one non-faulted slot is currently enabled.
     #[must_use]
-    pub fn has_any_enabled(&self) -> bool {
+    pub(crate) fn has_any_enabled(&self) -> bool {
         self.slots
             .iter()
             .any(|s| !s.faulted && s.handle.is_enabled())
@@ -1342,7 +1370,7 @@ impl AuEffectChain {
 
     /// True if at least one non-faulted slot is enabled OR still finishing a smooth fade-out.
     #[must_use]
-    pub fn is_active_or_fading(&self) -> bool {
+    pub(crate) fn is_active_or_fading(&self) -> bool {
         self.slots.iter().any(|s| {
             !s.faulted && (s.handle.is_enabled() || s.was_enabled || s.fade_out_remaining > 0)
         })
@@ -1350,7 +1378,7 @@ impl AuEffectChain {
 
     /// Advances the chain's monotonic sample clock while all slots are bypassed and marks each
     /// slot as bypassed so the next re-enable triggers `AudioUnitReset` + smooth fade-in.
-    pub fn note_bypassed_frames(&mut self, frames: usize) {
+    pub(crate) fn note_bypassed_frames(&mut self, frames: usize) {
         self.sample_time += frames as f64;
         for slot in &mut self.slots {
             slot.was_enabled = false;
@@ -1359,14 +1387,14 @@ impl AuEffectChain {
 
     /// Borrows the internal stereo planar working buffers (`len == MAX_AU_FRAMES`) so callers
     /// can stage extracted input frames with zero extra allocations.
-    pub fn staging_buffers_mut(&mut self) -> (&mut [f32], &mut [f32]) {
+    pub(crate) fn staging_buffers_mut(&mut self) -> (&mut [f32], &mut [f32]) {
         (&mut self.scratch_a_l, &mut self.scratch_a_r)
     }
 
     /// Processes `frames` (`<= MAX_AU_FRAMES`) already staged in `scratch_a_l`/`scratch_a_r`
     /// in-place through every enabled non-faulted Audio Unit slot, leaving the final stereo
     /// output in `scratch_a_l[..frames]` and `scratch_a_r[..frames]`.
-    pub fn process_staged_in_place(&mut self, frames: usize) {
+    pub(crate) fn process_staged_in_place(&mut self, frames: usize) {
         let n = frames.min(MAX_AU_FRAMES);
         if n == 0 {
             return;
@@ -1392,7 +1420,8 @@ impl AuEffectChain {
 
     /// Convenience helper for processing arbitrary-length stereo planar slices in-place
     /// (chunked to `<= MAX_AU_FRAMES`).
-    pub fn process_stereo_planar(&mut self, left: &mut [f32], right: &mut [f32]) {
+    #[cfg(test)]
+    fn process_stereo_planar(&mut self, left: &mut [f32], right: &mut [f32]) {
         let total = left.len().min(right.len());
         let mut offset = 0;
         while offset < total {
@@ -1410,7 +1439,7 @@ impl AuEffectChain {
 /// Real-time speech isolation backed by Apple's built-in Neural Engine `AUSoundIsolation`
 /// (`aufx/vois/appl`), initialized and disposed strictly off the RT thread.
 #[derive(Debug)]
-pub struct AppleSoundIsolationDenoiser {
+pub(crate) struct AppleSoundIsolationDenoiser {
     chain: AuEffectChain,
     handle: Arc<AuSlotHandle>,
     last_mix_pct: f32,
@@ -1421,7 +1450,7 @@ impl AppleSoundIsolationDenoiser {
     /// `sample_rate_hz` (`16–96 kHz` supported). Returns `None` if unavailable so callers can
     /// fall back seamlessly to pure-Rust RNNoise.
     #[must_use]
-    pub fn try_new(sample_rate_hz: f32, initial_strength: f32) -> Option<Self> {
+    pub(crate) fn try_new(sample_rate_hz: f32, initial_strength: f32) -> Option<Self> {
         let init_mix_pct = (initial_strength.clamp(0.0, 1.0) * 100.0).clamp(0.0, 100.0);
         let spec = AuSlotSpec {
             instance_id: 1,
@@ -1450,14 +1479,14 @@ impl AppleSoundIsolationDenoiser {
     }
 
     #[inline]
-    pub fn staging_buffers_mut(&mut self) -> (&mut [f32], &mut [f32]) {
+    pub(crate) fn staging_buffers_mut(&mut self) -> (&mut [f32], &mut [f32]) {
         self.chain.staging_buffers_mut()
     }
 
     /// True while non-faulted and either enabled or completing its click-free fade-out back to dry.
     #[inline]
     #[must_use]
-    pub fn is_active_or_fading(&self, params: &AtomicDenoiseParams) -> bool {
+    pub(crate) fn is_active_or_fading(&self, params: &AtomicDenoiseParams) -> bool {
         if self.handle.faulted.load(Ordering::Acquire) {
             return false;
         }
@@ -1465,12 +1494,12 @@ impl AppleSoundIsolationDenoiser {
     }
 
     #[inline]
-    pub fn note_bypassed(&mut self, frames: usize) {
+    pub(crate) fn note_bypassed(&mut self, frames: usize) {
         self.handle.set_enabled(false);
         self.chain.note_bypassed_frames(frames);
     }
 
-    pub fn process_staged_in_place(&mut self, frames: usize, params: &AtomicDenoiseParams) {
+    pub(crate) fn process_staged_in_place(&mut self, frames: usize, params: &AtomicDenoiseParams) {
         let mix = params.effective_mix();
         if mix > 0.0 {
             self.handle.set_enabled(true);
@@ -1507,6 +1536,26 @@ mod tests {
         component_subtype: u32::from_be_bytes(*b"dely"),
         component_manufacturer: u32::from_be_bytes(*b"appl"),
     };
+
+    #[test]
+    fn dedup_removes_non_adjacent_duplicate_component_ids() {
+        let unit = |manufacturer: &str, name: &str, id: AuComponentId| AudioUnitInfo {
+            id,
+            name: name.to_owned(),
+            manufacturer: manufacturer.to_owned(),
+        };
+        let mut units = vec![
+            unit("Apple", "AUDelay", APPLE_DELAY),
+            unit("Apple", "AULowpass", APPLE_LOWPASS),
+            unit("Apple", "AUPeakLimiter", APPLE_PEAK_LIMITER),
+            unit("Apple", "ZDelay Legacy", APPLE_DELAY),
+            unit("Apple", "AULowpass", APPLE_LOWPASS),
+        ];
+        sort_and_dedup_units(&mut units);
+        let ids: Vec<AuComponentId> = units.iter().map(|u| u.id).collect();
+        assert_eq!(ids, vec![APPLE_DELAY, APPLE_LOWPASS, APPLE_PEAK_LIMITER]);
+        assert_eq!(units[0].name, "AUDelay");
+    }
 
     #[test]
     fn wildcard_and_non_effect_component_ids_are_rejected() {
@@ -1588,6 +1637,38 @@ mod tests {
         assert_eq!(lim_unit(0), None, "lim_params={lim_params:?}");
         assert_eq!(lim_unit(1), Some("s"), "lim_params={lim_params:?}");
         assert_eq!(lim_unit(2), Some("dB"), "lim_params={lim_params:?}");
+    }
+
+    #[test]
+    fn observed_build_brackets_each_slot_instantiation_in_order() {
+        let spec = |instance_id, id| AuSlotSpec {
+            instance_id,
+            id,
+            enabled: true,
+            params: Vec::new(),
+        };
+        let missing = AuComponentId {
+            component_type: u32::from_be_bytes(*b"aufx"),
+            component_subtype: u32::from_be_bytes(*b"none"),
+            component_manufacturer: u32::from_be_bytes(*b"Nope"),
+        };
+        let mut events = Vec::new();
+        let (chain, handles) = AuEffectChain::build_observed(
+            &[spec(1, APPLE_LOWPASS), spec(2, missing)],
+            48_000.0,
+            &mut |idx, phase| events.push((idx, phase)),
+        );
+        assert!(chain.is_some());
+        assert!(handles[0].is_some() && handles[1].is_none());
+        assert_eq!(
+            events,
+            vec![
+                (0, AuInstantiation::Starting),
+                (0, AuInstantiation::Finished),
+                (1, AuInstantiation::Starting),
+                (1, AuInstantiation::Finished),
+            ]
+        );
     }
 
     #[test]
