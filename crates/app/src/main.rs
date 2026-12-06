@@ -23,9 +23,10 @@ use crate::macos_media_keys::{
     MediaKeyAction, MediaKeyEvent, MediaKeyTapManager, prompt_accessibility_trust,
 };
 use crate::macos_tray::{
-    POPOVER_HEIGHT, POPOVER_WIDTH, SystemPane, TrayEvent, TrayHandle, TrayIconState,
-    fallback_top_right_anchor, open_system_pane, set_accessory_activation_policy,
-    show_popover_window,
+    POPOVER_HEIGHT, POPOVER_WIDTH, ShowPopoverObserver, SystemPane, TrayEvent, TrayHandle,
+    TrayIconState, fallback_top_right_anchor, increase_contrast_enabled,
+    observe_show_popover_requests, open_system_pane, request_running_instance_popover,
+    set_accessory_activation_policy, show_popover_window,
 };
 use crate::mixer_view::{HotkeyStatusGlobal, MediaKeyStatusGlobal, MeowSoundView};
 
@@ -34,6 +35,10 @@ const VOLUME_STEP: f32 = 1.0 / 16.0;
 
 const AX_RETRY_INITIAL: Duration = Duration::from_secs(2);
 const AX_RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// Longest a second launch waits for a running instance that may be quitting to free the config;
+/// longer than the engine's 5 s graceful-shutdown budget so a relaunch during quit takes over.
+const PEER_EXIT_WAIT: Duration = Duration::from_secs(7);
 
 /// Exponential backoff for re-checking Accessibility trust while Super Volume Keys wait for a tap.
 #[derive(Debug)]
@@ -62,6 +67,7 @@ impl AxRetryBackoff {
 struct AppGlobals {
     engine: AudioEngineHandle,
     tray: Option<TrayHandle>,
+    _show_popover_observer: Option<ShowPopoverObserver>,
     hotkeys: HotKeyManager,
     media_keys: MediaKeyTapManager,
     /// Restarts the Accessibility retry backoff after the user asks to grant or retry.
@@ -70,6 +76,33 @@ struct AppGlobals {
 }
 
 impl Global for AppGlobals {}
+
+/// System Settings "Increase contrast" state last applied to the theme.
+#[derive(Debug)]
+pub struct IncreaseContrast(pub bool);
+
+impl Global for IncreaseContrast {}
+
+/// Mirrors System Settings "Increase contrast" into the theme colours so gpui-component widgets
+/// pick it up too. Call after anything that reloads the theme with `theme_reloaded` set; without
+/// it, an unchanged setting leaves the theme alone because its colours already match.
+pub fn sync_increase_contrast(cx: &mut App, theme_reloaded: bool) {
+    let enabled = increase_contrast_enabled();
+    let was_enabled = cx.try_global::<IncreaseContrast>().is_some_and(|c| c.0);
+    if !theme_reloaded && enabled == was_enabled && cx.has_global::<IncreaseContrast>() {
+        return;
+    }
+    cx.set_global(IncreaseContrast(enabled));
+    if enabled {
+        Theme::update(cx, |theme| {
+            theme.muted_foreground = theme.foreground;
+            theme.ring = theme.foreground;
+        });
+    } else if was_enabled {
+        let mode = Theme::global(cx).mode;
+        Theme::change(mode, None, cx);
+    }
+}
 
 /// Temporarily suspends or resumes Carbon global hotkeys while recording a custom shortcut.
 pub fn set_hotkeys_suspended(cx: &mut App, suspended: bool) {
@@ -202,6 +235,18 @@ fn main() {
         )
         .init();
 
+    // Subscribe before claiming the instance so a launch racing this startup is never lost.
+    let (tray_tx, tray_rx) = bounded::<TrayEvent>(16);
+    let show_popover_observer = observe_show_popover_requests(tray_tx.clone());
+    // Held from here into engine start so an overlapping launch cannot also become primary.
+    let Some(claim) = AudioEngineHandle::claim_instance(PEER_EXIT_WAIT, || {
+        tracing::info!("MeowSound is already running; asking it to show its popover");
+        request_running_instance_popover();
+    }) else {
+        tracing::info!("MeowSound is still running; exiting");
+        return;
+    };
+
     let args: Vec<String> = env::args().collect();
     login_item::sync_launch_at_login_path();
     let open_on_launch = args.iter().any(|a| a == "--open");
@@ -218,15 +263,20 @@ fn main() {
     let wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         let _ = wake_tx.try_send(());
     });
-    let engine = AudioEngineHandle::start(Some(wake_cb));
+    let engine = AudioEngineHandle::start_claimed(claim, Some(wake_cb));
     let client = engine.ui_client();
 
-    let (tray_tx, tray_rx) = bounded::<TrayEvent>(16);
     let (hotkey_tx, hotkey_rx) = bounded::<HotKeyAction>(16);
     let (media_tx, media_rx) = bounded::<MediaKeyEvent>(32);
     let (ax_kick_tx, ax_kick_rx) = bounded::<()>(1);
 
-    gpui_kit::application()
+    let application = gpui_kit::application();
+    // Opening the running app from Finder sends it a reopen event instead of launching it again.
+    let reopen_tx = tray_tx.clone();
+    application.on_reopen(move |_| {
+        let _ = reopen_tx.try_send(TrayEvent::RevealPopover);
+    });
+    application
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
@@ -235,6 +285,7 @@ fn main() {
             } else {
                 Theme::sync_system_appearance(None, cx);
             }
+            sync_increase_contrast(cx, true);
             set_accessory_activation_policy();
 
             let init_state = client.tray_and_hotkey_state();
@@ -277,6 +328,7 @@ fn main() {
             cx.set_global(AppGlobals {
                 engine,
                 tray,
+                _show_popover_observer: show_popover_observer,
                 hotkeys,
                 media_keys,
                 ax_retry_kick: ax_kick_tx,
@@ -286,7 +338,7 @@ fn main() {
             let sync_system_theme = forced_theme.is_none();
             let mut popover: Option<(gpui_kit::AnyWindowHandle, gpui_kit::Entity<MeowSoundView>)> =
                 if open_on_launch {
-                    let (x, y) = fallback_top_right_anchor();
+                    let (x, y) = current_popover_anchor(cx);
                     create_popover_window(cx, client.clone(), sync_system_theme, x, y)
                 } else {
                     None
@@ -500,7 +552,7 @@ fn main() {
                                     );
                                 }
                                 HotKeyAction::TogglePopover => {
-                                    let (anchor_x, anchor_y) = fallback_top_right_anchor();
+                                    let (anchor_x, anchor_y) = current_popover_anchor(app);
                                     toggle_popover(
                                         app,
                                         &mut popover,
@@ -531,30 +583,13 @@ fn main() {
                                 anchor_y,
                             );
                         }
-                        UiSignal::Tray(TrayEvent::ShowPopover { anchor_x, anchor_y }) => {
-                            if let Some((window_handle, view_entity)) = &popover {
-                                let res = window_handle.update(app, |_, window, app| {
-                                    view_entity.update(app, |view, cx| {
-                                        let pinned = view.is_pinned();
-                                        show_popover_window(
-                                            window, anchor_x, anchor_y, pinned, pinned,
-                                        );
-                                        view.set_visible(true, window, cx);
-                                    });
-                                });
-                                if res.is_err() {
-                                    popover = create_popover_window(
-                                        app,
-                                        client_for_events.clone(),
-                                        sync_system_theme,
-                                        anchor_x,
-                                        anchor_y,
-                                    );
-                                }
-                            } else {
-                                popover = create_popover_window(
+                        UiSignal::Tray(TrayEvent::RevealPopover) => {
+                            if !popover_visible(app, popover.as_ref()) {
+                                let (anchor_x, anchor_y) = current_popover_anchor(app);
+                                show_popover(
                                     app,
-                                    client_for_events.clone(),
+                                    &mut popover,
+                                    &client_for_events,
                                     sync_system_theme,
                                     anchor_x,
                                     anchor_y,
@@ -568,7 +603,48 @@ fn main() {
         });
 }
 
+/// Popover anchor under the status item, or the top-right of the menu bar screen when there is
+/// no tray or its status item is not on a menu bar (e.g. the menu bar is hidden).
+fn current_popover_anchor(app: &App) -> (f64, f64) {
+    app.try_global::<AppGlobals>()
+        .and_then(|g| g.tray.as_ref())
+        .map_or_else(fallback_top_right_anchor, TrayHandle::popover_anchor)
+}
+
 fn toggle_popover(
+    app: &mut App,
+    popover: &mut Option<(gpui_kit::AnyWindowHandle, gpui_kit::Entity<MeowSoundView>)>,
+    client: &meow_sound_engine::EngineClient,
+    sync_system_theme: bool,
+    anchor_x: f64,
+    anchor_y: f64,
+) {
+    if popover_visible(app, popover.as_ref()) {
+        if let Some((window_handle, view_entity)) = popover.as_ref() {
+            // The visibility check above just updated this window, so this update succeeds too.
+            let _ = window_handle.update(app, |_, window, app| {
+                view_entity.update(app, |view, cx| view.set_visible(false, window, cx));
+            });
+        }
+    } else {
+        show_popover(app, popover, client, sync_system_theme, anchor_x, anchor_y);
+    }
+}
+
+/// Whether the popover window exists and is showing. A window that can no longer be updated
+/// counts as hidden, so showing it recreates the window.
+fn popover_visible(
+    app: &mut App,
+    popover: Option<&(gpui_kit::AnyWindowHandle, gpui_kit::Entity<MeowSoundView>)>,
+) -> bool {
+    popover.is_some_and(|(window_handle, view)| {
+        window_handle
+            .update(app, |_, _, app| view.read(app).is_visible())
+            .unwrap_or(false)
+    })
+}
+
+fn show_popover(
     app: &mut App,
     popover: &mut Option<(gpui_kit::AnyWindowHandle, gpui_kit::Entity<MeowSoundView>)>,
     client: &meow_sound_engine::EngineClient,
@@ -579,13 +655,9 @@ fn toggle_popover(
     if let Some((window_handle, view_entity)) = popover.as_ref() {
         let res = window_handle.update(app, |_, window, app| {
             view_entity.update(app, |view, cx| {
-                if view.is_visible() {
-                    view.set_visible(false, window, cx);
-                } else {
-                    let pinned = view.is_pinned();
-                    show_popover_window(window, anchor_x, anchor_y, pinned, pinned);
-                    view.set_visible(true, window, cx);
-                }
+                let pinned = view.is_pinned();
+                show_popover_window(window, anchor_x, anchor_y, pinned, pinned);
+                view.set_visible(true, window, cx);
             });
         });
         if res.is_err() {
@@ -613,7 +685,10 @@ fn create_popover_window(
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: None,
-        focus: true,
+        // `show_popover_window` makes the window key on the next tick. Becoming key during
+        // `open_window` happens before GPUI attaches the accessibility adapter, which then
+        // never learns the window has focus and reports no focused element to VoiceOver.
+        focus: false,
         show: true,
         kind: WindowKind::PopUp,
         is_movable: false,
@@ -623,6 +698,8 @@ fn create_popover_window(
         ..Default::default()
     };
     gpui_kit::open_window(options, cx, move |window, cx| {
+        // Names the window for VoiceOver; the popover has no visible titlebar to show it.
+        window.set_window_title("MeowSound");
         show_popover_window(window, anchor_x, anchor_y, false, false);
         cx.new(|cx| MeowSoundView::new(client, true, sync_system_theme, window, cx))
     })

@@ -14,6 +14,7 @@ use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use cidre::{cf, core_audio as ca};
 use tracing::{debug, info, warn};
@@ -28,6 +29,10 @@ use crate::process::executable_name_for_pid;
 
 /// Executable name of the `meow-sound` CLI binary that owns `cli-test-<pid>` groups.
 const CLI_EXECUTABLE_NAME: &str = "meow-sound";
+
+/// Whether the current run of failed [`GroupOwnerLock::try_acquire`] calls already logged that a
+/// peer holds the lock, so a launch polling while it waits logs that at info only once.
+static PEER_HOLD_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// Non-blocking exclusive `flock` guard proving this engine process is the sole live owner
 /// of MeowSound's persistent public Output Groups. Automatically released by the OS on crash/SIGKILL.
@@ -72,11 +77,16 @@ impl GroupOwnerLock {
         // SAFETY: `file.as_raw_fd()` is an open file descriptor owned by `file`.
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc == 0 {
+            PEER_HOLD_LOGGED.store(false, Ordering::Relaxed);
             return GroupOwnerAcquire::Acquired(Self { _file: file });
         }
         let err = std::io::Error::last_os_error();
         if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
-            info!(path = %lock_path.display(), "Output Group owner lock held by another live MeowSound process");
+            if PEER_HOLD_LOGGED.swap(true, Ordering::Relaxed) {
+                debug!(path = %lock_path.display(), "Output Group owner lock still held by another live MeowSound process");
+            } else {
+                info!(path = %lock_path.display(), "Output Group owner lock held by another live MeowSound process");
+            }
             GroupOwnerAcquire::HeldByPeer
         } else {
             warn!(path = %lock_path.display(), error = %err, "Failed to flock Output Group owner lock");

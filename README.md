@@ -67,9 +67,9 @@ Then trust the certificate for code signing:
 - Open **Keychain Access** → **login** keychain → double-click **`MeowSound Local Dev`** → expand **Trust** → set **Code Signing** to **Always Trust**.
 - *(Or via CLI: export the cert and run `security add-trusted-cert -r trustRoot -p codeSign`.)*
 
-The private key is imported as non-exportable and no app is pre-authorized to use it, so every build asks twice (once for the bundled CLI, once for the app) for your login keychain password to let `codesign` use the **`MeowSound Local Dev`** key. Click **Allow**, not **Always Allow**: "Always Allow" lets any process running as your user silently sign code as MeowSound through `codesign` and inherit its System Audio Recording permission.
+The private key is imported as non-exportable and `codesign` is not on its access list (only `/usr/bin/security`, which imported it), so every build asks twice (once for the bundled CLI, once for the app) for your login keychain password to let `codesign` use the **`MeowSound Local Dev`** key. Click **Allow**, not **Always Allow**: "Always Allow" lets any process running as your user silently sign code as MeowSound through `codesign` and inherit its System Audio Recording permission.
 
-If you created the certificate with an older version of `make_cert.sh` (which pre-authorized `/usr/bin/codesign`), delete it with `security delete-identity -t -c "MeowSound Local Dev"` and run `./scripts/make_cert.sh` again.
+If you created the certificate with an older version of `make_cert.sh` (which pre-authorized `/usr/bin/codesign`), delete it (matched by exact name, so similarly named identities are kept) with `KC="$HOME/Library/Keychains/login.keychain-db"; security find-identity -p codesigning "$KC" | grep -E '^ *[0-9]+\) [0-9A-F]{40} "MeowSound Local Dev"( \([A-Za-z_]+\))?$' | awk '{print $2}' | sort -u | while read -r h; do security delete-identity -t -Z "$h" "$KC"; done` and run `./scripts/make_cert.sh` again.
 
 ### 3. Build, sign, and install
 
@@ -145,7 +145,7 @@ rm -f "$HOME/Library/LaunchAgents/dev.meowsound.app.plist"
 # Optional: remove saved preferences
 rm -rf "$HOME/Library/Application Support/dev.meowsound.app"
 # Optional: remove the local code-signing certificate, its private key, and its trust setting
-security delete-identity -t -c "MeowSound Local Dev"
+KC="$HOME/Library/Keychains/login.keychain-db"; security find-identity -p codesigning "$KC" | grep -E '^ *[0-9]+\) [0-9A-F]{40} "MeowSound Local Dev"( \([A-Za-z_]+\))?$' | awk '{print $2}' | sort -u | while read -r h; do security delete-identity -t -Z "$h" "$KC"; done
 ```
 
 ---

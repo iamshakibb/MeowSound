@@ -162,6 +162,14 @@ pub enum AuSlotStatus {
     Faulted(u32),
 }
 
+impl AuSlotStatus {
+    /// True when the slot failed to initialize or faulted while running.
+    #[must_use]
+    pub const fn is_failed(self) -> bool {
+        matches!(self, Self::FailedInit | Self::Faulted(_))
+    }
+}
+
 /// Configuration for one Audio Unit slot passed into `ProcessTapSession`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuSlotSpec {

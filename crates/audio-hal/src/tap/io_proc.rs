@@ -1,51 +1,15 @@
-//! RAII macOS Core Audio Process Tap + Private Aggregate Device + lock-free RT IOProc.
-//!
-//! Architecture per tapped application:
-//! 1. `CATapDescription` targeting the app's `AudioObjectID`s with `MuttedWhenTapped`
-//!    so the app's direct hardware output is muted ONLY while our IOProc is actively running.
-//! 2. Private `AggregateDevice` combining the target hardware output sub-device(s) (resolved
-//!    live by UID — supports both single devices and stacked Multi-Device Output Group members
-//!    without illegal nested aggregates!) and our tap (with drift compensation enabled).
-//! 3. `kAudioDevicePropertyIOProcStreamUsage` (`INPUT` scope) disables ALL hardware input
-//!    streams summed across destination sub-devices BEFORE `AudioDeviceStart`, so microphones
-//!    are NEVER activated and the IOProc reads strictly from the tap input stream range.
-//! 4. Lock-free, allocation-free `IOProc` running 10-band EQ + smoothed gain + soft limiter +
-//!    VU metering across all 4 Core Audio buffer topologies, mirroring across stacked group
-//!    member streams (including stereo->mono BT HFP downmix) while zeroing unused streams on
-//!    single multi-stream devices.
-
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
-use cidre::{arc, cat, cf, core_audio as ca, ns, os};
+use cidre::{cat, os};
 use meow_sound_dsp::{
-    AtomicDenoiseParams, AtomicEqParams, AtomicGainParams, AtomicVuMeter, EQ_BAND_COUNT,
-    TapDspProcessor, VoiceDenoiser, VuReading, balance_gains, denoise_strength_is_active,
-    denoise_supports_sample_rate, sanitize_denoise_strength,
+    AtomicDenoiseParams, AtomicEqParams, AtomicGainParams, AtomicVuMeter, TapDspProcessor,
+    VoiceDenoiser, balance_gains,
 };
-use tracing::{debug, warn};
 
-use crate::au::{
-    AppleSoundIsolationDenoiser, AuComponentId, AuEffectChain, AuInstantiation, AuSlotHandle,
-    AuSlotSpec, AuSlotStatus, MAX_AU_FRAMES,
-};
-use crate::device::{
-    AudioObjectGetPropertyData, OwnedAggregateDevice, OwnedProcessTap, PRIVATE_AGG_UID_PREFIX,
-    is_meowsound_group_uid, is_meowsound_private_agg_uid, resolve_device_by_uid, stream_layout,
-};
-use crate::error::{HalError, K_AUDIO_HARDWARE_BAD_OBJECT_ERROR, Result};
-
-/// `kAudioHardwareBadDeviceError` (`'!dev'`). With `'!obj'` it indicates the target device no
-/// longer exists, so the IOProc cannot fire again even if `AudioDeviceDestroyIOProcID` failed.
-const K_AUDIO_HARDWARE_BAD_DEVICE_ERR: i32 = u32::from_be_bytes(*b"!dev") as i32;
-
-fn is_ioproc_detached(status: i32) -> bool {
-    status == 0
-        || status == K_AUDIO_HARDWARE_BAD_OBJECT_ERROR
-        || status == K_AUDIO_HARDWARE_BAD_DEVICE_ERR
-}
+use crate::au::{AppleSoundIsolationDenoiser, AuEffectChain, MAX_AU_FRAMES};
 
 /// Raw Core Audio `AudioBuffer` C layout matching `<CoreAudioTypes/CoreAudioBaseTypes.h>`.
 #[repr(C)]
@@ -57,18 +21,9 @@ struct RawAudioBuffer {
 
 /// Raw Core Audio `AudioBufferList` header (flexible array of `RawAudioBuffer`).
 #[repr(C)]
-struct RawAudioBufferList {
+pub(super) struct RawAudioBufferList {
     number_buffers: u32,
     buffers: [RawAudioBuffer; 1],
-}
-
-/// Telemetry snapshot read by the engine watchdog and UI (only while popover is open).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct TapTelemetry {
-    pub heartbeat: u64,
-    pub consecutive_zero_buffers: u32,
-    pub unsupported_layout: bool,
-    pub vu: VuReading,
 }
 
 /// Real-time voice denoiser backend owned by `IoProcContext` (allocated & dropped off-RT).
@@ -77,13 +32,13 @@ pub struct TapTelemetry {
 /// mouse clicks, running water, traffic, and non-stationary room noise while preserving speech,
 /// and automatically falls back to pure-Rust RNNoise (`VoiceDenoiser`) if unavailable.
 #[derive(Debug)]
-enum RtDenoiser {
+pub(super) enum RtDenoiser {
     AppleSoundIsolation(AppleSoundIsolationDenoiser),
     Rnnoise(VoiceDenoiser),
 }
 
 impl RtDenoiser {
-    fn new(sample_rate_hz: f32, initial_strength: f32, staging_frames: usize) -> Self {
+    pub(super) fn new(sample_rate_hz: f32, initial_strength: f32, staging_frames: usize) -> Self {
         if let Some(iso) = AppleSoundIsolationDenoiser::try_new(sample_rate_hz, initial_strength) {
             Self::AppleSoundIsolation(iso)
         } else {
@@ -135,34 +90,34 @@ impl RtDenoiser {
 }
 
 /// Shared atomic state bridging the control/UI thread and the real-time audio `IOProc`.
-struct RtShared {
-    params: AtomicGainParams,
-    eq_params: AtomicEqParams,
-    denoise_params: AtomicDenoiseParams,
+pub(super) struct RtShared {
+    pub(super) params: AtomicGainParams,
+    pub(super) eq_params: AtomicEqParams,
+    pub(super) denoise_params: AtomicDenoiseParams,
     /// Control->RT lock-free mailbox for hot-installing a pre-allocated `RtDenoiser`
     /// onto an already-running tap without tearing down the Core Audio session.
-    pending_denoiser: AtomicPtr<RtDenoiser>,
+    pub(super) pending_denoiser: AtomicPtr<RtDenoiser>,
     /// RT->Control lock-free mailbox for retiring a disabled `RtDenoiser` so its memory/AU is
     /// reclaimed strictly off the real-time thread.
-    retired_denoiser: AtomicPtr<RtDenoiser>,
+    pub(super) retired_denoiser: AtomicPtr<RtDenoiser>,
     /// True when Voice Denoise is actively processing audio on the RT topology.
-    denoise_live: AtomicBool,
-    meter: AtomicVuMeter,
-    heartbeat: AtomicU64,
-    consecutive_zeros: AtomicU32,
-    unsupported_layout: AtomicBool,
+    pub(super) denoise_live: AtomicBool,
+    pub(super) meter: AtomicVuMeter,
+    pub(super) heartbeat: AtomicU64,
+    pub(super) consecutive_zeros: AtomicU32,
+    pub(super) unsupported_layout: AtomicBool,
     /// Latched true on the RT thread as soon as ANY non-zero raw input sample arrives,
     /// regardless of effective mute/gain, so positive TCC permission evidence is never lost.
-    ever_saw_nonzero_input: AtomicBool,
+    pub(super) ever_saw_nonzero_input: AtomicBool,
     /// Set true before stopping/destroying the IOProc so a late callback immediately exits.
-    disarmed: AtomicBool,
+    pub(super) disarmed: AtomicBool,
 }
 
-const MAX_STACKED_OUT_BUFS: usize = 16;
+pub(super) const MAX_STACKED_OUT_BUFS: usize = 16;
 
 /// Channel mapping role for each output buffer exposed by a stacked Multi-Device aggregate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StackedOutRole {
+pub(super) enum StackedOutRole {
     MonoMix,
     StereoInterleaved,
     PlanarLeft,
@@ -171,60 +126,94 @@ enum StackedOutRole {
 }
 
 /// Owned RT context pinned on the heap for the lifetime of the `IOProc`.
-struct IoProcContext {
-    shared: Arc<RtShared>,
-    dsp: TapDspProcessor,
+pub(super) struct IoProcContext {
+    pub(super) shared: Arc<RtShared>,
+    pub(super) dsp: TapDspProcessor,
     /// Optional real-time neural voice denoiser (allocated off-RT and hot-swapped lock-free).
-    denoiser: Option<Box<RtDenoiser>>,
+    pub(super) denoiser: Option<Box<RtDenoiser>>,
     /// Displaced denoiser waiting for `retired_denoiser` to free up so it is handed back to the
     /// control thread instead of being dropped (or leaked) on the RT thread.
-    parked_denoiser: Option<Box<RtDenoiser>>,
+    pub(super) parked_denoiser: Option<Box<RtDenoiser>>,
     /// Optional real-time Audio Unit effect chain (pre-allocated on control thread).
-    au_chain: Option<AuEffectChain>,
+    pub(super) au_chain: Option<AuEffectChain>,
     /// First input buffer index belonging to our process tap (after any disabled hardware inputs).
-    tap_input_start: usize,
+    pub(super) tap_input_start: usize,
     /// Number of input buffers belonging to our process tap.
-    tap_input_count: usize,
+    pub(super) tap_input_count: usize,
     /// True when this aggregate mirrors audio across multiple stacked output sub-devices.
-    is_stacked: bool,
+    pub(super) is_stacked: bool,
     /// Per-output-buffer roles derived from sub-device stream layouts when `is_stacked` is true.
-    stacked_buf_roles: [StackedOutRole; MAX_STACKED_OUT_BUFS],
-    stacked_buf_role_count: usize,
+    pub(super) stacked_buf_roles: [StackedOutRole; MAX_STACKED_OUT_BUFS],
+    pub(super) stacked_buf_role_count: usize,
 }
 
-type RawIoProc = unsafe extern "C" fn(
-    in_device: u32,
-    in_now: *const cat::AudioTimeStamp,
-    in_input_data: *const RawAudioBufferList,
-    in_input_time: *const cat::AudioTimeStamp,
-    out_output_data: *mut RawAudioBufferList,
-    in_output_time: *const cat::AudioTimeStamp,
-    in_client_data: *mut c_void,
-) -> os::Status;
+/// Enables flush-to-zero (plus denormals-are-zero on x86_64) for the current thread and restores
+/// the previous floating-point control state on drop.
+#[derive(Debug)]
+struct FlushDenormalsGuard {
+    saved: usize,
+}
 
-#[link(name = "CoreAudio", kind = "framework")]
-unsafe extern "C" {
-    fn AudioDeviceCreateIOProcID(
-        in_device: u32,
-        in_proc: RawIoProc,
-        in_client_data: *mut c_void,
-        out_io_proc_id: *mut *mut c_void,
-    ) -> i32;
-    fn AudioDeviceDestroyIOProcID(in_device: u32, in_io_proc_id: *mut c_void) -> i32;
-    fn AudioDeviceStart(in_device: u32, in_proc_id: *mut c_void) -> i32;
-    fn AudioDeviceStop(in_device: u32, in_proc_id: *mut c_void) -> i32;
-    fn AudioObjectSetPropertyData(
-        in_object_id: u32,
-        in_address: *const ca::PropAddr,
-        in_qualifier_data_size: u32,
-        in_qualifier_data: *const c_void,
-        in_data_size: u32,
-        in_data: *const c_void,
-    ) -> i32;
+impl FlushDenormalsGuard {
+    #[cfg(target_arch = "aarch64")]
+    const FLAGS: usize = 1 << 24;
+    #[cfg(target_arch = "x86_64")]
+    const FLAGS: usize = 0x8040;
+
+    #[inline]
+    fn enable() -> Self {
+        let saved = read_fp_control();
+        write_fp_control(saved | Self::FLAGS);
+        Self { saved }
+    }
+}
+
+impl Drop for FlushDenormalsGuard {
+    #[inline]
+    fn drop(&mut self) {
+        write_fp_control(self.saved);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn read_fp_control() -> usize {
+    let fpcr: usize;
+    // SAFETY: reading FPCR has no side effects.
+    unsafe { std::arch::asm!("mrs {}, fpcr", out(reg) fpcr, options(nomem, nostack)) };
+    fpcr
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn write_fp_control(fpcr: usize) {
+    // SAFETY: only changes this thread's FP control bits; callers restore the saved value.
+    unsafe { std::arch::asm!("msr fpcr, {}", in(reg) fpcr, options(nostack)) };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn read_fp_control() -> usize {
+    let mut mxcsr: u32 = 0;
+    // SAFETY: `stmxcsr` stores the 32-bit MXCSR into the local.
+    unsafe {
+        std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut mxcsr, options(nostack, preserves_flags));
+    }
+    mxcsr as usize
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn write_fp_control(mxcsr: usize) {
+    let mxcsr = mxcsr as u32;
+    // SAFETY: only changes this thread's SSE control bits; callers restore the saved value.
+    unsafe {
+        std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const mxcsr, options(nostack, preserves_flags));
+    }
 }
 
 /// Real-time audio callback: ZERO heap allocations, ZERO locks, ZERO syscalls, ZERO Obj-C.
-unsafe extern "C" fn tap_io_proc(
+pub(super) unsafe extern "C" fn tap_io_proc(
     _in_device: u32,
     _in_now: *const cat::AudioTimeStamp,
     in_input_data: *const RawAudioBufferList,
@@ -236,6 +225,7 @@ unsafe extern "C" fn tap_io_proc(
     if in_client_data.is_null() || out_output_data.is_null() {
         return os::Status::NO_ERR;
     }
+    let _flush_denormals = FlushDenormalsGuard::enable();
 
     // SAFETY: `in_client_data` points to `IoProcContext` owned by `ProcessTapSession`,
     // which disarms, stops & confirms IOProc destruction before freeing the box. Core Audio
@@ -1155,1039 +1145,23 @@ fn zero_all_outputs(out_bufs: &mut [RawAudioBuffer]) {
     }
 }
 
-/// `kAudioStreamTerminalTypeUnknown`: what a process tap's stream reports on the aggregate, while
-/// the aggregate's hardware streams carry their sub-device stream's terminal type.
-const STREAM_TERMINAL_UNKNOWN: u32 = 0;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct InputStreamDesc {
-    channels: u32,
-    /// `kAudioStreamPropertyTerminalType`, or `None` when it could not be read.
-    terminal: Option<u32>,
-}
-
-/// Input-scope `kAudioDevicePropertyStreams` object IDs of `dev`, in stream-configuration order.
-fn input_stream_ids(dev: ca::Device) -> Option<Vec<u32>> {
-    let addr = ca::PropSelector::DEVICE_STREAMS.addr(ca::PropScope::INPUT, ca::PropElement::MAIN);
-    let size = dev.prop_size(&addr).ok()?;
-    let mut ids = vec![0u32; size as usize / std::mem::size_of::<u32>()];
-    if ids.is_empty() {
-        return Some(ids);
-    }
-    let mut io_size = std::mem::size_of_val(ids.as_slice()) as u32;
-    // SAFETY: `ids` provides `io_size` writable bytes of `AudioStreamID` (`u32`) storage, and Core
-    // Audio reports the bytes actually written back through `io_size`.
-    let status = unsafe {
-        AudioObjectGetPropertyData(
-            dev.0.0,
-            std::ptr::addr_of!(addr),
-            0,
-            std::ptr::null(),
-            std::ptr::addr_of_mut!(io_size),
-            ids.as_mut_ptr().cast(),
-        )
-    };
-    if status != 0 {
-        return None;
-    }
-    ids.truncate(io_size as usize / std::mem::size_of::<u32>());
-    Some(ids)
-}
-
-/// Channel count and terminal type of every input stream of `dev`, or `None` if the stream
-/// configuration cannot be read. Terminal types are `None` when the stream objects cannot be
-/// matched one-to-one with the configuration's buffers.
-fn input_stream_descs(dev: ca::Device) -> Option<Vec<InputStreamDesc>> {
-    let channels = stream_layout(dev, ca::PropScope::INPUT)?;
-    let ids = input_stream_ids(dev).filter(|ids| ids.len() == channels.len());
-    Some(
-        channels
-            .iter()
-            .enumerate()
-            .map(|(idx, &ch)| InputStreamDesc {
-                channels: ch,
-                terminal: ids.as_ref().and_then(|ids| {
-                    ca::Obj(ids[idx])
-                        .prop::<u32>(&ca::PropSelector::STREAM_TERMINAL_TYPE.global_addr())
-                        .ok()
-                }),
-            })
-            .collect(),
-    )
-}
-
-/// Concatenated input stream descriptions of the hardware sub-devices, in aggregate order, or
-/// `None` if any member's input layout cannot be read.
-fn hardware_input_layout(devs: &[ca::Device]) -> Option<Vec<InputStreamDesc>> {
-    let mut all = Vec::new();
-    for &dev in devs {
-        all.extend(input_stream_descs(dev)?);
-    }
-    Some(all)
-}
-
-/// Locates the tap's input streams only when the hardware input layout read right after aggregate
-/// creation matches the snapshot taken before it, so a sub-device that gained or lost input
-/// streams in between can never be mistaken for the tap.
-fn locate_tap_input_streams_if_stable(
-    hw_before: Option<&[InputStreamDesc]>,
-    hw_after: Option<&[InputStreamDesc]>,
-    agg_inputs: Option<&[InputStreamDesc]>,
-) -> Option<(usize, usize)> {
-    if hw_before? != hw_after? {
-        return None;
-    }
-    locate_tap_input_streams(hw_before, agg_inputs)
-}
-
-/// Locates the tap's input streams `(start, count)` inside the aggregate's input stream list.
-///
-/// The aggregate must expose exactly the hardware sub-devices' input streams (same order and
-/// channel counts) followed by at least one tap stream, no trailing stream may report a known
-/// (hardware) terminal type, and the split must be provable:
-/// - if no trailing stream has a channel count found among the hardware streams, channel counts
-///   alone tell tap and hardware streams apart;
-/// - otherwise (e.g. a stereo microphone next to the stereo tap) every hardware stream must report
-///   a known terminal type mirrored by its aggregate stream, and every trailing stream the
-///   unknown terminal type a tap reports.
-///
-/// The aggregate republishes sub-device streams as its own stream objects, so object IDs cannot
-/// prove provenance. Unknown layouts and anything unproven return `None` so the caller fails
-/// closed instead of risking enabling a microphone.
-fn locate_tap_input_streams(
-    hw_inputs: Option<&[InputStreamDesc]>,
-    agg_inputs: Option<&[InputStreamDesc]>,
-) -> Option<(usize, usize)> {
-    let (hw, agg) = (hw_inputs?, agg_inputs?);
-    if agg.len() <= hw.len() {
-        return None;
-    }
-    let (agg_hw, agg_tap) = agg.split_at(hw.len());
-    if agg_tap
-        .iter()
-        .any(|s| s.channels == 0 || s.terminal.is_some_and(|t| t != STREAM_TERMINAL_UNKNOWN))
-        || agg_hw.iter().zip(hw).any(|(a, h)| a.channels != h.channels)
-    {
-        return None;
-    }
-    let counts_ambiguous = agg_tap
-        .iter()
-        .any(|t| hw.iter().any(|h| h.channels == t.channels));
-    let terminals_prove_split = || {
-        agg_tap
-            .iter()
-            .all(|t| t.terminal == Some(STREAM_TERMINAL_UNKNOWN))
-            && agg_hw.iter().zip(hw).all(|(a, h)| {
-                h.terminal
-                    .is_some_and(|ht| ht != STREAM_TERMINAL_UNKNOWN && a.terminal == Some(ht))
-            })
-    };
-    (!counts_ambiguous || terminals_prove_split()).then_some((hw.len(), agg_tap.len()))
-}
-
-/// `kAudioDevicePropertyIOProcStreamUsage` flags enabling only `[tap_start, tap_start + tap_count)`.
-fn tap_only_stream_usage(total_streams: usize, tap_start: usize, tap_count: usize) -> Vec<u32> {
-    (0..total_streams)
-        .map(|idx| u32::from(idx >= tap_start && idx - tap_start < tap_count))
-        .collect()
-}
-
-/// Disables all non-tap hardware input streams on the aggregate device via
-/// `kAudioDevicePropertyIOProcStreamUsage` so duplex headsets/interfaces never open
-/// their microphone or pollute the IOProc input buffer list.
-fn configure_tap_only_input_stream_usage(
-    agg_device_id: u32,
-    io_proc_id: *mut c_void,
-    stream_enabled: &[u32],
-) -> Result<()> {
-    let total_input_streams = stream_enabled.len();
-    if total_input_streams == 0 {
-        return Ok(());
-    }
-    let ptr_size = std::mem::size_of::<*mut c_void>();
-    let u32_size = std::mem::size_of::<u32>();
-    let header_size = ptr_size + u32_size;
-    let total_size = header_size + std::mem::size_of_val(stream_enabled);
-    let mut storage = vec![0u64; total_size.div_ceil(std::mem::size_of::<u64>())];
-    let base_ptr = storage.as_mut_ptr().cast::<u8>();
-
-    // SAFETY: `storage` is 8-byte aligned and sized >= `total_size` for the flexible
-    // C struct `AudioHardwareIOProcStreamUsage`; all writes stay within `total_size`.
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            (io_proc_id as usize).to_ne_bytes().as_ptr(),
-            base_ptr,
-            ptr_size,
-        );
-        std::ptr::copy_nonoverlapping(
-            (total_input_streams as u32).to_ne_bytes().as_ptr(),
-            base_ptr.add(ptr_size),
-            u32_size,
-        );
-        for (idx, &enabled) in stream_enabled.iter().enumerate() {
-            std::ptr::copy_nonoverlapping(
-                enabled.to_ne_bytes().as_ptr(),
-                base_ptr.add(header_size + idx * u32_size),
-                u32_size,
-            );
-        }
-    }
-
-    let addr = ca::PropAddr {
-        selector: ca::PropSelector(u32::from_be_bytes(*b"suse")),
-        scope: ca::PropScope::INPUT,
-        element: ca::PropElement::MAIN,
-    };
-    // SAFETY: Passes properly constructed `AudioHardwareIOProcStreamUsage` buffer of `total_size`.
-    let status = unsafe {
-        AudioObjectSetPropertyData(
-            agg_device_id,
-            std::ptr::addr_of!(addr),
-            0,
-            std::ptr::null(),
-            total_size as u32,
-            base_ptr.cast(),
-        )
-    };
-    if status != 0 {
-        return Err(HalError::from_status(
-            status,
-            "AudioObjectSetPropertyData(IOProcStreamUsage)",
-        ));
-    }
-    Ok(())
-}
-
-/// Active Core Audio Process Tap session for one grouped application.
-pub struct ProcessTapSession {
-    app_key: String,
-    /// Logical target UID (hardware device UID or MeowSound output group UID).
-    output_uid: String,
-    /// Concrete live hardware sub-device UIDs backing this private aggregate.
-    hw_output_uids: Vec<String>,
-    process_obj_ids: Vec<u32>,
-    /// Ordered `(instance_id, component_id)` pairs hosted inside this tap (detects any reorder/edit).
-    au_slot_identities: Vec<(u64, AuComponentId)>,
-    /// Lock-free atomic handles for live bypass and parameter updates (`None` if slot failed init).
-    au_handles: Vec<Option<Arc<AuSlotHandle>>>,
-    /// Negotiated nominal sample rate of this tap's aggregate device (used for hot-installing denoise).
-    sample_rate_hz: f32,
-    /// True when this tap session currently owns (or has queued) an RNNoise `VoiceDenoiser`.
-    has_denoiser: bool,
-    shared: Arc<RtShared>,
-    ctx_ptr: *mut IoProcContext,
-    io_proc_id: *mut c_void,
-    agg_device_id: u32,
-    agg_device: Option<OwnedAggregateDevice>,
-    tap: OwnedProcessTap,
-    tap_desc: arc::R<ca::TapDesc>,
-}
-
-// SAFETY: `ProcessTapSession` is owned, used, and dropped by one thread at a time (the engine
-// control thread), and every field is safe to move between threads under that discipline:
-// - `ctx_ptr` is accessed exclusively by Core Audio's RT thread while running and freed in Drop
-//   only after `AudioDeviceStop` + `AudioDeviceDestroyIOProcID` complete synchronously; `shared`
-//   is an `Arc` of atomics.
-// - `io_proc_id`, `agg_device` and `tap` are plain Core Audio object IDs/handles; the HAL APIs
-//   taking them (`AudioDeviceStop`, `AudioHardwareDestroy*`, tap property get/set) are callable
-//   from any thread, and nothing here caches thread-affine state.
-// - `tap_desc` is a retained `CATapDescription` (an `NSObject`) touched only through `&mut self`
-//   in `update_processes`, so it is never accessed concurrently; Objective-C retain/release is
-//   thread-safe.
-// - `au_handles` are `Arc`s of atomics; `AuEffectChain` lives inside `ctx_ptr` (see its own impl).
-unsafe impl Send for ProcessTapSession {}
-
-impl std::fmt::Debug for ProcessTapSession {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ProcessTapSession")
-            .field("app_key", &self.app_key)
-            .field("output_uid", &self.output_uid)
-            .field("hw_output_uids", &self.hw_output_uids)
-            .field("process_obj_ids", &self.process_obj_ids)
-            .field("agg_device_id", &self.agg_device_id)
-            .finish_non_exhaustive()
-    }
-}
-
-/// Initial lock-free DSP parameters applied from sample frame 0 of a new `ProcessTapSession`.
-#[derive(Debug, Clone)]
-pub struct TapInitialDsp {
-    pub gain: f32,
-    pub muted: bool,
-    /// When true on a newly attached tap for an already-playing app, initialize the gain smoother
-    /// at unity (`1.0`) so software volume / attenuation ramps smoothly without a step discontinuity.
-    pub ramp_gain_from_unity: bool,
-    pub balance: f32,
-    pub mono_downmix: bool,
-    /// When true on a newly attached live tap, start the mono smoother at stereo (`0.0`) so
-    /// enabling Mono on an already-playing app crossfades smoothly instead of clicking on frame 0.
-    pub ramp_mono_from_stereo: bool,
-    pub eq_enabled: bool,
-    pub eq_bands_db: [f32; EQ_BAND_COUNT],
-    /// Neural voice noise cancellation enabled on this app's output.
-    pub denoise_enabled: bool,
-    /// Noise cancellation wet/dry mix strength in `[0.0, 1.0]`.
-    pub denoise_strength: f32,
-    /// When true on a newly attached live tap, fade Voice Denoise in from dry (`0.0`) over 5 ms.
-    pub ramp_denoise_from_dry: bool,
-    /// Ordered Audio Unit effect chain to host inside this tap (pre-initialized off-RT).
-    pub au_effects: Vec<AuSlotSpec>,
-}
-
-impl Default for TapInitialDsp {
-    fn default() -> Self {
-        Self {
-            gain: 1.0,
-            muted: false,
-            ramp_gain_from_unity: false,
-            balance: 0.0,
-            mono_downmix: false,
-            ramp_mono_from_stereo: false,
-            eq_enabled: false,
-            eq_bands_db: [0.0; EQ_BAND_COUNT],
-            denoise_enabled: false,
-            denoise_strength: 1.0,
-            ramp_denoise_from_dry: false,
-            au_effects: Vec::new(),
-        }
-    }
-}
-
-/// Pre-initialized Audio Unit effect chain + handles built off-RT before tearing down an old tap.
-pub type PrebuiltAuChain = (f64, Option<AuEffectChain>, Vec<Option<Arc<AuSlotHandle>>>);
-
-impl ProcessTapSession {
-    /// Creates and starts a live process tap for `process_obj_ids` routed to a single `output_uid`
-    /// with flat/disabled EQ and centered stereo balance.
-    pub fn start(
-        app_key: String,
-        process_obj_ids: Vec<u32>,
-        output_uid: String,
-        initial_gain: f32,
-        initial_muted: bool,
-    ) -> Result<Self> {
-        let hw_uids = vec![output_uid.clone()];
-        Self::start_with_dsp(
-            app_key,
-            process_obj_ids,
-            output_uid,
-            hw_uids,
-            &TapInitialDsp {
-                gain: initial_gain,
-                muted: initial_muted,
-                ..Default::default()
-            },
-        )
-    }
-
-    /// Creates and starts a live process tap with initial gain, balance, mono, and 10-band EQ
-    /// parameters across one or more concrete hardware output sub-devices.
-    pub fn start_with_dsp(
-        app_key: String,
-        process_obj_ids: Vec<u32>,
-        output_uid: String,
-        hw_output_uids: Vec<String>,
-        initial: &TapInitialDsp,
-    ) -> Result<Self> {
-        Self::start_with_dsp_and_au(
-            app_key,
-            process_obj_ids,
-            output_uid,
-            hw_output_uids,
-            initial,
-            None,
-        )
-    }
-
-    /// Creates and starts a live process tap, adopting an optional pre-built Audio Unit chain
-    /// (built while a previous tap remained active to avoid direct-audio gaps) when its sample
-    /// rate matches the resolved aggregate device rate.
-    pub fn start_with_dsp_and_au(
-        app_key: String,
-        process_obj_ids: Vec<u32>,
-        output_uid: String,
-        hw_output_uids: Vec<String>,
-        initial: &TapInitialDsp,
-        prebuilt_au: Option<PrebuiltAuChain>,
-    ) -> Result<Self> {
-        Self::start_with_dsp_and_au_observed(
-            app_key,
-            process_obj_ids,
-            output_uid,
-            hw_output_uids,
-            initial,
-            prebuilt_au,
-            &mut |_, _| {},
-        )
-    }
-
-    /// [`Self::start_with_dsp_and_au`], reporting each Audio Unit slot instantiation to
-    /// `au_observer` when the chain has to be (re)built at the negotiated sample rate.
-    pub fn start_with_dsp_and_au_observed(
-        app_key: String,
-        process_obj_ids: Vec<u32>,
-        output_uid: String,
-        hw_output_uids: Vec<String>,
-        initial: &TapInitialDsp,
-        prebuilt_au: Option<PrebuiltAuChain>,
-        au_observer: &mut dyn FnMut(usize, AuInstantiation),
-    ) -> Result<Self> {
-        if process_obj_ids.is_empty() {
-            return Err(HalError::EmptyProcessList);
-        }
-        if hw_output_uids.is_empty() {
-            return Err(HalError::DeviceNotFound(output_uid));
-        }
-
-        // Resolve all hardware sub-devices, reject nested aggregates/groups, collect hardware input
-        // stream layouts, and derive stacked output buffer roles from each member's layout.
-        let mut primary_sample_rate = 48_000.0_f32;
-        let mut hw_devs = Vec::with_capacity(hw_output_uids.len());
-        let mut stacked_buf_roles = [StackedOutRole::Zero; MAX_STACKED_OUT_BUFS];
-        let mut stacked_buf_role_count = 0usize;
-        for (idx, uid) in hw_output_uids.iter().enumerate() {
-            if is_meowsound_group_uid(uid) || is_meowsound_private_agg_uid(uid) {
-                return Err(HalError::DeviceNotFound(format!(
-                    "nested aggregate sub-device not allowed: {uid}"
-                )));
-            }
-            let dev = resolve_device_by_uid(uid)?;
-            if dev.transport_type().ok() == Some(ca::DeviceTransportType::AGGREGATE) {
-                return Err(HalError::DeviceNotFound(format!(
-                    "aggregate device '{uid}' must be expanded to hardware members before tapping"
-                )));
-            }
-            if idx == 0 {
-                primary_sample_rate = dev.nominal_sample_rate().unwrap_or(48_000.0) as f32;
-            }
-            hw_devs.push(dev);
-            if let Some(ch_counts) = stream_layout(dev, ca::PropScope::OUTPUT) {
-                append_member_output_roles(
-                    &ch_counts,
-                    &mut stacked_buf_roles,
-                    &mut stacked_buf_role_count,
-                );
-            }
-        }
-
-        let hw_inputs = hardware_input_layout(&hw_devs);
-        let is_stacked = hw_output_uids.len() > 1;
-
-        let ns_procs = build_ns_process_array(&process_obj_ids);
-        let mut tap_desc = ca::TapDesc::with_stereo_mixdown_of_processes(&ns_procs);
-        tap_desc.set_private(true);
-        tap_desc.set_mute_behavior(ca::TapMuteBehavior::MuttedWhenTapped);
-
-        let tap = tap_desc
-            .create_process_tap()
-            .map(OwnedProcessTap::new)
-            .map_err(|e| HalError::from_status(e.0.get(), "create_process_tap"))?;
-        let tap_uid = tap
-            .uid()
-            .map_err(|e| HalError::from_status(e.0.get(), "tap.uid"))?;
-
-        // `kAudioAggregateDriftCompensationHighQuality` (0x60) avoids periodic micro-clicks from
-        // Core Audio's default low-quality linear drift resampler on taps and secondary outputs.
-        let drift_quality_high = cf::Number::from_i32(0x60);
-        let clock_uid_cf = cf::String::from_str(&hw_output_uids[0]);
-        let sub_dicts: Vec<_> = hw_output_uids
-            .iter()
-            .enumerate()
-            .map(|(idx, uid)| {
-                let uid_cf = cf::String::from_str(uid);
-                if idx == 0 {
-                    cf::DictionaryOf::with_keys_values(
-                        &[ca::sub_device_keys::uid()],
-                        &[uid_cf.as_type_ref()],
-                    )
-                } else {
-                    cf::DictionaryOf::with_keys_values(
-                        &[
-                            ca::sub_device_keys::uid(),
-                            ca::sub_device_keys::drift_compensation(),
-                            ca::sub_device_keys::drift_quality(),
-                        ],
-                        &[
-                            uid_cf.as_type_ref(),
-                            cf::Boolean::value_true().as_type_ref(),
-                            drift_quality_high.as_type_ref(),
-                        ],
-                    )
-                }
-            })
-            .collect();
-        let sub_refs: Vec<_> = sub_dicts.iter().map(AsRef::as_ref).collect();
-        let sub_array = cf::ArrayOf::from_slice(&sub_refs);
-
-        let sub_tap = cf::DictionaryOf::with_keys_values(
-            &[
-                ca::sub_device_keys::uid(),
-                ca::sub_device_keys::drift_compensation(),
-                ca::sub_device_keys::drift_quality(),
-            ],
-            &[
-                tap_uid.as_type_ref(),
-                cf::Boolean::value_true().as_type_ref(),
-                drift_quality_high.as_type_ref(),
-            ],
-        );
-
-        let agg_uid_str = format!(
-            "{PRIVATE_AGG_UID_PREFIX}{}.{}",
-            sanitize_uid_fragment(&app_key),
-            cf::Uuid::new().to_cf_string()
-        );
-        let agg_uid_cf = cf::String::from_str(&agg_uid_str);
-        let agg_name_cf = cf::String::from_str(&format!("MeowSound Tap ({app_key})"));
-
-        let agg_dict = cf::DictionaryOf::with_keys_values(
-            &[
-                ca::aggregate_device_keys::is_private(),
-                ca::aggregate_device_keys::is_stacked(),
-                ca::aggregate_device_keys::tap_auto_start(),
-                ca::aggregate_device_keys::name(),
-                ca::aggregate_device_keys::main_sub_device(),
-                ca::aggregate_device_keys::uid(),
-                ca::aggregate_device_keys::sub_device_list(),
-                ca::aggregate_device_keys::tap_list(),
-            ],
-            &[
-                cf::Boolean::value_true().as_type_ref(),
-                if is_stacked {
-                    cf::Boolean::value_true().as_type_ref()
-                } else {
-                    cf::Boolean::value_false().as_type_ref()
-                },
-                cf::Boolean::value_false().as_type_ref(),
-                agg_name_cf.as_type_ref(),
-                clock_uid_cf.as_type_ref(),
-                agg_uid_cf.as_type_ref(),
-                sub_array.as_type_ref(),
-                cf::ArrayOf::from_slice(&[sub_tap.as_ref()]).as_type_ref(),
-            ],
-        );
-
-        let agg_device = ca::AggregateDevice::with_desc(&agg_dict)
-            .map(|dev| OwnedAggregateDevice::new(dev, "ProcessTapSession"))
-            .map_err(|e| HalError::from_status(e.0.get(), "AggregateDevice::with_desc"))?;
-        let agg_device_id = agg_device.id();
-        // Prefer the aggregate device's actual negotiated nominal sample rate when available.
-        if let Ok(agg_sr) = agg_device.nominal_sample_rate()
-            && agg_sr.is_finite()
-            && agg_sr >= 8_000.0
-        {
-            primary_sample_rate = agg_sr as f32;
-        }
-
-        let agg_as_device: &ca::Device = &agg_device;
-        let agg_inputs = input_stream_descs(*agg_as_device);
-        let hw_inputs_now = hardware_input_layout(&hw_devs);
-        let Some((tap_input_start, tap_input_count)) = locate_tap_input_streams_if_stable(
-            hw_inputs.as_deref(),
-            hw_inputs_now.as_deref(),
-            agg_inputs.as_deref(),
-        ) else {
-            warn!(
-                app = %app_key,
-                hw_inputs = ?hw_inputs,
-                hw_inputs_now = ?hw_inputs_now,
-                agg_inputs = ?agg_inputs,
-                "Cannot identify the tap's input streams on the aggregate; not starting so no hardware input is ever enabled"
-            );
-            return Err(HalError::InvalidBufferLayout);
-        };
-        let hw_input_streams = tap_input_start;
-        let total_input_streams = tap_input_start + tap_input_count;
-
-        let clean_denoise_strength = sanitize_denoise_strength(initial.denoise_strength);
-        let denoise_is_active = initial.denoise_enabled
-            && denoise_strength_is_active(clean_denoise_strength)
-            && denoise_supports_sample_rate(primary_sample_rate);
-
-        let shared = Arc::new(RtShared {
-            params: AtomicGainParams::with_stereo(
-                initial.gain,
-                initial.muted,
-                initial.balance,
-                initial.mono_downmix,
-            ),
-            eq_params: AtomicEqParams::new(initial.eq_enabled, &initial.eq_bands_db),
-            denoise_params: AtomicDenoiseParams::new(
-                initial.denoise_enabled,
-                clean_denoise_strength,
-            ),
-            pending_denoiser: AtomicPtr::new(ptr::null_mut()),
-            retired_denoiser: AtomicPtr::new(ptr::null_mut()),
-            denoise_live: AtomicBool::new(false),
-            meter: AtomicVuMeter::new(),
-            heartbeat: AtomicU64::new(0),
-            consecutive_zeros: AtomicU32::new(0),
-            unsupported_layout: AtomicBool::new(false),
-            ever_saw_nonzero_input: AtomicBool::new(false),
-            disarmed: AtomicBool::new(false),
-        });
-        let (au_chain, au_handles) = match prebuilt_au {
-            Some((sr, chain, handles)) if (sr - f64::from(primary_sample_rate)).abs() < 1.0 => {
-                (chain, handles)
-            }
-            _ => AuEffectChain::build_observed(
-                &initial.au_effects,
-                f64::from(primary_sample_rate),
-                au_observer,
-            ),
-        };
-        // Lazy RAM: allocate neural Voice Denoise ONLY when actively enabled (>1% strength).
-        let denoiser = denoise_is_active.then(|| {
-            Box::new(RtDenoiser::new(
-                primary_sample_rate,
-                clean_denoise_strength,
-                MAX_AU_FRAMES,
-            ))
-        });
-        let has_denoiser = denoiser.is_some();
-        let au_slot_identities: Vec<(u64, AuComponentId)> = initial
-            .au_effects
-            .iter()
-            .map(|s| (s.instance_id, s.id))
-            .collect();
-        let effective_init = if initial.ramp_gain_from_unity {
-            1.0
-        } else if initial.muted {
-            0.0
-        } else {
-            initial.gain
-        };
-        let ctx_box = Box::new(IoProcContext {
-            shared: Arc::clone(&shared),
-            dsp: TapDspProcessor::with_stereo(
-                effective_init,
-                initial.balance,
-                initial.mono_downmix && !initial.ramp_mono_from_stereo,
-                primary_sample_rate,
-            ),
-            denoiser,
-            parked_denoiser: None,
-            au_chain,
-            tap_input_start,
-            tap_input_count,
-            is_stacked,
-            stacked_buf_roles,
-            stacked_buf_role_count,
-        });
-        let ctx_ptr = Box::into_raw(ctx_box);
-
-        let mut io_proc_id: *mut c_void = std::ptr::null_mut();
-        // SAFETY: `agg_device_id` is a live Core Audio aggregate device; `ctx_ptr` stays
-        // valid until Drop disarms, stops, and confirms destruction of `io_proc_id`.
-        let create_status = unsafe {
-            AudioDeviceCreateIOProcID(
-                agg_device_id,
-                tap_io_proc,
-                ctx_ptr.cast(),
-                std::ptr::addr_of_mut!(io_proc_id),
-            )
-        };
-        if create_status != 0 {
-            // SAFETY: IOProc was never registered, so reclaiming `ctx_ptr` is exclusive.
-            unsafe { drop(Box::from_raw(ctx_ptr)) };
-            return Err(HalError::from_status(
-                create_status,
-                "AudioDeviceCreateIOProcID",
-            ));
-        }
-
-        if hw_input_streams > 0
-            && let Err(err) = configure_tap_only_input_stream_usage(
-                agg_device_id,
-                io_proc_id,
-                &tap_only_stream_usage(total_input_streams, tap_input_start, tap_input_count),
-            )
-        {
-            shared.disarmed.store(true, Ordering::Release);
-            // SAFETY: Only reclaim `ctx_ptr` after `AudioDeviceDestroyIOProcID` confirms detachment.
-            unsafe {
-                let mut st = AudioDeviceDestroyIOProcID(agg_device_id, io_proc_id);
-                if !is_ioproc_detached(st) {
-                    drop(agg_device);
-                    st = AudioDeviceDestroyIOProcID(agg_device_id, io_proc_id);
-                }
-                if is_ioproc_detached(st) {
-                    drop(Box::from_raw(ctx_ptr));
-                } else {
-                    warn!(
-                        status = st,
-                        "AudioDeviceDestroyIOProcID failed during stream setup cleanup; keeping disarmed context allocated"
-                    );
-                }
-            }
-            return Err(err);
-        }
-
-        // SAFETY: `io_proc_id` was just created and configured on `agg_device_id`.
-        let start_status = unsafe { AudioDeviceStart(agg_device_id, io_proc_id) };
-        if start_status != 0 {
-            shared.disarmed.store(true, Ordering::Release);
-            // SAFETY: Only reclaim `ctx_ptr` after `AudioDeviceDestroyIOProcID` confirms detachment.
-            unsafe {
-                let mut st = AudioDeviceDestroyIOProcID(agg_device_id, io_proc_id);
-                if !is_ioproc_detached(st) {
-                    drop(agg_device);
-                    st = AudioDeviceDestroyIOProcID(agg_device_id, io_proc_id);
-                }
-                if is_ioproc_detached(st) {
-                    drop(Box::from_raw(ctx_ptr));
-                } else {
-                    warn!(
-                        status = st,
-                        "AudioDeviceDestroyIOProcID failed after start failure; keeping disarmed context allocated"
-                    );
-                }
-            }
-            return Err(HalError::from_status(start_status, "AudioDeviceStart"));
-        }
-
-        debug!(
-            app = %app_key,
-            output = %output_uid,
-            hw_outputs = ?hw_output_uids,
-            procs = ?process_obj_ids,
-            sample_rate = primary_sample_rate,
-            hw_input_streams,
-            total_input_streams,
-            is_stacked,
-            eq_enabled = initial.eq_enabled,
-            balance = initial.balance,
-            mono = initial.mono_downmix,
-            "Started ProcessTapSession"
-        );
-
-        Ok(Self {
-            app_key,
-            output_uid,
-            hw_output_uids,
-            process_obj_ids,
-            au_slot_identities,
-            au_handles,
-            sample_rate_hz: primary_sample_rate,
-            has_denoiser,
-            shared,
-            ctx_ptr,
-            io_proc_id,
-            agg_device_id,
-            agg_device: Some(agg_device),
-            tap,
-            tap_desc,
-        })
-    }
-
-    #[must_use]
-    pub fn output_uid(&self) -> &str {
-        &self.output_uid
-    }
-
-    #[must_use]
-    pub fn hw_output_uids(&self) -> &[String] {
-        &self.hw_output_uids
-    }
-
-    #[must_use]
-    pub fn process_obj_ids(&self) -> &[u32] {
-        &self.process_obj_ids
-    }
-
-    /// Ordered `(instance_id, component_id)` pairs hosted in this tap session.
-    #[must_use]
-    pub fn au_slot_identities(&self) -> &[(u64, AuComponentId)] {
-        &self.au_slot_identities
-    }
-
-    /// Live per-slot Audio Unit status aligned 1:1 with `au_slot_identities()`.
-    #[must_use]
-    pub fn au_slot_statuses(&self) -> Vec<AuSlotStatus> {
-        self.au_handles
-            .iter()
-            .map(|h| match h {
-                Some(handle) => handle.status(),
-                None => AuSlotStatus::FailedInit,
-            })
-            .collect()
-    }
-
-    /// Toggles bypass on an active Audio Unit slot by stable `instance_id` lock-free.
-    pub fn set_au_slot_enabled_by_id(&self, instance_id: u64, enabled: bool) {
-        if let Some(Some(handle)) = self
-            .au_handles
-            .iter()
-            .find(|h| h.as_ref().is_some_and(|x| x.instance_id == instance_id))
-        {
-            handle.set_enabled(enabled);
-        }
-    }
-
-    /// Updates a scalar parameter on an active Audio Unit slot by stable `instance_id` lock-free.
-    pub fn set_au_slot_param_by_id(&self, instance_id: u64, param_id: u32, value: f32) {
-        if let Some(Some(handle)) = self
-            .au_handles
-            .iter()
-            .find(|h| h.as_ref().is_some_and(|x| x.instance_id == instance_id))
-        {
-            handle.set_param(param_id, value);
-        }
-    }
-
-    /// Updates gain & mute lock-free (takes effect smoothly on the very next audio sample).
-    pub fn set_gain_and_mute(&self, gain: f32, muted: bool) {
-        self.shared.params.set(gain, muted);
-    }
-
-    /// Updates stereo L/R balance (`[-1.0, 1.0]`) and mono-downmix lock-free.
-    pub fn set_balance_and_mono(&self, balance: f32, mono: bool) {
-        self.shared.params.set_stereo(balance, mono);
-    }
-
-    /// Updates 10-band EQ enable state and all band gains lock-free (no-op if unchanged).
-    pub fn set_eq(&self, enabled: bool, bands_db: &[f32; EQ_BAND_COUNT]) {
-        self.shared.eq_params.set_all(enabled, bands_db);
-    }
-
-    /// Updates a single EQ band gain (dB) lock-free.
-    pub fn set_eq_band(&self, band: usize, gain_db: f32) {
-        self.shared.eq_params.set_band_db(band, gain_db);
-    }
-
-    /// Enables or disables 10-band EQ lock-free.
-    pub fn set_eq_enabled(&self, enabled: bool) {
-        self.shared.eq_params.set_enabled(enabled);
-    }
-
-    /// Returns true if this tap session currently owns (or has queued) an RNNoise `VoiceDenoiser`.
-    #[must_use]
-    pub fn has_denoiser(&self) -> bool {
-        self.has_denoiser
-    }
-
-    /// Returns true if Voice Denoise is actively processing audio on the RT callback topology.
-    #[must_use]
-    pub fn denoise_live(&self) -> bool {
-        self.shared.denoise_live.load(Ordering::Relaxed)
-    }
-
-    /// Reclaims any retired `VoiceDenoiser` handed back by the RT callback after fade-out,
-    /// freeing its memory strictly off the real-time thread.
-    pub fn reclaim_retired_denoiser(&mut self) -> bool {
-        let retired = self
-            .shared
-            .retired_denoiser
-            .swap(ptr::null_mut(), Ordering::SeqCst);
-        if !retired.is_null() {
-            // SAFETY: `retired` was uniquely transferred from the RT callback via `retired_denoiser`.
-            unsafe { drop(Box::from_raw(retired)) };
-            if self
-                .shared
-                .pending_denoiser
-                .load(Ordering::Acquire)
-                .is_null()
-            {
-                self.has_denoiser = false;
-            }
-            return true;
-        }
-        false
-    }
-
-    /// Updates neural Voice Denoise enable state and wet/dry strength (`[0.0, 1.0]`) lock-free,
-    /// hot-installing a pre-allocated `VoiceDenoiser` off-RT when enabling on an already-tapped
-    /// app so the live Core Audio tap never tears down, leaks mute, or switches output route.
-    pub fn set_denoise(&mut self, enabled: bool, strength: f32) {
-        let clean = sanitize_denoise_strength(strength);
-        let active = enabled
-            && denoise_strength_is_active(clean)
-            && denoise_supports_sample_rate(self.sample_rate_hz);
-        // Publish `denoise_params` with `SeqCst` BEFORE draining `retired_denoiser` so a concurrent
-        // RT retirement either observes `enabled == true` and reclaims itself, or publishes to
-        // `retired_denoiser` before our swap below (preventing a lost enable).
-        self.shared.denoise_params.set(enabled, clean);
-        self.reclaim_retired_denoiser();
-        if active && !self.has_denoiser {
-            let fresh = Box::into_raw(Box::new(RtDenoiser::new(
-                self.sample_rate_hz,
-                clean,
-                MAX_AU_FRAMES,
-            )));
-            let prev = self.shared.pending_denoiser.swap(fresh, Ordering::AcqRel);
-            if !prev.is_null() {
-                // SAFETY: `prev` was never consumed by the RT callback.
-                unsafe { drop(Box::from_raw(prev)) };
-            }
-            self.has_denoiser = true;
-        }
-    }
-
-    /// Updates the tap's process list in-place when helper PIDs spawn or exit (e.g. Zen/Chrome).
-    pub fn update_processes(&mut self, process_obj_ids: Vec<u32>) -> Result<()> {
-        if process_obj_ids == self.process_obj_ids {
-            return Ok(());
-        }
-        if process_obj_ids.is_empty() {
-            return Err(HalError::EmptyProcessList);
-        }
-        let ns_procs = build_ns_process_array(&process_obj_ids);
-        self.tap_desc.set_processes(&ns_procs);
-        if let Err(e) = self.tap.set_desc(self.tap_desc.retained()) {
-            self.tap_desc
-                .set_processes(&build_ns_process_array(&self.process_obj_ids));
-            return Err(HalError::from_status(e.0.get(), "tap.set_desc"));
-        }
-        self.process_obj_ids = process_obj_ids;
-        debug!(app = %self.app_key, procs = ?self.process_obj_ids, "Updated tap process list");
-        Ok(())
-    }
-
-    /// Reads heartbeat, zero-buffer count, layout status, and drains peak VU levels.
-    #[must_use]
-    pub fn telemetry(&self) -> TapTelemetry {
-        TapTelemetry {
-            heartbeat: self.shared.heartbeat.load(Ordering::Relaxed),
-            consecutive_zero_buffers: self.shared.consecutive_zeros.load(Ordering::Relaxed),
-            unsupported_layout: self.shared.unsupported_layout.load(Ordering::Relaxed),
-            vu: self.shared.meter.take(),
-        }
-    }
-
-    /// Reads watchdog health counters (`heartbeat, consecutive_zeros, unsupported_layout, ever_saw_nonzero_input`)
-    /// without draining VU peaks.
-    #[must_use]
-    pub fn watchdog_counters(&self) -> (u64, u32, bool, bool) {
-        (
-            self.shared.heartbeat.load(Ordering::Relaxed),
-            self.shared.consecutive_zeros.load(Ordering::Relaxed),
-            self.shared.unsupported_layout.load(Ordering::Relaxed),
-            self.shared.ever_saw_nonzero_input.load(Ordering::Relaxed),
-        )
-    }
-}
-
-impl Drop for ProcessTapSession {
-    fn drop(&mut self) {
-        debug!(app = %self.app_key, output = %self.output_uid, "Stopping ProcessTapSession");
-        self.shared.disarmed.store(true, Ordering::Release);
-        // SAFETY: Stop and destroy IOProc synchronously before freeing `ctx_ptr`.
-        // Reclaim `ctx_ptr` ONLY when `AudioDeviceDestroyIOProcID` confirms detachment.
-        unsafe {
-            let mut detached = self.io_proc_id.is_null();
-            if !self.io_proc_id.is_null() {
-                let proc_id = self.io_proc_id;
-                self.io_proc_id = std::ptr::null_mut();
-                let _ = AudioDeviceStop(self.agg_device_id, proc_id);
-                let mut st = AudioDeviceDestroyIOProcID(self.agg_device_id, proc_id);
-                if !is_ioproc_detached(st) {
-                    // Destroy the private aggregate device explicitly and re-check detachment so
-                    // unexpected transient errors do not permanently leak the hosted AU chain.
-                    let _ = self.agg_device.take();
-                    st = AudioDeviceDestroyIOProcID(self.agg_device_id, proc_id);
-                }
-                detached = is_ioproc_detached(st);
-                if !detached {
-                    warn!(
-                        app = %self.app_key,
-                        status = st,
-                        "AudioDeviceDestroyIOProcID failed on Drop even after aggregate teardown; keeping disarmed context allocated"
-                    );
-                }
-            }
-            if detached {
-                if !self.ctx_ptr.is_null() {
-                    drop(Box::from_raw(self.ctx_ptr));
-                    self.ctx_ptr = std::ptr::null_mut();
-                }
-                // Reclaim any unconsumed or retired denoiser pointers ONLY after confirmed quiescence.
-                let pending = self
-                    .shared
-                    .pending_denoiser
-                    .swap(ptr::null_mut(), Ordering::AcqRel);
-                if !pending.is_null() {
-                    drop(Box::from_raw(pending));
-                }
-                let retired = self
-                    .shared
-                    .retired_denoiser
-                    .swap(ptr::null_mut(), Ordering::AcqRel);
-                if !retired.is_null() {
-                    drop(Box::from_raw(retired));
-                }
-            }
-        }
-    }
-}
-
-fn build_ns_process_array(ids: &[u32]) -> arc::R<ns::Array<ns::Number>> {
-    let nums: Vec<arc::R<ns::Number>> = ids.iter().map(|&id| ns::Number::with_u32(id)).collect();
-    let refs: Vec<&ns::Number> = nums.iter().map(AsRef::as_ref).collect();
-    ns::Array::from_slice(&refs)
-}
-
-fn sanitize_uid_fragment(s: &str) -> String {
-    s.chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .take(32)
-        .collect()
-}
-
-/// Appends buffer-level channel roles for one sub-device's output stream configuration.
-fn append_member_output_roles(
-    member_buf_channels: &[u32],
-    roles: &mut [StackedOutRole; MAX_STACKED_OUT_BUFS],
-    count: &mut usize,
-) {
-    if member_buf_channels.is_empty() {
-        return;
-    }
-    let push_role = |r: StackedOutRole,
-                     roles: &mut [StackedOutRole; MAX_STACKED_OUT_BUFS],
-                     count: &mut usize| {
-        if *count < MAX_STACKED_OUT_BUFS {
-            roles[*count] = r;
-            *count += 1;
-        }
-    };
-
-    if member_buf_channels.len() == 1 {
-        let role = if member_buf_channels[0] <= 1 {
-            StackedOutRole::MonoMix
-        } else {
-            StackedOutRole::StereoInterleaved
-        };
-        push_role(role, roles, count);
-    } else if member_buf_channels.iter().all(|&c| c <= 1) {
-        // Planar multi-buffer output member (e.g. non-interleaved stereo): map L/R then zero rest.
-        for idx in 0..member_buf_channels.len() {
-            let role = match idx {
-                0 => StackedOutRole::PlanarLeft,
-                1 => StackedOutRole::PlanarRight,
-                _ => StackedOutRole::Zero,
-            };
-            push_role(role, roles, count);
-        }
-    } else {
-        // Multi-stream interleaved member: write primary stereo stream and zero aux streams.
-        for (idx, &ch) in member_buf_channels.iter().enumerate() {
-            let role = if idx == 0 {
-                if ch <= 1 {
-                    StackedOutRole::MonoMix
-                } else {
-                    StackedOutRole::StereoInterleaved
-                }
-            } else {
-                StackedOutRole::Zero
-            };
-            push_role(role, roles, count);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tap::lifecycle::append_member_output_roles;
+
+    #[test]
+    fn flush_denormals_guard_flushes_subnormals_and_restores_on_drop() {
+        let halve = || std::hint::black_box(f32::MIN_POSITIVE) / std::hint::black_box(2.0);
+        assert!(halve() > 0.0);
+        let before = read_fp_control();
+        {
+            let _guard = FlushDenormalsGuard::enable();
+            assert_eq!(halve(), 0.0);
+        }
+        assert_eq!(read_fp_control(), before);
+        assert!(halve() > 0.0);
+    }
 
     #[test]
     fn stacked_two_mono_hfp_headsets_both_receive_stereo_downmix() {
@@ -2501,161 +1475,5 @@ mod tests {
         );
         assert!(take_mailbox(&shared.retired_denoiser).is_some());
         assert!(shared.pending_denoiser.load(Ordering::SeqCst).is_null());
-    }
-
-    const MIC: u32 = 0x0201;
-
-    fn streams(channels: &[u32]) -> Vec<InputStreamDesc> {
-        channels
-            .iter()
-            .map(|&channels| InputStreamDesc {
-                channels,
-                terminal: None,
-            })
-            .collect()
-    }
-
-    fn typed(streams: &[(u32, u32)]) -> Vec<InputStreamDesc> {
-        streams
-            .iter()
-            .map(|&(channels, terminal)| InputStreamDesc {
-                channels,
-                terminal: Some(terminal),
-            })
-            .collect()
-    }
-
-    fn locate(hw: Option<&[u32]>, agg: Option<&[u32]>) -> Option<(usize, usize)> {
-        let hw = hw.map(streams);
-        let agg = agg.map(streams);
-        locate_tap_input_streams(hw.as_deref(), agg.as_deref())
-    }
-
-    #[test]
-    fn tap_streams_located_only_when_channel_counts_prove_the_split() {
-        // Duplex headset (1 mono mic stream) + stereo tap.
-        assert_eq!(locate(Some(&[1]), Some(&[1, 2])), Some((1, 1)));
-        // Output-only hardware reports an empty input layout.
-        assert_eq!(locate(Some(&[]), Some(&[2])), Some((0, 1)));
-        // MacBook microphone (3 channels) + stereo tap.
-        assert_eq!(locate(Some(&[3]), Some(&[3, 2])), Some((1, 1)));
-        assert_eq!(locate(Some(&[1]), None), None);
-        assert_eq!(locate(Some(&[1]), Some(&[2, 1])), None);
-        assert_eq!(locate(Some(&[1, 1]), Some(&[1, 1])), None);
-        assert_eq!(locate(Some(&[1]), Some(&[1, 0])), None);
-        assert_eq!(locate(Some(&[]), Some(&[])), None);
-    }
-
-    #[test]
-    fn unknown_hardware_layout_fails_closed() {
-        assert_eq!(locate(None, Some(&[2])), None);
-        assert_eq!(locate(None, Some(&[1, 2])), None);
-    }
-
-    #[test]
-    fn equal_channel_counts_fail_closed_without_terminal_proof() {
-        // Stereo microphone + stereo tap: `[2, 2]` cannot tell which stream is the tap.
-        assert_eq!(locate(Some(&[2]), Some(&[2, 2])), None);
-        assert_eq!(locate(Some(&[2, 1]), Some(&[2, 1, 2])), None);
-        let hw = typed(&[(2, MIC)]);
-        let partially_read = [
-            typed(&[(2, MIC)])[0],
-            InputStreamDesc {
-                channels: 2,
-                terminal: None,
-            },
-        ];
-        assert_eq!(
-            locate_tap_input_streams(Some(&hw), Some(&partially_read)),
-            None
-        );
-    }
-
-    #[test]
-    fn terminal_types_disambiguate_equal_channel_counts() {
-        let hw = typed(&[(2, MIC)]);
-        assert_eq!(
-            locate_tap_input_streams(Some(&hw), Some(&typed(&[(2, MIC), (2, 0)]))),
-            Some((1, 1))
-        );
-        // Tap placed first: the trailing stream carries the microphone terminal type.
-        assert_eq!(
-            locate_tap_input_streams(Some(&hw), Some(&typed(&[(2, 0), (2, MIC)]))),
-            None
-        );
-        // A hardware stream of unknown terminal type is indistinguishable from the tap.
-        let unknown_hw = typed(&[(2, 0)]);
-        assert_eq!(
-            locate_tap_input_streams(Some(&unknown_hw), Some(&typed(&[(2, 0), (2, 0)]))),
-            None
-        );
-        // The aggregate must mirror the hardware stream's terminal type.
-        assert_eq!(
-            locate_tap_input_streams(Some(&hw), Some(&typed(&[(2, 0x0202), (2, 0)]))),
-            None
-        );
-        let stacked = typed(&[(2, MIC), (1, 0x0402)]);
-        assert_eq!(
-            locate_tap_input_streams(
-                Some(&stacked),
-                Some(&typed(&[(2, MIC), (1, 0x0402), (2, 0)]))
-            ),
-            Some((2, 1))
-        );
-    }
-
-    #[test]
-    fn trailing_stream_with_a_hardware_terminal_type_is_never_classified_as_tap() {
-        // Output device gained a stereo microphone after its input layout was sampled empty.
-        let agg = typed(&[(2, MIC), (2, 0)]);
-        assert_eq!(locate_tap_input_streams(Some(&[]), Some(&agg)), None);
-        assert_eq!(
-            locate_tap_input_streams(Some(&[]), Some(&typed(&[(1, MIC), (2, 0)]))),
-            None
-        );
-        assert_eq!(
-            locate_tap_input_streams(Some(&[]), Some(&typed(&[(2, 0)]))),
-            Some((0, 1))
-        );
-    }
-
-    #[test]
-    fn hardware_input_layout_change_across_aggregate_creation_fails_closed() {
-        let empty: [InputStreamDesc; 0] = [];
-        let gained = typed(&[(2, MIC)]);
-        let untyped_agg = streams(&[2, 2]);
-        assert_eq!(locate(Some(&[]), Some(&[2, 2])), Some((0, 2)));
-        assert_eq!(
-            locate_tap_input_streams_if_stable(Some(&empty), Some(&gained), Some(&untyped_agg)),
-            None
-        );
-        assert_eq!(
-            locate_tap_input_streams_if_stable(Some(&empty), None, Some(&untyped_agg)),
-            None
-        );
-        assert_eq!(
-            locate_tap_input_streams_if_stable(None, None, Some(&streams(&[2]))),
-            None
-        );
-        let headset = typed(&[(1, MIC)]);
-        assert_eq!(
-            locate_tap_input_streams_if_stable(
-                Some(&headset),
-                Some(&headset),
-                Some(&typed(&[(1, MIC), (2, 0)]))
-            ),
-            Some((1, 1))
-        );
-        assert_eq!(
-            locate_tap_input_streams_if_stable(Some(&empty), Some(&empty), Some(&streams(&[2]))),
-            Some((0, 1))
-        );
-    }
-
-    #[test]
-    fn stream_usage_enables_only_the_tap_range() {
-        assert_eq!(tap_only_stream_usage(3, 2, 1), vec![0, 0, 1]);
-        assert_eq!(tap_only_stream_usage(4, 1, 2), vec![0, 1, 1, 0]);
-        assert_eq!(tap_only_stream_usage(1, 0, 1), vec![1]);
     }
 }

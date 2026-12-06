@@ -5,13 +5,24 @@
 set -euo pipefail
 
 CERT_NAME="${MEOWSOUND_CERT_NAME:-MeowSound Local Dev}"
+# The name goes into an OpenSSL config value (where $ \ # start variables, escapes and comments,
+# quotes are stripped, outer spaces are trimmed and non-ASCII is re-encoded) and is matched
+# quoted in `security find-identity` output, so only names that round-trip unchanged are allowed.
+if [[ -z "${CERT_NAME}" || "${CERT_NAME}" =~ [^\ -~] || "${CERT_NAME}" =~ [\$\\\"\'#] || "${CERT_NAME}" =~ ^\  || "${CERT_NAME}" =~ \ $ ]]; then
+  echo "Error: certificate name must be printable ASCII without \$, \\, quotes or #, and must not start or end with a space (got '${CERT_NAME}')." >&2
+  exit 1
+fi
 
-if security find-identity -v -p codesigning | grep -Fq "\"${CERT_NAME}\""; then
+# Capture first: with pipefail, `grep -q` exiting early can SIGPIPE `security` and read as no match.
+VALID_IDENTITIES="$(security find-identity -v -p codesigning)"
+ALL_IDENTITIES="$(security find-identity -p codesigning)"
+
+if grep -Fq "\"${CERT_NAME}\"" <<<"${VALID_IDENTITIES}"; then
   echo "Trusted certificate '${CERT_NAME}' already exists in keychain."
   exit 0
 fi
 
-if security find-identity -p codesigning | grep -Fq "\"${CERT_NAME}\""; then
+if grep -Fq "\"${CERT_NAME}\"" <<<"${ALL_IDENTITIES}"; then
   echo "Certificate '${CERT_NAME}' is already in login keychain, but NOT YET TRUSTED for Code Signing."
   echo "Action required: open Keychain Access -> login -> '${CERT_NAME}' -> Trust -> Code Signing: Always Trust."
   exit 0

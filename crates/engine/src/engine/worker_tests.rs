@@ -1,0 +1,574 @@
+//! Worker tests that drive the real `EngineRunner` (construction, `run` loop, reconcile,
+//! commands and teardown) against [`FakeHal`] instead of Core Audio.
+
+use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+
+use meow_sound_hal::{DeviceKind, TransportKind, group_uid_for_id};
+
+use super::fake_hal::{Call, FakeHal, fake_output};
+use super::persistence::ConfigOwnership;
+use super::tests::{au_id, au_slot, engine_scratch_dir, fake_app};
+use super::{EngineCommand, EngineRunner, MixerSnapshot};
+use crate::command_queue::{CommandQueue, QueuedCommand};
+use crate::config::{MeowSoundConfig, OutputGroupConfig};
+
+const PLAYER: &str = "com.example.player";
+const OTHER: &str = "com.example.other";
+
+/// Two live hardware outputs with `spk` as the system default.
+fn two_output_hal() -> FakeHal {
+    let hal = FakeHal::default();
+    {
+        let mut st = hal.state();
+        st.devices = vec![
+            fake_output("spk", 10, TransportKind::BuiltIn),
+            fake_output("hp", 11, TransportKind::Usb),
+        ];
+        st.default_output = Some("spk".to_owned());
+    }
+    hal
+}
+
+/// Deletes a scratch directory when dropped, even if the test panics.
+struct ScratchDir(PathBuf);
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The production runner plus its scratch config dir, removed after the runner drops.
+struct TestRunner {
+    runner: EngineRunner<FakeHal>,
+    _dir: ScratchDir,
+}
+
+impl Deref for TestRunner {
+    type Target = EngineRunner<FakeHal>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.runner
+    }
+}
+
+impl DerefMut for TestRunner {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.runner
+    }
+}
+
+/// Builds the production runner around `hal`, owning a scratch config path.
+fn runner(hal: &FakeHal, label: &str, config: MeowSoundConfig) -> TestRunner {
+    let dir = ScratchDir(engine_scratch_dir(label));
+    let config_path = dir.0.join("config.toml");
+    let ownership = ConfigOwnership::acquire(&config_path);
+    TestRunner {
+        runner: EngineRunner::new(
+            hal.clone(),
+            config_path,
+            config,
+            ownership,
+            Arc::new(RwLock::new(MixerSnapshot::default())),
+            Arc::new(RwLock::new(HashMap::new())),
+            None,
+        ),
+        _dir: dir,
+    }
+}
+
+/// Config where `keys` are modified (half volume) so a playing app wants a tap.
+fn modified(keys: &[&str]) -> MeowSoundConfig {
+    let mut cfg = MeowSoundConfig::default();
+    for key in keys {
+        cfg.rule_mut_or_insert(key).volume = 0.5;
+    }
+    cfg
+}
+
+fn starts_for(hal: &FakeHal, key: &str) -> Vec<String> {
+    hal.tap_starts()
+        .into_iter()
+        .filter(|(k, _)| k == key)
+        .map(|(_, out)| out)
+        .collect()
+}
+
+#[test]
+fn tap_start_failure_backs_off_until_the_target_output_changes() {
+    let hal = two_output_hal();
+    {
+        let mut st = hal.state();
+        st.apps = vec![fake_app(PLAYER, "Player", true, false)];
+        st.failing_tap_apps.insert(PLAYER.to_owned());
+    }
+    let mut runner = runner(&hal, "worker-backoff", modified(&[PLAYER]));
+
+    runner.reconcile_all(true);
+    assert_eq!(
+        starts_for(&hal, PLAYER),
+        ["spk"],
+        "first pass attempts the tap once"
+    );
+
+    runner.reconcile_all(false);
+    runner.reconcile_all(false);
+    assert_eq!(
+        starts_for(&hal, PLAYER),
+        ["spk"],
+        "a failed start for the same target is backed off"
+    );
+
+    // Following the system output: a new default is a new target and bypasses the backoff.
+    hal.state().default_output = Some("hp".to_owned());
+    runner.reconcile_all(false);
+    assert_eq!(starts_for(&hal, PLAYER), ["spk", "hp"]);
+    runner.reconcile_all(false);
+    assert_eq!(
+        starts_for(&hal, PLAYER),
+        ["spk", "hp"],
+        "backed off again on hp"
+    );
+
+    // An explicit route chosen by the user retries immediately and can succeed.
+    hal.state().failing_tap_apps.clear();
+    runner.handle_command(EngineCommand::SetAppOutput {
+        app_key: PLAYER.to_owned(),
+        output_uid: Some("spk".to_owned()),
+    });
+    assert_eq!(starts_for(&hal, PLAYER), ["spk", "hp", "spk"]);
+    assert_eq!(
+        runner
+            .taps
+            .get(PLAYER)
+            .map(|e| super::hal::TapSession::output_uid(&e.session)),
+        Some("spk")
+    );
+}
+
+#[test]
+fn shutdown_restores_default_output_and_destroys_groups_before_stopping_taps() {
+    let hal = two_output_hal();
+    hal.state().apps = vec![fake_app(PLAYER, "Player", true, false)];
+    let mut cfg = modified(&[PLAYER]);
+    cfg.output_groups.push(OutputGroupConfig {
+        id: "g1".to_owned(),
+        name: "Both".to_owned(),
+        member_uids: vec!["spk".to_owned(), "hp".to_owned()],
+    });
+    cfg.preferred_default_output_group_id = Some("g1".to_owned());
+    let group_uid = group_uid_for_id("g1");
+    let mut runner = runner(&hal, "worker-shutdown", cfg);
+
+    let (cmd_tx, cmd_rx) = crossbeam_channel::bounded::<QueuedCommand>(8);
+    let queue = CommandQueue::new(cmd_tx);
+    let (shutdown_tx, shutdown_rx) = crossbeam_channel::bounded::<()>(1);
+    shutdown_tx.send(()).unwrap();
+    // The real worker loop: initial reconcile, then the queued shutdown, then teardown.
+    runner.run(&cmd_rx, &queue, &shutdown_rx);
+
+    let calls = hal.calls();
+    let pos = |pred: &dyn Fn(&Call) -> bool| calls.iter().rposition(pred);
+    let group_default = pos(&|c| *c == Call::SetDefault(DeviceKind::Output, group_uid.clone()))
+        .expect("group became the default output");
+    let tap_started = pos(&|c| matches!(c, Call::StartTap { app_key, output_uid, .. } if app_key == PLAYER && *output_uid == group_uid))
+        .unwrap_or_else(|| panic!("app tapped onto the group: {calls:#?}"));
+    let restored = pos(&|c| *c == Call::SetDefault(DeviceKind::Output, "spk".to_owned()))
+        .expect("default output restored to a group member");
+    let destroyed =
+        pos(&|c| *c == Call::GroupDestroyed(group_uid.clone())).expect("group destroyed");
+    let stopped = pos(&|c| *c == Call::TapStopped(PLAYER.to_owned())).expect("tap stopped");
+
+    assert!(
+        group_default < restored && tap_started < restored,
+        "{calls:#?}"
+    );
+    assert!(
+        restored < destroyed,
+        "default restored before group destroyed: {calls:#?}"
+    );
+    assert!(
+        destroyed < stopped,
+        "group destroyed before taps stopped: {calls:#?}"
+    );
+    assert_eq!(hal.state().default_output.as_deref(), Some("spk"));
+    assert!(runner.taps.is_empty() && runner.groups.is_empty());
+}
+
+#[test]
+fn disappeared_app_loses_its_tap_and_its_start_failure_backoff() {
+    let hal = two_output_hal();
+    {
+        let mut st = hal.state();
+        st.apps = vec![
+            fake_app(PLAYER, "Player", true, false),
+            fake_app(OTHER, "Other", true, false),
+        ];
+        st.failing_tap_apps.insert(OTHER.to_owned());
+    }
+    let mut runner = runner(&hal, "worker-disappear", modified(&[PLAYER, OTHER]));
+
+    runner.reconcile_all(true);
+    runner.reconcile_all(false);
+    assert!(runner.taps.contains_key(PLAYER));
+    assert_eq!(
+        starts_for(&hal, OTHER).len(),
+        1,
+        "failed start is backed off"
+    );
+
+    hal.state().apps.clear();
+    runner.reconcile_all(false);
+    assert!(runner.taps.is_empty());
+    assert!(hal.calls().contains(&Call::TapStopped(PLAYER.to_owned())));
+
+    // Same app, same target: without forgotten state this would still be inside the backoff.
+    hal.state().apps = vec![
+        fake_app(PLAYER, "Player", true, false),
+        fake_app(OTHER, "Other", true, false),
+    ];
+    runner.reconcile_all(false);
+    assert_eq!(
+        starts_for(&hal, OTHER).len(),
+        2,
+        "backoff forgotten with the app"
+    );
+    assert_eq!(
+        starts_for(&hal, PLAYER).len(),
+        2,
+        "returning app tapped afresh"
+    );
+}
+
+#[test]
+fn quarantined_au_slots_are_never_inspected_or_instantiated() {
+    let (good, bad) = (au_id(*b"good", *b"test"), au_id(*b"badd", *b"test"));
+    let slot = |instance_id, id, quarantined| au_slot(instance_id, id, true, quarantined);
+    let hal = two_output_hal();
+    hal.state().apps = vec![fake_app(PLAYER, "Player", true, false)];
+    let mut cfg = MeowSoundConfig::default();
+    cfg.rule_mut_or_insert(PLAYER).au_effects = vec![slot(1, good, false), slot(2, bad, true)];
+    let mut runner = runner(&hal, "worker-quarantine", cfg);
+
+    runner.reconcile_all(true);
+    runner.handle_command(EngineCommand::RefreshNow);
+
+    let calls = hal.calls();
+    assert!(calls.contains(&Call::InspectAuParams(good)), "{calls:#?}");
+    assert!(!calls.contains(&Call::InspectAuParams(bad)), "{calls:#?}");
+    assert!(calls.contains(&Call::PrebuildAu(vec![1])), "{calls:#?}");
+    let started: Vec<&Vec<u64>> = calls
+        .iter()
+        .filter_map(|c| match c {
+            Call::StartTap {
+                au_instance_ids, ..
+            } => Some(au_instance_ids),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started, [&vec![1]], "only the healthy slot reaches the tap");
+    assert!(
+        !calls
+            .iter()
+            .any(|c| matches!(c, Call::PrebuildAu(ids) if ids.contains(&2))),
+        "{calls:#?}"
+    );
+}
+
+/// Built-in speakers plus two Bluetooth headsets grouped as `g1`, with `g1` saved as the
+/// preferred default output (the system default starts on the speakers, as after a launch).
+fn headset_group_hal_and_config() -> (FakeHal, MeowSoundConfig) {
+    let hal = FakeHal::default();
+    {
+        let mut st = hal.state();
+        st.devices = vec![fake_output("spk", 10, TransportKind::BuiltIn)];
+        st.default_output = Some("spk".to_owned());
+        st.default_system = Some("spk".to_owned());
+    }
+    set_headsets_connected(&hal, true);
+    let mut cfg = MeowSoundConfig::default();
+    cfg.output_groups.push(OutputGroupConfig {
+        id: "g1".to_owned(),
+        name: "Headsets".to_owned(),
+        member_uids: vec!["bt1".to_owned(), "bt2".to_owned()],
+    });
+    cfg.preferred_default_output_group_id = Some("g1".to_owned());
+    (hal, cfg)
+}
+
+fn set_headsets_connected(hal: &FakeHal, connected: bool) {
+    let mut st = hal.state();
+    st.devices.retain(|d| d.uid != "bt1" && d.uid != "bt2");
+    if connected {
+        st.devices.extend([
+            fake_output("bt1", 11, TransportKind::Bluetooth),
+            fake_output("bt2", 12, TransportKind::Bluetooth),
+        ]);
+    }
+}
+
+#[test]
+fn group_default_lost_to_offline_members_is_restored_when_they_reconnect() {
+    let (hal, cfg) = headset_group_hal_and_config();
+    let group_uid = group_uid_for_id("g1");
+    let mut runner = runner(&hal, "worker-group-reconnect", cfg);
+
+    runner.reconcile_all(true);
+    assert_eq!(hal.state().default_output, Some(group_uid.clone()));
+    // Alerts were also routed to the group (e.g. via macOS Sound Settings).
+    hal.state().default_system = Some(group_uid.clone());
+    runner.reconcile_all(false);
+
+    set_headsets_connected(&hal, false);
+    runner.reconcile_all(false);
+    assert!(!hal.state().live_groups.contains(&group_uid));
+    assert_eq!(hal.state().default_output.as_deref(), Some("spk"));
+    assert_eq!(hal.state().default_system.as_deref(), Some("spk"));
+    assert_eq!(
+        runner.config.preferred_default_output_group_id.as_deref(),
+        Some("g1"),
+        "losing the members is not the user switching away"
+    );
+
+    set_headsets_connected(&hal, true);
+    runner.reconcile_all(false);
+    runner.reconcile_all(false);
+    assert!(hal.state().live_groups.contains(&group_uid));
+    let default_output = hal.state().default_output.clone();
+    assert_eq!(
+        default_output,
+        Some(group_uid.clone()),
+        "rebuilt group is the default again: {:#?}",
+        hal.calls()
+    );
+    assert_eq!(hal.state().default_system, Some(group_uid.clone()));
+    assert_eq!(
+        runner.config.preferred_default_output_group_id.as_deref(),
+        Some("g1")
+    );
+}
+
+#[test]
+fn switching_away_from_a_live_group_clears_its_default_preference() {
+    let (hal, cfg) = headset_group_hal_and_config();
+    let group_uid = group_uid_for_id("g1");
+    let mut runner = runner(&hal, "worker-group-switch-away", cfg);
+
+    runner.reconcile_all(true);
+    assert_eq!(hal.state().default_output, Some(group_uid.clone()));
+
+    // Another app (or macOS Sound Settings) picks the speakers while the group is alive.
+    hal.state().default_output = Some("spk".to_owned());
+    runner.reconcile_all(false);
+    assert_eq!(hal.state().default_output.as_deref(), Some("spk"));
+    assert_eq!(runner.config.preferred_default_output_group_id, None);
+
+    // With the preference gone, a later member drop and reconnect leaves the speakers alone.
+    set_headsets_connected(&hal, false);
+    runner.reconcile_all(false);
+    set_headsets_connected(&hal, true);
+    runner.reconcile_all(false);
+    assert!(hal.state().live_groups.contains(&group_uid));
+    assert_eq!(hal.state().default_output.as_deref(), Some("spk"));
+    assert_eq!(runner.config.preferred_default_output_group_id, None);
+}
+
+/// The headset group setup plus a USB dock that is never a group member.
+fn headset_group_with_dock() -> (FakeHal, MeowSoundConfig) {
+    let (hal, cfg) = headset_group_hal_and_config();
+    hal.state()
+        .devices
+        .push(fake_output("dock", 13, TransportKind::Usb));
+    (hal, cfg)
+}
+
+#[test]
+fn default_chosen_while_the_group_is_offline_survives_its_reconnect() {
+    let (hal, cfg) = headset_group_with_dock();
+    let group_uid = group_uid_for_id("g1");
+    let mut runner = runner(&hal, "worker-group-offline-choice", cfg);
+
+    runner.reconcile_all(true);
+    hal.state().default_system = Some(group_uid.clone());
+    runner.reconcile_all(false);
+    set_headsets_connected(&hal, false);
+    runner.reconcile_all(false);
+    assert_eq!(hal.state().default_output.as_deref(), Some("spk"));
+    assert_eq!(hal.state().default_system.as_deref(), Some("spk"));
+
+    // The user picks the dock in System Settings (or `meow-sound -o`) while the group is gone.
+    {
+        let mut st = hal.state();
+        st.default_output = Some("dock".to_owned());
+        st.default_system = Some("dock".to_owned());
+    }
+    runner.reconcile_all(false);
+    assert_eq!(runner.config.preferred_default_output_group_id, None);
+
+    set_headsets_connected(&hal, true);
+    runner.reconcile_all(false);
+    runner.reconcile_all(false);
+    assert!(hal.state().live_groups.contains(&group_uid));
+    let default_output = hal.state().default_output.clone();
+    assert_eq!(
+        default_output.as_deref(),
+        Some("dock"),
+        "{:#?}",
+        hal.calls()
+    );
+    assert_eq!(hal.state().default_system.as_deref(), Some("dock"));
+    assert_eq!(runner.config.preferred_default_output_group_id, None);
+}
+
+#[test]
+fn priority_switch_caused_by_the_group_going_offline_keeps_its_restore() {
+    let (hal, mut cfg) = headset_group_with_dock();
+    cfg.device_priority.output_auto_switch = true;
+    cfg.device_priority.output_priority_uids = vec!["dock".to_owned()];
+    let group_uid = group_uid_for_id("g1");
+    let mut runner = runner(&hal, "worker-group-offline-priority", cfg);
+
+    runner.reconcile_all(true);
+    runner.reconcile_all(false);
+    assert_eq!(hal.state().default_output, Some(group_uid.clone()));
+
+    set_headsets_connected(&hal, false);
+    runner.reconcile_all(false);
+    assert_eq!(hal.state().default_output.as_deref(), Some("dock"));
+    assert_eq!(
+        runner.config.preferred_default_output_group_id.as_deref(),
+        Some("g1"),
+        "the priority fallback is not the user switching away"
+    );
+
+    set_headsets_connected(&hal, true);
+    runner.reconcile_all(false);
+    runner.reconcile_all(false);
+    let default_output = hal.state().default_output.clone();
+    assert_eq!(
+        default_output,
+        Some(group_uid.clone()),
+        "{:#?}",
+        hal.calls()
+    );
+    assert_eq!(
+        runner.config.preferred_default_output_group_id.as_deref(),
+        Some("g1")
+    );
+
+    // The dock the engine fell back to counts as its own choice: a later user pick still wins.
+    set_headsets_connected(&hal, false);
+    runner.reconcile_all(false);
+    assert_eq!(hal.state().default_output.as_deref(), Some("dock"));
+    hal.state().default_output = Some("spk".to_owned());
+    runner.reconcile_all(false);
+    set_headsets_connected(&hal, true);
+    runner.reconcile_all(false);
+    runner.reconcile_all(false);
+    assert_eq!(hal.state().default_output.as_deref(), Some("spk"));
+    assert_eq!(runner.config.preferred_default_output_group_id, None);
+}
+
+#[test]
+fn group_default_moved_by_macos_before_the_engine_sees_the_loss_keeps_its_restore() {
+    let (hal, mut cfg) = headset_group_with_dock();
+    cfg.device_priority.output_auto_switch = true;
+    cfg.device_priority.output_priority_uids = vec!["dock".to_owned()];
+    let group_uid = group_uid_for_id("g1");
+    let mut runner = runner(&hal, "worker-group-os-fallback", cfg);
+
+    runner.reconcile_all(true);
+    runner.reconcile_all(false);
+    assert_eq!(hal.state().default_output, Some(group_uid.clone()));
+
+    // Both headsets drop and Core Audio moves the default to the speakers before the engine
+    // processes the device change.
+    set_headsets_connected(&hal, false);
+    hal.state().default_output = Some("spk".to_owned());
+    runner.reconcile_all(false);
+    assert_eq!(hal.state().default_output.as_deref(), Some("dock"));
+    assert_eq!(
+        runner.config.preferred_default_output_group_id.as_deref(),
+        Some("g1"),
+        "macOS replacing the vanished group is not the user switching away"
+    );
+
+    set_headsets_connected(&hal, true);
+    runner.reconcile_all(false);
+    runner.reconcile_all(false);
+    let default_output = hal.state().default_output.clone();
+    assert_eq!(
+        default_output,
+        Some(group_uid.clone()),
+        "{:#?}",
+        hal.calls()
+    );
+    assert_eq!(
+        runner.config.preferred_default_output_group_id.as_deref(),
+        Some("g1")
+    );
+}
+
+#[test]
+fn default_chosen_before_a_startup_group_restore_cancels_it() {
+    let (hal, cfg) = headset_group_with_dock();
+    let group_uid = group_uid_for_id("g1");
+    // Launched with the saved group preference while its members are disconnected.
+    set_headsets_connected(&hal, false);
+    let mut runner = runner(&hal, "worker-group-startup-choice", cfg);
+
+    runner.reconcile_all(true);
+    assert!(!hal.state().live_groups.contains(&group_uid));
+    assert_eq!(hal.state().default_output.as_deref(), Some("spk"));
+
+    // The user picks the dock in System Settings before the headsets come back.
+    hal.state().default_output = Some("dock".to_owned());
+    runner.reconcile_all(false);
+
+    set_headsets_connected(&hal, true);
+    runner.reconcile_all(false);
+    runner.reconcile_all(false);
+    assert!(hal.state().live_groups.contains(&group_uid));
+    let default_output = hal.state().default_output.clone();
+    assert_eq!(
+        default_output.as_deref(),
+        Some("dock"),
+        "{:#?}",
+        hal.calls()
+    );
+    assert_eq!(runner.config.preferred_default_output_group_id, None);
+}
+
+#[test]
+fn default_chosen_before_a_failed_group_selection_is_retried_wins() {
+    let (hal, cfg) = headset_group_with_dock();
+    let group_uid = group_uid_for_id("g1");
+    hal.state().failing_default_uids.insert(group_uid.clone());
+    let mut runner = runner(&hal, "worker-group-retry-choice", cfg);
+
+    // The aggregate comes up but making it the default fails, so the selection stays pending.
+    runner.reconcile_all(true);
+    runner.reconcile_all(false);
+    assert!(hal.state().live_groups.contains(&group_uid));
+    assert_eq!(hal.state().default_output.as_deref(), Some("spk"));
+
+    // The user picks the dock before the retry can succeed.
+    {
+        let mut st = hal.state();
+        st.default_output = Some("dock".to_owned());
+        st.failing_default_uids.clear();
+    }
+    runner.reconcile_all(false);
+    runner.reconcile_all(false);
+    let default_output = hal.state().default_output.clone();
+    assert_eq!(
+        default_output.as_deref(),
+        Some("dock"),
+        "{:#?}",
+        hal.calls()
+    );
+    assert_eq!(runner.config.preferred_default_output_group_id, None);
+}

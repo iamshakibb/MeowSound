@@ -22,9 +22,15 @@ use objc2_app_kit::{
     NSScreen, NSStatusBar, NSStatusBarButton, NSStatusItem, NSVariableStatusItemLength, NSView,
     NSWindowCollectionBehavior, NSWorkspace,
 };
-use objc2_foundation::{NSArray, NSDictionary, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    NSArray, NSDictionary, NSDistributedNotificationCenter, NSNotification, NSPoint, NSRect,
+    NSSize, NSString,
+};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use tracing::{error, warn};
+use tracing::{error, info, warn};
+
+/// Distributed notification a second MeowSound launch posts so the running one shows its popover.
+const SHOW_POPOVER_NOTIFICATION: &str = "dev.meowsound.app.ShowPopover";
 
 /// Width of the compact MeowSound menu bar popover in logical points.
 pub const POPOVER_WIDTH: f64 = 376.0;
@@ -34,8 +40,13 @@ pub const POPOVER_HEIGHT: f64 = 540.0;
 /// Events emitted by the macOS menu bar icon and its right-click menu.
 #[derive(Debug, Clone, Copy)]
 pub enum TrayEvent {
-    TogglePopover { anchor_x: f64, anchor_y: f64 },
-    ShowPopover { anchor_x: f64, anchor_y: f64 },
+    TogglePopover {
+        anchor_x: f64,
+        anchor_y: f64,
+    },
+    /// Shows the popover under the status item unless it is already visible (tray menu "Open",
+    /// hand-off from a second launch, or a Finder reopen of the running app).
+    RevealPopover,
     ToggleOutputMute,
     ToggleInputMute,
     Quit,
@@ -138,13 +149,23 @@ define_class!(
             Bool::YES
         }
 
+        #[unsafe(method(onShowPopoverRequest:))]
+        fn on_show_popover_request(&self, notification: &NSNotification) {
+            // A launch that waited for a quitting peer and took over also observes its own
+            // hand-off; only requests from other processes should show the popover.
+            let from_self = notification
+                .object()
+                .and_then(|sender| sender.downcast::<NSString>().ok())
+                .is_some_and(|sender| sender.to_string() == std::process::id().to_string());
+            if !from_self {
+                let _ = self.ivars().tx.try_send(TrayEvent::RevealPopover);
+            }
+        }
+
         #[unsafe(method(onMenuOpen:))]
         fn on_menu_open(&self, _sender: &NSMenuItem) {
-            let (anchor_x, anchor_y) = fallback_top_right_anchor();
-            let _ = self
-                .ivars()
-                .tx
-                .try_send(TrayEvent::ShowPopover { anchor_x, anchor_y });
+            // Same placement as a hand-off: under this status item, on its display.
+            let _ = self.ivars().tx.try_send(TrayEvent::RevealPopover);
         }
 
         #[unsafe(method(onMenuToggleMute:))]
@@ -213,48 +234,160 @@ impl TrayTarget {
 }
 
 fn compute_anchor_from_sender(sender: &NSObject, mtm: MainThreadMarker) -> (f64, f64) {
-    // SAFETY: `sender` is the `NSStatusBarButton` (subclass of `NSView`).
-    let button_win: Option<Retained<objc2_app_kit::NSWindow>> =
-        unsafe { msg_send![sender, window] };
-    let Some(win) = button_win else {
-        return fallback_top_right_anchor();
-    };
-    let rect: NSRect = win.frame();
-    let visible = win.screen().or_else(|| NSScreen::mainScreen(mtm)).map_or(
-        NSRect::new(
-            NSPoint::new(0.0, 0.0),
-            objc2_foundation::NSSize::new(1440.0, 900.0),
-        ),
-        |s| s.visibleFrame(),
+    // The click target is only ever installed on the status item's `NSStatusBarButton`.
+    let item = sender
+        .downcast_ref::<NSView>()
+        .and_then(view_rect_on_screen);
+    popover_anchor_for(item, &screen_rects(mtm))
+}
+
+/// `view`'s bounds in AppKit global screen coordinates (bottom-left origin, y up), or `None`
+/// when the view is not in a window.
+fn view_rect_on_screen(view: &NSView) -> Option<NSRect> {
+    let window = view.window()?;
+    Some(window.convertRectToScreen(view.convertRect_toView(view.bounds(), None)))
+}
+
+/// Frames of all attached screens; index 0 is the primary screen, which holds the menu bar and
+/// has its origin at (0, 0).
+fn screen_rects(mtm: MainThreadMarker) -> Vec<ScreenRects> {
+    NSScreen::screens(mtm)
+        .iter()
+        .map(|screen| ScreenRects {
+            frame: screen.frame(),
+            visible: screen.visibleFrame(),
+        })
+        .collect()
+}
+
+/// Top-right popover anchor on the menu bar screen in AppKit coordinates. The hotkey, `--open`,
+/// hand-off and the tray menu's Open all anchor under the status item through
+/// [`TrayHandle::popover_anchor`], which follows the active display's menu bar; this is the
+/// fallback when there is no tray or the status item is missing or not on any menu bar.
+#[must_use]
+pub fn fallback_top_right_anchor() -> (f64, f64) {
+    let screens = MainThreadMarker::new().map_or_else(Vec::new, screen_rects);
+    popover_anchor_for(None, &screens)
+}
+
+/// Gap between the popover and the visible screen edges.
+const SCREEN_EDGE_MARGIN: f64 = 8.0;
+/// Gap between the popover's right edge and the screen's right edge for the top-right fallback.
+const FALLBACK_RIGHT_MARGIN: f64 = 12.0;
+/// Gap between the menu bar (or status item) bottom and the popover's top edge.
+const MENU_BAR_GAP: f64 = 6.0;
+/// How far below a screen's top edge a status item's top edge may sit and still count as being
+/// in that screen's menu bar (menu bars are about 24-38pt tall).
+const MENU_BAR_TOP_SLACK: f64 = 48.0;
+/// Visible frame assumed when no screen is reported at all.
+const DEFAULT_VISIBLE_FRAME: NSRect =
+    NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1440.0, 875.0));
+
+/// A screen's full frame and its visible frame (minus menu bar and Dock), in AppKit global
+/// coordinates.
+#[derive(Debug, Clone, Copy)]
+struct ScreenRects {
+    frame: NSRect,
+    visible: NSRect,
+}
+
+fn min_x(r: NSRect) -> f64 {
+    r.origin.x
+}
+
+fn max_x(r: NSRect) -> f64 {
+    r.origin.x + r.size.width
+}
+
+fn min_y(r: NSRect) -> f64 {
+    r.origin.y
+}
+
+fn max_y(r: NSRect) -> f64 {
+    r.origin.y + r.size.height
+}
+
+/// Index of the screen whose menu bar holds the status item at `item`, or `None` when `item`
+/// is not a plausible status item rect: empty, non-finite, off every screen (AppKit parks
+/// status item windows above the top edge while the menu bar is hidden), or not at the top of
+/// the screen it sits on.
+fn menu_bar_screen_for(item: NSRect, screens: &[ScreenRects]) -> Option<usize> {
+    let finite = [
+        item.origin.x,
+        item.origin.y,
+        item.size.width,
+        item.size.height,
+    ]
+    .iter()
+    .all(|v| v.is_finite());
+    if !finite || item.size.width <= 0.0 || item.size.height <= 0.0 {
+        return None;
+    }
+    let center_x = item.origin.x + item.size.width * 0.5;
+    let center_y = item.origin.y + item.size.height * 0.5;
+    screens.iter().position(|screen| {
+        let f = screen.frame;
+        let below_top = max_y(f) - max_y(item);
+        (min_x(f)..max_x(f)).contains(&center_x)
+            && (min_y(f)..max_y(f)).contains(&center_y)
+            && (-1.0..=MENU_BAR_TOP_SLACK).contains(&below_top)
+    })
+}
+
+/// Clamps `value` into `[low, high]`; when the range is empty (screen smaller than the
+/// popover), `prefer_high` picks which edge wins.
+fn clamp_to_range(value: f64, low: f64, high: f64, prefer_high: bool) -> f64 {
+    if high < low {
+        if prefer_high { high } else { low }
+    } else {
+        value.clamp(low, high)
+    }
+}
+
+/// Clamps a popover origin so the popover stays inside `visible`, keeping its left and top
+/// edges on screen when it cannot fit. AppKit's origin is the window's bottom-left corner.
+fn clamp_popover_origin(ideal_x: f64, ideal_y: f64, visible: NSRect) -> (f64, f64) {
+    let x = clamp_to_range(
+        ideal_x,
+        min_x(visible) + SCREEN_EDGE_MARGIN,
+        max_x(visible) - POPOVER_WIDTH - SCREEN_EDGE_MARGIN,
+        false,
     );
-
-    // Anchor horizontally centered under status bar button, clamped to visible screen.
-    let ideal_x = rect.origin.x + (rect.size.width * 0.5) - (POPOVER_WIDTH * 0.5);
-    let min_x = visible.origin.x + 8.0;
-    let max_x = (visible.origin.x + visible.size.width - POPOVER_WIDTH - 8.0).max(min_x);
-    let x = ideal_x.clamp(min_x, max_x);
-
-    // AppKit origin is bottom-left: place window top edge 6pt below menu bar bottom.
-    let y = (rect.origin.y - POPOVER_HEIGHT - 6.0).max(visible.origin.y + 8.0);
+    let y = clamp_to_range(
+        ideal_y,
+        min_y(visible) + SCREEN_EDGE_MARGIN,
+        max_y(visible) - POPOVER_HEIGHT,
+        true,
+    );
     (x, y)
 }
 
-/// Fallback top-right screen anchor in AppKit coordinates (used for right-click Open or `--open`).
-#[must_use]
-pub fn fallback_top_right_anchor() -> (f64, f64) {
-    let Some(mtm) = MainThreadMarker::new() else {
-        return (900.0, 300.0);
-    };
-    let visible = NSScreen::mainScreen(mtm).map_or(
-        NSRect::new(
-            NSPoint::new(0.0, 0.0),
-            objc2_foundation::NSSize::new(1440.0, 900.0),
-        ),
-        |s| s.visibleFrame(),
-    );
-    let x = (visible.origin.x + visible.size.width - POPOVER_WIDTH - 12.0).max(8.0);
-    let y = (visible.origin.y + visible.size.height - POPOVER_HEIGHT - 6.0).max(8.0);
-    (x, y)
+/// Popover origin (AppKit global coordinates, bottom-left of the window) for a status item at
+/// `item` in screen coordinates: centered under the item on the screen whose menu bar holds it,
+/// or at the top-right of the primary (menu bar) screen when `item` is missing or implausible.
+fn popover_anchor_for(item: Option<NSRect>, screens: &[ScreenRects]) -> (f64, f64) {
+    if let Some(item) = item {
+        if let Some(index) = menu_bar_screen_for(item, screens) {
+            let ideal_x = item.origin.x + item.size.width * 0.5 - POPOVER_WIDTH * 0.5;
+            let ideal_y = min_y(item) - POPOVER_HEIGHT - MENU_BAR_GAP;
+            return clamp_popover_origin(ideal_x, ideal_y, screens[index].visible);
+        }
+        info!(
+            x = item.origin.x,
+            y = item.origin.y,
+            width = item.size.width,
+            height = item.size.height,
+            "Status item is not on any screen's menu bar; anchoring the popover top-right of the menu bar screen"
+        );
+    }
+    let visible = screens
+        .first()
+        .map_or(DEFAULT_VISIBLE_FRAME, |screen| screen.visible);
+    clamp_popover_origin(
+        max_x(visible) - POPOVER_WIDTH - FALLBACK_RIGHT_MARGIN,
+        max_y(visible) - POPOVER_HEIGHT - MENU_BAR_GAP,
+        visible,
+    )
 }
 
 /// Visual status states reflected in the macOS menu bar icon.
@@ -310,6 +443,20 @@ impl TrayHandle {
             _target: target,
             icon_state: TrayIconState::Normal,
         })
+    }
+
+    /// Popover anchor under the status item button, or the top-right fallback when the button
+    /// is missing or not on any screen's menu bar.
+    #[must_use]
+    pub fn popover_anchor(&self) -> (f64, f64) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return fallback_top_right_anchor();
+        };
+        let item = self
+            .status_item
+            .button(mtm)
+            .and_then(|button| view_rect_on_screen(&button));
+        popover_anchor_for(item, &screen_rects(mtm))
     }
 
     /// Updates the menu bar SF Symbol and tooltip only when `state` changes (zero idle work).
@@ -529,6 +676,61 @@ pub fn show_popover_window(
             app.activateIgnoringOtherApps(true);
         }
     });
+}
+
+/// Keeps this process subscribed to show-popover requests from later MeowSound launches.
+pub struct ShowPopoverObserver {
+    target: Retained<TrayTarget>,
+}
+
+impl std::fmt::Debug for ShowPopoverObserver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShowPopoverObserver")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for ShowPopoverObserver {
+    fn drop(&mut self) {
+        // SAFETY: `target` is the observer registered in `observe_show_popover_requests`.
+        unsafe { NSDistributedNotificationCenter::defaultCenter().removeObserver(&self.target) };
+    }
+}
+
+/// Subscribes to show-popover requests from later launches, sending [`TrayEvent::RevealPopover`]
+/// on `tx`. Call before claiming the instance lock so no request is lost during startup; requests
+/// wait in `tx` until the event loop handles them.
+#[must_use]
+pub fn observe_show_popover_requests(tx: Sender<TrayEvent>) -> Option<ShowPopoverObserver> {
+    let mtm = MainThreadMarker::new()?;
+    let target = TrayTarget::new(mtm, tx);
+    // SAFETY: `target` implements `onShowPopoverRequest:` and stays retained until the returned
+    // observer drops, which unregisters it first.
+    unsafe {
+        NSDistributedNotificationCenter::defaultCenter().addObserver_selector_name_object(
+            &target,
+            sel!(onShowPopoverRequest:),
+            Some(&NSString::from_str(SHOW_POPOVER_NOTIFICATION)),
+            None,
+        );
+    }
+    Some(ShowPopoverObserver { target })
+}
+
+/// Asks the already running MeowSound instance to show its popover.
+pub fn request_running_instance_popover() {
+    let sender = NSString::from_str(&std::process::id().to_string());
+    // SAFETY: Posting a named notification whose object is a string (as distributed
+    // notifications require) and no user info.
+    unsafe {
+        NSDistributedNotificationCenter::defaultCenter()
+            .postNotificationName_object_userInfo_deliverImmediately(
+                &NSString::from_str(SHOW_POPOVER_NOTIFICATION),
+                Some(&sender),
+                None,
+                true,
+            );
+    }
 }
 
 /// Whether the user enabled System Settings › Accessibility › Display › Increase contrast.
@@ -921,5 +1123,148 @@ mod tests {
     fn deferred_task_panic_is_contained() {
         assert!(run_guarded(|| {}));
         assert!(!run_guarded(|| panic!("boom")));
+    }
+
+    fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
+        NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
+    }
+
+    fn screen(frame: NSRect, visible: NSRect) -> ScreenRects {
+        ScreenRects { frame, visible }
+    }
+
+    /// The live-test layout: a 2560x1440 primary display with a 31pt menu bar, and the laptop
+    /// display below it (negative y origin in AppKit coordinates).
+    fn primary_and_laptop_below() -> Vec<ScreenRects> {
+        vec![
+            screen(
+                rect(0.0, 0.0, 2560.0, 1440.0),
+                rect(0.0, 0.0, 2560.0, 1409.0),
+            ),
+            screen(
+                rect(359.0, -1169.0, 1800.0, 1169.0),
+                rect(359.0, -1169.0, 1800.0, 1131.0),
+            ),
+        ]
+    }
+
+    #[test]
+    fn anchor_centers_under_status_item_on_primary_menu_bar() {
+        let screens = primary_and_laptop_below();
+        let item = rect(2326.0, 1409.0, 24.0, 31.0);
+        assert_eq!(menu_bar_screen_for(item, &screens), Some(0));
+        assert_eq!(
+            popover_anchor_for(Some(item), &screens),
+            (2338.0 - POPOVER_WIDTH / 2.0, 1409.0 - POPOVER_HEIGHT - 6.0)
+        );
+    }
+
+    #[test]
+    fn parked_status_item_falls_back_to_menu_bar_screen_top_right() {
+        // The status item window frame reported during the live run: above every screen.
+        let screens = primary_and_laptop_below();
+        let item = rect(2114.0, 1993.0, 24.0, 31.0);
+        assert_eq!(menu_bar_screen_for(item, &screens), None);
+        let expected = (2560.0 - POPOVER_WIDTH - 12.0, 1409.0 - POPOVER_HEIGHT - 6.0);
+        assert_eq!(popover_anchor_for(Some(item), &screens), expected);
+        assert_eq!(popover_anchor_for(None, &screens), expected);
+    }
+
+    #[test]
+    fn fallback_uses_primary_screen_even_when_listed_with_others() {
+        // Neither the laptop's frame nor its visible frame may leak into the fallback.
+        let screens = primary_and_laptop_below();
+        let (x, y) = popover_anchor_for(None, &screens);
+        assert!(x >= 8.0 && x + POPOVER_WIDTH <= 2560.0 - 8.0);
+        assert!(y >= 8.0 && y + POPOVER_HEIGHT <= 1409.0);
+    }
+
+    #[test]
+    fn status_item_not_at_a_screen_top_is_rejected() {
+        let screens = primary_and_laptop_below();
+        // Bottom of the primary display.
+        assert_eq!(
+            menu_bar_screen_for(rect(2326.0, 0.0, 24.0, 31.0), &screens),
+            None
+        );
+        // Off to the right of every display at menu bar height.
+        assert_eq!(
+            menu_bar_screen_for(rect(2600.0, 1409.0, 24.0, 31.0), &screens),
+            None
+        );
+        // Empty and non-finite rects.
+        assert_eq!(
+            menu_bar_screen_for(rect(2326.0, 1409.0, 0.0, 31.0), &screens),
+            None
+        );
+        assert_eq!(
+            menu_bar_screen_for(rect(f64::NAN, 1409.0, 24.0, 31.0), &screens),
+            None
+        );
+    }
+
+    #[test]
+    fn anchor_clamps_inside_negative_origin_display() {
+        // A secondary display left of the primary with its own menu bar (separate Spaces).
+        let mut screens = primary_and_laptop_below();
+        screens[1] = screen(
+            rect(-1800.0, 0.0, 1800.0, 1169.0),
+            rect(-1800.0, 0.0, 1800.0, 1145.0),
+        );
+        let item = rect(-200.0, 1145.0, 22.0, 24.0);
+        assert_eq!(menu_bar_screen_for(item, &screens), Some(1));
+        assert_eq!(
+            popover_anchor_for(Some(item), &screens),
+            (-POPOVER_WIDTH - 8.0, 1145.0 - POPOVER_HEIGHT - 6.0)
+        );
+        // Near its left edge the popover stays on that display, not on the primary.
+        let left_item = rect(-1795.0, 1145.0, 22.0, 24.0);
+        assert_eq!(popover_anchor_for(Some(left_item), &screens).0, -1792.0);
+    }
+
+    #[test]
+    fn anchor_clamps_inside_display_right_of_primary() {
+        let mut screens = primary_and_laptop_below();
+        screens[1] = screen(
+            rect(2560.0, 0.0, 1920.0, 1080.0),
+            rect(2560.0, 0.0, 1920.0, 1056.0),
+        );
+        let item = rect(4460.0, 1056.0, 22.0, 24.0);
+        assert_eq!(menu_bar_screen_for(item, &screens), Some(1));
+        assert_eq!(
+            popover_anchor_for(Some(item), &screens),
+            (4480.0 - POPOVER_WIDTH - 8.0, 1056.0 - POPOVER_HEIGHT - 6.0)
+        );
+    }
+
+    #[test]
+    fn hidden_menu_bar_visible_frame_keeps_popover_below_screen_top() {
+        // With the menu bar auto-hidden, the visible frame reaches the screen's top edge.
+        let screens = vec![screen(
+            rect(0.0, 0.0, 1440.0, 900.0),
+            rect(0.0, 0.0, 1440.0, 900.0),
+        )];
+        let (x, y) = popover_anchor_for(None, &screens);
+        assert_eq!(x, 1440.0 - POPOVER_WIDTH - 12.0);
+        assert_eq!(y, 900.0 - POPOVER_HEIGHT - 6.0);
+    }
+
+    #[test]
+    fn screen_smaller_than_popover_keeps_top_left_visible() {
+        let screens = vec![screen(
+            rect(0.0, 0.0, 300.0, 400.0),
+            rect(0.0, 0.0, 300.0, 400.0),
+        )];
+        assert_eq!(
+            popover_anchor_for(None, &screens),
+            (8.0, 400.0 - POPOVER_HEIGHT)
+        );
+    }
+
+    #[test]
+    fn no_screens_uses_default_visible_frame() {
+        let (x, y) = popover_anchor_for(None, &[]);
+        assert_eq!(x, 1440.0 - POPOVER_WIDTH - 12.0);
+        assert_eq!(y, 875.0 - POPOVER_HEIGHT - 6.0);
     }
 }
