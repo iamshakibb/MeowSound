@@ -9,6 +9,7 @@ use gpui_kit::{
 };
 use meow_sound_engine::config::{MAX_HIDDEN_DEVICE_UIDS, MAX_OUTPUT_GROUPS};
 use meow_sound_engine::{EngineCommand, HotkeyBinding, HotkeySlot, UiTheme, hotkey_label_for_code};
+use meow_sound_hal::{DeviceKind, TransportKind};
 
 use crate::login_item::set_launch_at_login;
 use crate::macos_hotkeys::HotkeyBindings;
@@ -139,6 +140,52 @@ impl MeowSoundView {
                             })),
                     ),
             )
+    }
+
+    /// Switches between a connected Bluetooth headset's mic and another one, in both directions.
+    fn render_headset_mic_row(
+        &self,
+        pal: &UiPalette,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let (current, other) = self.snapshot.headset_mic_choice()?;
+        let effect = if current.is_bluetooth() {
+            "Sound on it is muffled while its mic is in use"
+        } else {
+            "Bluetooth stays in high quality"
+        };
+        let subtitle = div()
+            .id("headset-mic-status")
+            .spoken_text(format!("{}. {effect}", current.name));
+        Some(
+            card_row(pal, true)
+                .child(row_text(pal, "Microphone in use", subtitle))
+                .when_some(other, |el, mic| {
+                    let label = if mic.is_bluetooth() {
+                        "Use headset mic"
+                    } else if mic.transport == TransportKind::BuiltIn {
+                        "Use Mac mic"
+                    } else {
+                        "Use other mic"
+                    };
+                    let uid = mic.uid.clone();
+                    el.child(
+                        tool_pill(
+                            "switch-headset-mic",
+                            label,
+                            format!("{label}: {}", mic.name),
+                            pal,
+                        )
+                        .flex_shrink_0()
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.engine.send(EngineCommand::SetDefaultDevice {
+                                kind: DeviceKind::Input,
+                                uid: uid.clone(),
+                            });
+                        })),
+                    )
+                }),
+        )
     }
 
     fn render_hotkey_row(
@@ -362,6 +409,7 @@ impl MeowSoundView {
                                     .send(EngineCommand::SetAvoidBluetoothMic(*checked));
                             })),
                     ))
+                    .children(self.render_headset_mic_row(pal, cx))
                     .child(switch_row(
                         pal,
                         true,
@@ -948,6 +996,25 @@ fn card_row(pal: &UiPalette, divider: bool) -> Div {
         .when(divider, |el| el.border_t_1().border_color(pal.border_soft))
 }
 
+fn row_text(pal: &UiPalette, title: &'static str, subtitle: impl IntoElement) -> Div {
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(pal.fg)
+                .child(title),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(pal.muted)
+                .child(subtitle),
+        )
+}
+
 /// Title and one-line subtitle on the left, `control` on the right. VoiceOver reads both
 /// lines as the switch's name.
 fn switch_row(
@@ -958,24 +1025,7 @@ fn switch_row(
     control: Switch,
 ) -> Div {
     card_row(pal, divider)
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(pal.fg)
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(pal.muted)
-                        .child(subtitle),
-                ),
-        )
+        .child(row_text(pal, title, subtitle))
         .child(
             control
                 .small()
@@ -984,11 +1034,11 @@ fn switch_row(
         )
 }
 
-/// A rounded button that opens a macOS pane; the caller attaches `on_click`.
+/// A rounded button; the caller attaches `on_click`.
 fn tool_pill(
     id: &'static str,
     label: &'static str,
-    a11y_label: &'static str,
+    a11y_label: impl Into<SharedString>,
     pal: &UiPalette,
 ) -> Stateful<Div> {
     let hover_border = pal.accent;

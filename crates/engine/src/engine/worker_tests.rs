@@ -882,3 +882,42 @@ fn closed_lid_still_returns_to_a_mic_in_the_headphone_jack() {
     runner.reconcile_all(false);
     assert_eq!(hal.state().default_input.as_deref(), Some("jack-mic"));
 }
+
+#[test]
+fn settings_offer_the_headset_mic_and_the_way_back() {
+    let hal = macbook_hal();
+    let mut runner = runner(&hal, "worker-bt-mic-choice", avoiding_bluetooth_mic());
+    let choice = |runner: &TestRunner| {
+        let snapshot = runner.snapshot.read().unwrap();
+        snapshot
+            .headset_mic_choice()
+            .map(|(current, other)| (current.uid.clone(), other.map(|d| d.uid.clone())))
+    };
+    let using = |current: &str, other: &str| Some((current.to_owned(), Some(other.to_owned())));
+
+    runner.reconcile_all(true);
+    assert_eq!(choice(&runner), None, "no headset, nothing to choose");
+
+    hal.state().devices.push(AudioDeviceInfo {
+        name: "Speaker".to_owned(),
+        ..fake_input("speaker:input", 23, TransportKind::Bluetooth)
+    });
+    connect_earbuds(&hal);
+    hal.state().default_output = Some("buds:output".to_owned());
+    runner.reconcile_all(false);
+    assert_eq!(choice(&runner), using(MAC_MIC, "buds:input"));
+
+    for (pick, back) in [("buds:input", MAC_MIC), (MAC_MIC, "buds:input")] {
+        runner.handle_command(EngineCommand::SetDefaultDevice {
+            kind: DeviceKind::Input,
+            uid: pick.to_owned(),
+        });
+        runner.reconcile_all(false);
+        assert_eq!(choice(&runner), using(pick, back));
+    }
+
+    pick_input(&hal, "buds:input");
+    hal.state().lid_closed = true;
+    runner.reconcile_all(true);
+    assert_eq!(choice(&runner), Some(("buds:input".to_owned(), None)));
+}

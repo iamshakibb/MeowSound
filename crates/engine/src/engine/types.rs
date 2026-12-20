@@ -112,6 +112,27 @@ impl MixerSnapshot {
                 .any(|d| d.uid == *uid && d.is_bluetooth() && d.name == headset.name)
         })
     }
+
+    /// While a Bluetooth mic is connected: the mic in use and the one to offer instead. That is the
+    /// Bluetooth mic (of the headset in use, if several are connected), or when it is already in
+    /// use, the non-Bluetooth one, if any is usable.
+    #[must_use]
+    pub fn headset_mic_choice(&self) -> Option<(&AudioDeviceInfo, Option<&AudioDeviceInfo>)> {
+        let find = |uid: &Option<String>| {
+            let uid = uid.as_ref()?;
+            self.devices.iter().find(|d| d.uid == *uid)
+        };
+        let current = find(&self.default_input_uid)?;
+        if current.is_bluetooth() {
+            return Some((current, find(&self.non_bluetooth_mic_uid)));
+        }
+        let output_name = find(&self.default_output_uid).map(|d| &d.name);
+        self.devices
+            .iter()
+            .filter(|d| d.is_bluetooth() && d.is_alive && d.can_be_default_input)
+            .min_by_key(|d| Some(&d.name) != output_name)
+            .map(|mic| (current, Some(mic)))
+    }
 }
 
 /// Atomic UID-based mutation on an Output or Input auto-switch priority list so rapid UI edits
