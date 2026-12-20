@@ -208,11 +208,7 @@ impl<H: AudioHal> EngineRunner<H> {
         let now = started_at;
         let (devices_listed, devices_changed, changed_hw_uids) = self.refresh_devices_and_diff();
         let groups_changed = self.reconcile_groups(&changed_hw_uids);
-        // Always run user-configured priority auto-switch BEFORE generic dangling-default fallback
-        // so priority ordering is respected without a double-hop rebuild.
-        let prio_switched = self.reconcile_device_priority_auto_switch(false, false);
-        let fallback_switched = self.ensure_live_default_output();
-        let auto_switched = prio_switched || fallback_switched;
+        let auto_switched = self.reconcile_default_devices();
         let routes_reset = self.reset_offline_app_routes(devices_listed, now);
 
         let mut apps_changed = false;

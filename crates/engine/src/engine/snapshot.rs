@@ -112,6 +112,7 @@ impl<H: AudioHal> EngineRunner<H> {
             default_output_uid,
             default_input_uid,
             default_system_uid,
+            non_bluetooth_mic_uid: self.non_bluetooth_mic_uid(),
             output_volume,
             output_muted,
             output_volume_is_software,

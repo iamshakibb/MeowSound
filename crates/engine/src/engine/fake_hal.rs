@@ -42,6 +42,7 @@ pub(super) struct FakeState {
     pub(super) default_input: Option<String>,
     pub(super) default_system: Option<String>,
     pub(super) apps: Vec<AudioAppInfo>,
+    pub(super) lid_closed: bool,
     /// App keys whose next tap starts fail.
     pub(super) failing_tap_apps: HashSet<String>,
     /// Device UIDs that cannot currently be made a default device.
@@ -182,6 +183,10 @@ impl AudioHal for FakeHal {
 
     fn set_alert_volume(&self, _volume: f32) -> Result<()> {
         Ok(())
+    }
+
+    fn is_lid_closed(&self) -> bool {
+        self.state().lid_closed
     }
 
     fn list_audio_apps(&self) -> Result<Vec<AudioAppInfo>> {

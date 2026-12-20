@@ -5,8 +5,9 @@ use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
-use meow_sound_hal::{DeviceKind, TransportKind, group_uid_for_id};
+use meow_sound_hal::{AudioDeviceInfo, DeviceKind, TransportKind, group_uid_for_id};
 
 use super::fake_hal::{Call, FakeHal, fake_output};
 use super::persistence::ConfigOwnership;
@@ -588,4 +589,296 @@ fn default_chosen_before_a_failed_group_selection_is_retried_wins() {
         hal.calls()
     );
     assert_eq!(runner.config.preferred_default_output_group_id, None);
+}
+
+const MAC_MIC: &str = "BuiltInMicrophoneDevice";
+
+fn fake_input(uid: &str, object_id: u32, transport: TransportKind) -> AudioDeviceInfo {
+    AudioDeviceInfo {
+        input_channels: 1,
+        output_channels: 0,
+        can_be_default_input: true,
+        can_be_default_output: false,
+        ..fake_output(uid, object_id, transport)
+    }
+}
+
+/// A MacBook with its own mic and speakers, and no headset yet.
+fn macbook_hal() -> FakeHal {
+    let hal = FakeHal::default();
+    {
+        let mut st = hal.state();
+        st.devices = vec![
+            fake_output("spk", 10, TransportKind::BuiltIn),
+            fake_input(MAC_MIC, 20, TransportKind::BuiltIn),
+        ];
+        st.default_output = Some("spk".to_owned());
+        st.default_input = Some(MAC_MIC.to_owned());
+    }
+    hal
+}
+
+/// Adds Bluetooth earbuds, which Core Audio lists as separate output and input devices.
+fn connect_earbuds(hal: &FakeHal) {
+    let named = |d: AudioDeviceInfo| AudioDeviceInfo {
+        name: "Buds".to_owned(),
+        ..d
+    };
+    hal.state().devices.extend([
+        named(fake_output("buds:output", 11, TransportKind::Bluetooth)),
+        named(fake_input("buds:input", 21, TransportKind::Bluetooth)),
+    ]);
+}
+
+fn disconnect_earbuds(hal: &FakeHal) {
+    hal.state().devices.retain(|d| !d.uid.starts_with("buds:"));
+}
+
+/// macOS or System Settings changing the default input behind MeowSound's back.
+fn pick_input(hal: &FakeHal, uid: &str) {
+    hal.state().default_input = Some(uid.to_owned());
+}
+
+fn avoiding_bluetooth_mic() -> MeowSoundConfig {
+    MeowSoundConfig {
+        avoid_bluetooth_mic: true,
+        ..MeowSoundConfig::default()
+    }
+}
+
+#[test]
+fn connecting_earbuds_keeps_the_built_in_mic_even_when_macos_hops_late() {
+    let hal = macbook_hal();
+    let mut runner = runner(&hal, "worker-bt-mic-connect", avoiding_bluetooth_mic());
+    runner.reconcile_all(true);
+
+    connect_earbuds(&hal);
+    runner.reconcile_all(false);
+    pick_input(&hal, "buds:input");
+    runner.reconcile_all(false);
+    assert_eq!(hal.state().default_input.as_deref(), Some(MAC_MIC));
+    assert_eq!(hal.state().default_output.as_deref(), Some("spk"));
+}
+
+#[test]
+fn watchdog_alone_moves_the_input_off_connected_earbuds() {
+    let hal = macbook_hal();
+    let mut runner = runner(&hal, "worker-bt-mic-watchdog", avoiding_bluetooth_mic());
+    runner.reconcile_all(true);
+
+    connect_earbuds(&hal);
+    pick_input(&hal, "buds:input");
+    runner.watchdog_step();
+    assert_eq!(hal.state().default_input.as_deref(), Some(MAC_MIC));
+}
+
+#[test]
+fn earbud_mic_picked_by_the_user_stays_until_the_next_connect() {
+    let hal = macbook_hal();
+    let mut runner = runner(&hal, "worker-bt-mic-manual", avoiding_bluetooth_mic());
+    runner.reconcile_all(true);
+    connect_earbuds(&hal);
+    runner.reconcile_all(false);
+
+    // Picked in MeowSound right after connecting, while the connect window is still open.
+    runner.handle_command(EngineCommand::SetDefaultDevice {
+        kind: DeviceKind::Input,
+        uid: "buds:input".to_owned(),
+    });
+    runner.reconcile_all(false);
+    assert_eq!(hal.state().default_input.as_deref(), Some("buds:input"));
+
+    // Bluetooth switching to call mode drops the mic from one device scan.
+    disconnect_earbuds(&hal);
+    pick_input(&hal, MAC_MIC);
+    runner.reconcile_all(false);
+    connect_earbuds(&hal);
+    pick_input(&hal, "buds:input");
+    runner.reconcile_all(false);
+    assert_eq!(
+        hal.state().default_input.as_deref(),
+        Some("buds:input"),
+        "a blip is not a connect"
+    );
+
+    disconnect_earbuds(&hal);
+    pick_input(&hal, MAC_MIC);
+    runner.reconcile_all(false);
+    let (uid, seen) = runner.kept_bluetooth_input.take().unwrap();
+    let long_ago = seen.checked_sub(Duration::from_secs(60)).unwrap();
+    runner.kept_bluetooth_input = Some((uid, long_ago));
+    connect_earbuds(&hal);
+    pick_input(&hal, "buds:input");
+    runner.reconcile_all(false);
+    assert_eq!(hal.state().default_input.as_deref(), Some(MAC_MIC));
+
+    // Going back to the earbud mic in System Settings right after that is a pick too.
+    pick_input(&hal, "buds:input");
+    runner.reconcile_all(false);
+    assert_eq!(hal.state().default_input.as_deref(), Some("buds:input"));
+}
+
+#[test]
+fn starting_with_earbuds_already_in_use_leaves_their_mic_alone() {
+    let hal = macbook_hal();
+    connect_earbuds(&hal);
+    pick_input(&hal, "buds:input");
+    let mut runner = runner(&hal, "worker-bt-mic-start", avoiding_bluetooth_mic());
+    runner.reconcile_all(true);
+    runner.watchdog_step();
+    assert_eq!(hal.state().default_input.as_deref(), Some("buds:input"));
+}
+
+#[test]
+fn turning_the_bluetooth_mic_setting_on_switches_at_once_and_persists() {
+    let hal = macbook_hal();
+    connect_earbuds(&hal);
+    pick_input(&hal, "buds:input");
+    let mut runner = runner(&hal, "worker-bt-mic-toggle", MeowSoundConfig::default());
+    runner.reconcile_all(true);
+    assert_eq!(
+        hal.state().default_input.as_deref(),
+        Some("buds:input"),
+        "off by default"
+    );
+
+    runner.handle_command(EngineCommand::SetAvoidBluetoothMic(true));
+    assert_eq!(hal.state().default_input.as_deref(), Some(MAC_MIC));
+    assert!(MeowSoundConfig::load_from(&runner.config_path).avoid_bluetooth_mic);
+}
+
+#[test]
+fn connecting_earbuds_returns_to_the_usb_mic_in_use_before() {
+    let hal = macbook_hal();
+    hal.state()
+        .devices
+        .push(fake_input("usb-mic", 22, TransportKind::Usb));
+    pick_input(&hal, "usb-mic");
+    let mut runner = runner(&hal, "worker-bt-mic-usb", avoiding_bluetooth_mic());
+    runner.reconcile_all(true);
+
+    connect_earbuds(&hal);
+    pick_input(&hal, "buds:input");
+    runner.reconcile_all(false);
+    assert_eq!(hal.state().default_input.as_deref(), Some("usb-mic"));
+}
+
+#[test]
+fn closed_lid_keeps_the_earbud_mic_instead_of_a_silent_built_in_one() {
+    let hal = macbook_hal();
+    let mut runner = runner(&hal, "worker-bt-mic-lid", avoiding_bluetooth_mic());
+    runner.reconcile_all(true);
+
+    hal.state().lid_closed = true;
+    connect_earbuds(&hal);
+    pick_input(&hal, "buds:input");
+    runner.reconcile_all(false);
+    assert_eq!(hal.state().default_input.as_deref(), Some("buds:input"));
+    assert_eq!(runner.snapshot.read().unwrap().non_bluetooth_mic_uid, None);
+}
+
+#[test]
+fn input_priority_list_does_not_flap_against_avoiding_the_bluetooth_mic() {
+    let hal = macbook_hal();
+    let mut config = avoiding_bluetooth_mic();
+    config.device_priority.input_auto_switch = true;
+    config.device_priority.input_priority_uids = vec!["buds:input".to_owned(), MAC_MIC.to_owned()];
+    let mut runner = runner(&hal, "worker-bt-mic-priority", config);
+    runner.reconcile_all(true);
+
+    connect_earbuds(&hal);
+    for _ in 0..4 {
+        runner.reconcile_all(false);
+    }
+    assert_eq!(hal.state().default_input.as_deref(), Some(MAC_MIC));
+    let input_switches = hal
+        .calls()
+        .into_iter()
+        .filter(|c| matches!(c, Call::SetDefault(DeviceKind::Input, _)))
+        .count();
+    assert_eq!(
+        input_switches, 0,
+        "the priority list does not pull in the earbud mic"
+    );
+
+    pick_input(&hal, "buds:input");
+    runner.reconcile_all(false);
+    assert_eq!(
+        hal.state().default_input.as_deref(),
+        Some(MAC_MIC),
+        "a late macOS switch is still undone"
+    );
+
+    // Asking for the priority order by hand applies it, earbuds first.
+    runner.handle_command(EngineCommand::SetDeviceAutoSwitch {
+        is_input: true,
+        enabled: true,
+    });
+    assert_eq!(hal.state().default_input.as_deref(), Some("buds:input"));
+}
+
+#[test]
+fn snapshot_flags_earbuds_only_while_their_mic_holds_them_in_low_quality() {
+    let hal = macbook_hal();
+    connect_earbuds(&hal);
+    {
+        let mut st = hal.state();
+        st.default_output = Some("buds:output".to_owned());
+        st.default_input = Some("buds:input".to_owned());
+    }
+    let mut runner = runner(&hal, "worker-bt-mic-flag", MeowSoundConfig::default());
+    // (headset in call mode, whether its own mic is the system input) at an output rate.
+    let mut flagged = |rate: f64| {
+        for d in &mut hal.state().devices {
+            if d.uid == "buds:output" {
+                d.sample_rate = rate;
+            }
+        }
+        runner.reconcile_all(true);
+        let snapshot = runner.snapshot.read().unwrap();
+        snapshot
+            .headset_in_call_mode()
+            .map(|h| (h.uid.clone(), snapshot.input_is_mic_of(h)))
+    };
+    let held_by_its_mic = Some(("buds:output".to_owned(), true));
+
+    assert_eq!(flagged(44_100.0), None);
+    assert_eq!(flagged(16_000.0), held_by_its_mic);
+    assert_eq!(flagged(24_000.0), held_by_its_mic);
+
+    // An app opened the earbud mic itself while the system input is the Mac's.
+    pick_input(&hal, MAC_MIC);
+    assert_eq!(flagged(16_000.0), Some(("buds:output".to_owned(), false)));
+}
+
+#[test]
+fn another_bluetooth_device_connecting_leaves_the_picked_earbud_mic_alone() {
+    let hal = macbook_hal();
+    connect_earbuds(&hal);
+    pick_input(&hal, "buds:input");
+    let mut runner = runner(&hal, "worker-bt-mic-second", avoiding_bluetooth_mic());
+    runner.reconcile_all(true);
+
+    hal.state()
+        .devices
+        .push(fake_input("speaker:input", 23, TransportKind::Bluetooth));
+    runner.reconcile_all(false);
+    assert_eq!(hal.state().default_input.as_deref(), Some("buds:input"));
+}
+
+#[test]
+fn closed_lid_still_returns_to_a_mic_in_the_headphone_jack() {
+    let hal = macbook_hal();
+    hal.state()
+        .devices
+        .push(fake_input("jack-mic", 24, TransportKind::BuiltIn));
+    hal.state().lid_closed = true;
+    pick_input(&hal, "jack-mic");
+    let mut runner = runner(&hal, "worker-bt-mic-jack", avoiding_bluetooth_mic());
+    runner.reconcile_all(true);
+
+    connect_earbuds(&hal);
+    pick_input(&hal, "buds:input");
+    runner.reconcile_all(false);
+    assert_eq!(hal.state().default_input.as_deref(), Some("jack-mic"));
 }

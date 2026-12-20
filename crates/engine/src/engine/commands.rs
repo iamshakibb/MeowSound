@@ -23,6 +23,7 @@ use crate::config::{
 
 use super::EngineRunner;
 use super::hal::{AudioHal, TapSession};
+use super::outputs::BLUETOOTH_MIC_SETTLE;
 use super::tap_failures::resets_tap_failures;
 use super::taps::TAP_FADE_KEEPALIVE;
 use super::types::EngineCommand;
@@ -78,6 +79,7 @@ impl<H: AudioHal> EngineRunner<H> {
                         }
                         DeviceKind::Input => {
                             self.pending_auto_switch_input = None;
+                            self.connected_bluetooth_mics.clear();
                             self.prev_default_input_uid = Some(uid.clone());
                         }
                     },
@@ -1074,6 +1076,16 @@ impl<H: AudioHal> EngineRunner<H> {
                 self.save_config_now();
                 self.reconcile_taps(&HashSet::new());
                 self.publish_snapshot();
+            }
+            EngineCommand::SetAvoidBluetoothMic(enabled) => {
+                self.config.avoid_bluetooth_mic = enabled;
+                self.save_config_now();
+                // Treat a Bluetooth mic already in use as just connected, so this applies at once.
+                if enabled && let Ok(current) = self.hal.default_device_uid(DeviceKind::Input) {
+                    self.connected_bluetooth_mics
+                        .insert(current, Instant::now() + BLUETOOTH_MIC_SETTLE);
+                }
+                self.reconcile_all(true);
             }
             EngineCommand::FlushConfig => {
                 self.flush_config();

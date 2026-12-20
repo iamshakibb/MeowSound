@@ -5,7 +5,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crossbeam_channel::{Receiver, Sender, select, tick};
 use meow_sound_dsp::VuReading;
@@ -466,6 +466,13 @@ struct EngineRunner<H: AudioHal> {
     prev_default_input_uid: Option<String>,
     pending_auto_switch_output: Option<String>,
     pending_auto_switch_input: Option<String>,
+    /// Just-connected Bluetooth mics, and until when one becoming the default input is macOS's
+    /// doing rather than the user's pick.
+    connected_bluetooth_mics: HashMap<String, Instant>,
+    last_non_bluetooth_input_uid: Option<String>,
+    /// The Bluetooth mic last left as the default input, and when it was last seen there
+    /// (wall clock, so time asleep counts).
+    kept_bluetooth_input: Option<(String, SystemTime)>,
     has_initialized_device_sets: bool,
     listener_guard: Option<H::Listener>,
     hal_rx: Receiver<HalEvent>,
@@ -609,6 +616,9 @@ impl<H: AudioHal> EngineRunner<H> {
             prev_default_input_uid: None,
             pending_auto_switch_output: None,
             pending_auto_switch_input: None,
+            connected_bluetooth_mics: HashMap::new(),
+            last_non_bluetooth_input_uid: None,
+            kept_bluetooth_input: None,
             has_initialized_device_sets: false,
             listener_guard,
             hal_rx,

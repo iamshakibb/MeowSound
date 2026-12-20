@@ -96,6 +96,13 @@ impl AudioDeviceInfo {
         )
     }
 
+    /// True while a Bluetooth headset's own mic is in use: the link then carries only low-rate
+    /// mono (16 kHz on most headsets, 24 kHz on some), so everything played on it sounds muffled.
+    #[must_use]
+    pub fn is_in_bluetooth_call_mode(&self) -> bool {
+        self.is_bluetooth() && self.output_channels > 0 && self.sample_rate <= 24_000.0
+    }
+
     #[must_use]
     pub fn is_meowsound_private(&self) -> bool {
         is_meowsound_private_agg_uid(&self.uid)

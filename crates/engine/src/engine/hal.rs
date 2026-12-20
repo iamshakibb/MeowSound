@@ -35,6 +35,7 @@ pub(super) trait AudioHal {
     fn set_device_mute(&self, uid: &str, is_input: bool, muted: bool) -> Result<()>;
     fn get_alert_volume(&self) -> f32;
     fn set_alert_volume(&self, volume: f32) -> Result<()>;
+    fn is_lid_closed(&self) -> bool;
 
     fn list_audio_apps(&self) -> Result<Vec<AudioAppInfo>>;
     fn list_running_gui_bundle_ids(&self) -> HashSet<String>;
@@ -148,6 +149,10 @@ impl AudioHal for RealHal {
 
     fn set_alert_volume(&self, volume: f32) -> Result<()> {
         meow_sound_hal::set_alert_volume(volume)
+    }
+
+    fn is_lid_closed(&self) -> bool {
+        meow_sound_hal::is_lid_closed()
     }
 
     fn list_audio_apps(&self) -> Result<Vec<AudioAppInfo>> {

@@ -353,6 +353,18 @@ impl MeowSoundView {
                     .child(switch_row(
                         pal,
                         true,
+                        "Keep Bluetooth in high quality",
+                        "Keep your current mic when a headset connects",
+                        Switch::new("sw-avoid-bt-mic")
+                            .checked(self.snapshot.config.avoid_bluetooth_mic)
+                            .on_change(cx.listener(|this, checked, _, _| {
+                                this.engine
+                                    .send(EngineCommand::SetAvoidBluetoothMic(*checked));
+                            })),
+                    ))
+                    .child(switch_row(
+                        pal,
+                        true,
                         "Show inactive apps",
                         "Keep silent audio apps visible in mixer",
                         Switch::new("sw-inactive-apps")

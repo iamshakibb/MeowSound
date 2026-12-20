@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::time::{Duration, Instant, SystemTime};
 
 use meow_sound_hal::{
     AudioAppInfo, AudioDeviceInfo, DeviceKind, GROUP_UID_PREFIX, TransportKind, group_uid_for_id,
@@ -11,6 +12,16 @@ use crate::config::{clean_display_label, pick_auto_switch_target};
 use super::EngineRunner;
 use super::hal::{AudioHal, GroupSession};
 use super::types::OutputGroupStatus;
+
+/// How long after a Bluetooth mic connects macOS may still make it the default input by itself.
+pub(super) const BLUETOOTH_MIC_SETTLE: Duration = Duration::from_secs(5);
+
+/// The MacBook's own mic, as opposed to a headset in its headphone jack.
+const BUILT_IN_MIC_UID: &str = "BuiltInMicrophoneDevice";
+
+/// A Bluetooth mic in use that vanishes for less than this blipped (A2DP ↔ HFP switch) rather
+/// than reconnected.
+const BLUETOOTH_MIC_BLIP: Duration = Duration::from_secs(5);
 
 impl<H: AudioHal> EngineRunner<H> {
     pub(super) fn cache_priority_device_names(&mut self) -> bool {
@@ -43,6 +54,16 @@ impl<H: AudioHal> EngineRunner<H> {
             self.mark_config_dirty();
         }
         dirty
+    }
+
+    /// Applies every default-device policy, in order: user-configured priority auto-switch runs
+    /// BEFORE the generic dangling-default fallback so priority ordering is respected without a
+    /// double-hop rebuild.
+    pub(super) fn reconcile_default_devices(&mut self) -> bool {
+        let prio_switched = self.reconcile_device_priority_auto_switch(false, false);
+        let mic_replaced = self.avoid_connected_bluetooth_mic();
+        let fallback_switched = self.ensure_live_default_output();
+        prio_switched || mic_replaced || fallback_switched
     }
 
     /// Evaluates opt-in Output and Input Device Priority Auto-Switching on hardware connect/disconnect
@@ -78,6 +99,28 @@ impl<H: AudioHal> EngineRunner<H> {
             if !force_output && !force_input {
                 return false;
             }
+        }
+
+        if force_input {
+            self.connected_bluetooth_mics.clear();
+        } else {
+            let deadline = Instant::now() + BLUETOOTH_MIC_SETTLE;
+            let blipped = self
+                .kept_bluetooth_input
+                .as_ref()
+                .filter(|(_, seen)| seen.elapsed().is_ok_and(|gone| gone < BLUETOOTH_MIC_BLIP))
+                .map(|(uid, _)| uid);
+            self.connected_bluetooth_mics.extend(
+                self.devices
+                    .iter()
+                    .filter(|d| {
+                        d.is_bluetooth()
+                            && curr_in.contains(&d.uid)
+                            && !self.prev_live_input_uids.contains(&d.uid)
+                            && Some(&d.uid) != blipped
+                    })
+                    .map(|d| (d.uid.clone(), deadline)),
+            );
         }
 
         let mut switched = false;
@@ -151,7 +194,8 @@ impl<H: AudioHal> EngineRunner<H> {
                 self.prev_default_input_uid.as_deref(),
                 cur_in_def.as_deref(),
                 force_input,
-            );
+            )
+            .filter(|uid| self.replacement_for_connected_bluetooth_mic(uid).is_none());
             if let Some(ref pend) = self.pending_auto_switch_input
                 && (!curr_in.contains(pend)
                     || cur_in_def.as_deref() == Some(pend.as_str())
@@ -191,6 +235,70 @@ impl<H: AudioHal> EngineRunner<H> {
         self.prev_default_output_uid = next_out_def;
         self.prev_default_input_uid = next_in_def;
         switched
+    }
+
+    /// When the user opted in, undoes macOS making a just-connected Bluetooth headset's mic the
+    /// default input. Any other Bluetooth default input is the user's choice and stays.
+    fn avoid_connected_bluetooth_mic(&mut self) -> bool {
+        let Ok(current) = self.hal.default_device_uid(DeviceKind::Input) else {
+            return false;
+        };
+        let Some(input) = self.devices.iter().find(|d| d.uid == current && d.is_alive) else {
+            return false;
+        };
+        if !input.is_bluetooth() {
+            self.last_non_bluetooth_input_uid = Some(current);
+            return false;
+        }
+        if let Some(mic_uid) = self.replacement_for_connected_bluetooth_mic(&current) {
+            match self
+                .hal
+                .set_default_device_by_uid(DeviceKind::Input, &mic_uid)
+            {
+                Ok(()) => {
+                    info!(uid = %mic_uid, from = %current, "Kept the input off a Bluetooth mic");
+                    // Going back to this mic after that is the user's pick.
+                    self.connected_bluetooth_mics.remove(&current);
+                    self.prev_default_input_uid = Some(mic_uid);
+                    return true;
+                }
+                Err(err) => {
+                    warn!(uid = %mic_uid, error = %err, "Failed to move the input off a Bluetooth mic");
+                }
+            }
+        }
+        self.kept_bluetooth_input = Some((current, SystemTime::now()));
+        false
+    }
+
+    /// The mic to use instead of `uid`, when that is a just-connected Bluetooth mic the user opted
+    /// to avoid.
+    fn replacement_for_connected_bluetooth_mic(&self, uid: &str) -> Option<String> {
+        let deadline = self.connected_bluetooth_mics.get(uid)?;
+        if !self.config.avoid_bluetooth_mic || Instant::now() >= *deadline {
+            return None;
+        }
+        self.non_bluetooth_mic_uid()
+    }
+
+    /// The last default input that was not Bluetooth, else the built-in mic. Skips the MacBook's
+    /// own mic while the lid is closed, because it then records silence.
+    pub(super) fn non_bluetooth_mic_uid(&self) -> Option<String> {
+        let lid_closed = self.hal.is_lid_closed();
+        let usable = |d: &&AudioDeviceInfo| {
+            d.is_alive && d.can_be_default_input && !(lid_closed && d.uid == BUILT_IN_MIC_UID)
+        };
+        self.devices
+            .iter()
+            .filter(usable)
+            .find(|d| Some(&d.uid) == self.last_non_bluetooth_input_uid.as_ref())
+            .or_else(|| {
+                self.devices
+                    .iter()
+                    .filter(usable)
+                    .find(|d| d.transport == TransportKind::BuiltIn)
+            })
+            .map(|d| d.uid.clone())
     }
 
     pub(super) fn live_output_device_ids(&self) -> Vec<u32> {

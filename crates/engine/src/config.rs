@@ -962,6 +962,10 @@ pub struct MeowSoundConfig {
     /// on direct hardware audio via lazy tapping.
     #[serde(default)]
     pub auto_bypass_calls: bool,
+    /// Opt-in: when a Bluetooth headset connects, keep the mic used before instead of the headset's
+    /// own, so calls do not drop the headset's output to low-rate mono.
+    #[serde(default)]
+    pub avoid_bluetooth_mic: bool,
     #[serde(default = "default_true")]
     pub global_hotkeys_enabled: bool,
     /// Opt-in hardware media key interception (`F10`/`F11`/`F12`) for HDMI / USB DAC devices
@@ -1028,6 +1032,7 @@ impl Default for MeowSoundConfig {
             config_version: CURRENT_CONFIG_VERSION,
             keep_volume_during_calls: true,
             auto_bypass_calls: false,
+            avoid_bluetooth_mic: false,
             global_hotkeys_enabled: true,
             super_volume_keys_enabled: false,
             popover_hotkey: HotkeyBinding::default_popover(),

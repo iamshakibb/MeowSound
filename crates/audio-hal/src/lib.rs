@@ -9,6 +9,7 @@ pub mod ducking;
 pub mod error;
 pub mod file_sync;
 pub mod group;
+pub mod lid;
 pub mod listener;
 pub mod process;
 pub mod tap;
@@ -32,6 +33,7 @@ pub use group::{
     GroupMemberPlan, GroupOwnerLock, OutputGroupSession, destroy_orphan_output_groups,
     select_group_members,
 };
+pub use lid::is_lid_closed;
 pub use listener::{HalEvent, HalListenerGuard};
 pub use process::{AudioAppInfo, list_audio_apps, list_running_gui_bundle_ids};
 pub use tap::{PrebuiltAuChain, ProcessTapSession, TapInitialDsp, TapTelemetry};

@@ -66,6 +66,8 @@ pub struct MixerSnapshot {
     pub default_output_uid: Option<String>,
     pub default_input_uid: Option<String>,
     pub default_system_uid: Option<String>,
+    /// The mic to use instead of a Bluetooth one: the last one used, else the built-in mic.
+    pub non_bluetooth_mic_uid: Option<String>,
     pub output_volume: Option<f32>,
     pub output_muted: Option<bool>,
     /// True when the active default output lacks native hardware volume (e.g. HDMI / USB DAC /
@@ -85,6 +87,31 @@ pub struct MixerSnapshot {
     pub call_unduck_active: bool,
     pub permission_suspected_denied: bool,
     pub config: MeowSoundConfig,
+}
+
+impl MixerSnapshot {
+    /// The headset playing the default output (alone or in an Output Group) that its own mic
+    /// holds in low quality.
+    #[must_use]
+    pub fn headset_in_call_mode(&self) -> Option<&AudioDeviceInfo> {
+        let uid = self.default_output_uid.as_ref()?;
+        let group = self.output_groups.iter().find(|g| g.uid == *uid);
+        self.devices.iter().find(|d| {
+            d.is_in_bluetooth_call_mode()
+                && group.map_or(d.uid == *uid, |g| g.active_member_uids.contains(&d.uid))
+        })
+    }
+
+    /// Whether the default input is `headset`'s own mic. A headset's input and output are separate
+    /// devices that share a name.
+    #[must_use]
+    pub fn input_is_mic_of(&self, headset: &AudioDeviceInfo) -> bool {
+        self.default_input_uid.as_ref().is_some_and(|uid| {
+            self.devices
+                .iter()
+                .any(|d| d.uid == *uid && d.is_bluetooth() && d.name == headset.name)
+        })
+    }
 }
 
 /// Atomic UID-based mutation on an Output or Input auto-switch priority list so rapid UI edits
@@ -328,6 +355,7 @@ pub enum EngineCommand {
     },
     SetKeepVolumeDuringCalls(bool),
     SetAutoBypassCalls(bool),
+    SetAvoidBluetoothMic(bool),
     /// Immediately flushes any pending debounced config writes (e.g. on slider release).
     FlushConfig,
     /// Passive read-only refresh (does not clear watchdog fail-open state).
