@@ -837,7 +837,8 @@ fn parse_unit_volume(raw: &str) -> Result<f32> {
     Ok(vol)
 }
 
-fn main() -> ExitCode {
+/// Runs the CLI with this process's arguments.
+pub fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {

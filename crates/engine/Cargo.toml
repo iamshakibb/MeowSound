@@ -15,6 +15,5 @@ directories.workspace = true
 serde.workspace = true
 meow-sound-dsp = { path = "../dsp" }
 meow-sound-hal = { path = "../audio-hal" }
-thiserror.workspace = true
 toml.workspace = true
 tracing.workspace = true

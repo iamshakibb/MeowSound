@@ -27,8 +27,9 @@ use crate::device::{
 use crate::error::{HalError, Result};
 use crate::process::executable_name_for_pid;
 
-/// Executable name of the `meow-sound` CLI binary that owns `cli-test-<pid>` groups.
-const CLI_EXECUTABLE_NAME: &str = "meow-sound";
+/// Executable names of the app, bundled and built by `cargo`. The same binary runs the CLI, which
+/// owns `cli-test-<pid>` groups, when started under any other name.
+pub const APP_EXECUTABLE_NAMES: [&str; 2] = ["MeowSound", "meow-sound-app"];
 
 /// Whether the current run of failed [`GroupOwnerLock::try_acquire`] calls already logged that a
 /// peer holds the lock, so a launch polling while it waits logs that at info only once.
@@ -115,10 +116,10 @@ fn is_live_cli_test_group(uid: &str) -> bool {
     exists && !pid_reused_by_other_executable(executable_name_for_pid(pid).as_deref())
 }
 
-/// True only when `name` positively identifies a process other than the `meow-sound` CLI, i.e. the
+/// True only when `name` positively identifies a process that cannot run the CLI, i.e. the
 /// group's owner PID was recycled. An unreadable name keeps the group (never destroy a live one).
 fn pid_reused_by_other_executable(name: Option<&str>) -> bool {
-    name.is_some_and(|n| n != CLI_EXECUTABLE_NAME)
+    name.is_some_and(|n| !APP_EXECUTABLE_NAMES.contains(&n))
 }
 
 /// Resolved live-member plan for a configured Multi-Device Output Group.
@@ -406,7 +407,8 @@ mod tests {
 
     #[test]
     fn cli_test_group_owner_pid_reuse_is_detected_only_by_positive_name_mismatch() {
-        assert!(!pid_reused_by_other_executable(Some(CLI_EXECUTABLE_NAME)));
+        assert!(!pid_reused_by_other_executable(Some("MeowSound")));
+        assert!(!pid_reused_by_other_executable(Some("meow-sound-app")));
         assert!(!pid_reused_by_other_executable(None));
         assert!(pid_reused_by_other_executable(Some("Safari")));
         assert!(executable_name_for_pid(std::process::id() as libc::pid_t).is_some());

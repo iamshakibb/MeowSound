@@ -1,0 +1,36 @@
+# Stands in for crates.io's `image` (see `[patch.crates-io]` in the workspace manifest).
+# GPUI turns on every image format, although MeowSound only shows PNGs. This crate accepts the same
+# features and builds upstream with a shorter list, which keeps the unused decoders out of the app.
+[package]
+name = "image"
+version = "0.25.10"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[features]
+bmp = []
+dds = []
+exr = []
+ff = []
+gif = []
+hdr = []
+ico = []
+jpeg = []
+png = []
+pnm = []
+qoi = []
+rayon = []
+tga = []
+tiff = []
+webp = []
+
+[dependencies.upstream]
+package = "image"
+version = "=0.25.10"
+# From git because Cargo would resolve a crates.io source back to this patch. Tag v0.25.10.
+git = "https://github.com/image-rs/image"
+rev = "76e57184f22772dad1138e96954e57945406b15e"
+default-features = false
+# GPUI's own code names the GIF and WebP decoders, and system pasteboard images arrive as these.
+features = ["bmp", "gif", "ico", "jpeg", "png", "webp"]

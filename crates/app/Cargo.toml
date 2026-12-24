@@ -10,13 +10,13 @@ publish = false
 workspace = true
 
 [dependencies]
-anyhow.workspace = true
 crossbeam-channel.workspace = true
 gpui-kit.workspace = true
 objc2.workspace = true
 objc2-app-kit.workspace = true
 objc2-foundation.workspace = true
 raw-window-handle.workspace = true
+meow-sound-cli = { path = "../cli" }
 meow-sound-dsp = { path = "../dsp" }
 meow-sound-engine = { path = "../engine" }
 meow-sound-hal = { path = "../audio-hal" }

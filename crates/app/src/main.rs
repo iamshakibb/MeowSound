@@ -8,6 +8,9 @@ mod macos_tray;
 mod mixer_view;
 
 use std::env;
+use std::ffi::OsStr;
+use std::path::Path;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,6 +20,7 @@ use gpui_kit::{
     App, AppContext as _, Bounds, Global, WindowBounds, WindowKind, WindowOptions, px, size,
 };
 use meow_sound_engine::{AudioEngineHandle, EngineCommand, TrayHotkeyState};
+use meow_sound_hal::APP_EXECUTABLE_NAMES;
 
 use crate::macos_hotkeys::{HotKeyAction, HotKeyManager, HotkeyBindings};
 use crate::macos_media_keys::{
@@ -228,7 +232,23 @@ fn icon_state_from_flags(
     }
 }
 
-fn main() {
+/// The bundle ships the CLI as a `meow-sound` symlink to this executable.
+fn main() -> ExitCode {
+    if env::args_os().next().is_some_and(|path| runs_cli(&path)) {
+        return meow_sound_cli::main();
+    }
+    run_app();
+    ExitCode::SUCCESS
+}
+
+fn runs_cli(invoked_as: &OsStr) -> bool {
+    let name = Path::new(invoked_as).file_name();
+    !APP_EXECUTABLE_NAMES
+        .iter()
+        .any(|app| name == Some(OsStr::new(app)))
+}
+
+fn run_app() {
     log_file::init_logging();
 
     // Subscribe before claiming the instance so a launch racing this startup is never lost.
@@ -725,3 +745,16 @@ mod tests {
         assert_eq!(backoff.next_delay(), AX_RETRY_INITIAL);
     }
 }
+    #[test]
+    fn only_the_apps_own_names_open_the_app() {
+        for app in [
+            "/Applications/MeowSound.app/Contents/MacOS/MeowSound",
+            "target/debug/meow-sound-app",
+        ] {
+            assert!(!runs_cli(app.as_ref()), "{app}");
+        }
+        for cli in ["meow-sound", "/opt/homebrew/bin/meow-sound", "ms"] {
+            assert!(runs_cli(cli.as_ref()), "{cli}");
+        }
+    }
+

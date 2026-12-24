@@ -6,11 +6,21 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 PROFILE="${1:-release}"
 CERT_NAME="${MEOWSOUND_CERT_NAME:-MeowSound Local Dev}"
 
+# The lowest macOS the app runs on, which also lets the linker use the smaller fixup format.
+export MACOSX_DEPLOYMENT_TARGET=14.2
+cargo fetch --manifest-path "${ROOT_DIR}/Cargo.toml" --locked
+# Keep this machine's paths out of the binary; panics still name crate, file and line.
+CARGO_DIR="${CARGO_HOME:-${HOME}/.cargo}"
+for source_dir in "${CARGO_DIR}"/registry/src/*/ "${CARGO_DIR}/git/checkouts/" "${ROOT_DIR}/"; do
+  RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=${source_dir}="
+done
+export RUSTFLAGS
+
 if [[ "${PROFILE}" == "release" ]]; then
-  cargo build --manifest-path "${ROOT_DIR}/Cargo.toml" --release -p meow-sound-app -p meow-sound-cli
+  cargo build --manifest-path "${ROOT_DIR}/Cargo.toml" --release -p meow-sound-app
   BIN_DIR="${ROOT_DIR}/target/release"
 else
-  cargo build --manifest-path "${ROOT_DIR}/Cargo.toml" -p meow-sound-app -p meow-sound-cli
+  cargo build --manifest-path "${ROOT_DIR}/Cargo.toml" -p meow-sound-app
   BIN_DIR="${ROOT_DIR}/target/debug"
 fi
 
@@ -19,7 +29,8 @@ rm -rf "${APP_DIR}"
 mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
 
 cp "${BIN_DIR}/meow-sound-app" "${APP_DIR}/Contents/MacOS/MeowSound"
-cp "${BIN_DIR}/meow-sound" "${APP_DIR}/Contents/MacOS/meow-sound"
+# The app binary runs the CLI when started under this name.
+ln -s MeowSound "${APP_DIR}/Contents/MacOS/meow-sound"
 python3 "${ROOT_DIR}/scripts/third_party_notices.py" "${APP_DIR}/Contents/Resources/THIRD_PARTY_NOTICES.txt"
 
 APP_VERSION="$(awk -F'"' '/^\[workspace\.package\]/ { in_pkg = 1; next } /^\[/ { in_pkg = 0 } in_pkg && /^version *=/ { print $2; exit }' "${ROOT_DIR}/Cargo.toml")"
@@ -28,25 +39,7 @@ if [[ -z "${APP_VERSION}" ]]; then
   exit 1
 fi
 
-ICON_PATH="${ROOT_DIR}/target/MeowSound.icns"
-ICON_ART="${ROOT_DIR}/assets/MeowSoundIcon.png"
-USE_ICON=1
-if [[ ! -f "${ICON_PATH}" || "${ROOT_DIR}/scripts/make_icon.sh" -nt "${ICON_PATH}" || "${ICON_ART}" -nt "${ICON_PATH}" ]]; then
-  ICON_TMP="${ROOT_DIR}/target/MeowSound.tmp.$$.icns"
-  if bash "${ROOT_DIR}/scripts/make_icon.sh" "${ICON_TMP}" "${ICON_ART}"; then
-    mv -f "${ICON_TMP}" "${ICON_PATH}"
-  else
-    rm -f "${ICON_TMP}"
-    echo "Warning: failed to generate fresh MeowSound.icns (omitting app icon from this bundle)." >&2
-    USE_ICON=0
-  fi
-fi
-
-ICON_PLIST_ENTRY=""
-if [[ "${USE_ICON}" -eq 1 && -f "${ICON_PATH}" ]]; then
-  cp "${ICON_PATH}" "${APP_DIR}/Contents/Resources/MeowSound.icns"
-  ICON_PLIST_ENTRY=$'  <key>CFBundleIconFile</key>\n  <string>MeowSound</string>\n'
-fi
+cp "${ROOT_DIR}/assets/MeowSound.icns" "${APP_DIR}/Contents/Resources/MeowSound.icns"
 
 cat > "${APP_DIR}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -57,7 +50,9 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
   <string>en</string>
   <key>CFBundleExecutable</key>
   <string>MeowSound</string>
-${ICON_PLIST_ENTRY}  <key>CFBundleIdentifier</key>
+  <key>CFBundleIconFile</key>
+  <string>MeowSound</string>
+  <key>CFBundleIdentifier</key>
   <string>dev.meowsound.app</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
@@ -72,7 +67,7 @@ ${ICON_PLIST_ENTRY}  <key>CFBundleIdentifier</key>
   <key>CFBundleVersion</key>
   <string>1</string>
   <key>LSMinimumSystemVersion</key>
-  <string>14.2</string>
+  <string>${MACOSX_DEPLOYMENT_TARGET}</string>
   <key>LSUIElement</key>
   <true/>
   <key>NSHighResolutionCapable</key>
@@ -108,7 +103,6 @@ if [[ -z "${SIGN_ID}" ]]; then
   fi
 fi
 
-codesign --force --options runtime --identifier dev.meowsound.cli --sign "${SIGN_ID}" "${APP_DIR}/Contents/MacOS/meow-sound"
 codesign --force --options runtime --entitlements "${ROOT_DIR}/scripts/MeowSound.entitlements" --sign "${SIGN_ID}" "${APP_DIR}"
 codesign --verify --deep --strict "${APP_DIR}"
 echo "Built and signed: ${APP_DIR} (identity: ${SIGN_ID})"

@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Writes THIRD_PARTY_NOTICES for every crate linked into the shipped MeowSound binaries.
+"""Writes THIRD_PARTY_NOTICES for every crate linked into the shipped MeowSound binary.
+
+Hundreds of crates ship the same few licenses, differing only in copyright lines and wrapping. Each
+crate therefore keeps its own copyright lines and points to a shared copy of the license text.
 
 Usage: third_party_notices.py <output-file>
 """
-import hashlib
 import json
 import re
 import subprocess
@@ -11,8 +13,14 @@ import sys
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-SHIPPED_PACKAGES = ("meow-sound-app", "meow-sound-cli")
+SHIPPED_PACKAGE = "meow-sound-app"
 LICENSE_FILE_RE = re.compile(r"^(LICEN[CS]E|COPYING|NOTICE|UNLICENSE|COPYRIGHT)", re.IGNORECASE)
+COPYRIGHT_LINE_RE = re.compile(r"^\W*(?:portions\s+)?(?:copyright\b|\(c\)\s*\d|©)", re.IGNORECASE)
+# License wording that merely starts with "copyright", and unfilled templates.
+LICENSE_WORDING_RE = re.compile(
+    r"copyright (?:notice|holder|owner|license|law|and\b|or\b|interest|statement)|[\[{<](?:yyyy|year)",
+    re.IGNORECASE,
+)
 
 
 def host_target():
@@ -36,9 +44,9 @@ def linked_packages(meta):
     packages = {p["id"]: p for p in meta["packages"]}
     nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
     stack = [p["id"] for p in packages.values()
-             if p["id"] in meta["workspace_members"] and p["name"] in SHIPPED_PACKAGES]
-    if len(stack) != len(SHIPPED_PACKAGES):
-        sys.exit(f"error: expected workspace packages {SHIPPED_PACKAGES}")
+             if p["id"] in meta["workspace_members"] and p["name"] == SHIPPED_PACKAGE]
+    if len(stack) != 1:
+        sys.exit(f"error: expected workspace package {SHIPPED_PACKAGE}")
     seen = set()
     while stack:
         pkg_id = stack.pop()
@@ -65,37 +73,64 @@ def license_files(pkg):
     return files
 
 
+def split_copyright(text):
+    """Returns the copyright lines of a license file and the remaining license text.
+
+    A line that starts or continues a sentence on its neighbours stays in the text.
+    """
+    copyright_lines, body = [], []
+    lines = text.splitlines()
+    for line, following in zip(lines, lines[1:] + [""]):
+        is_copyright = COPYRIGHT_LINE_RE.match(line) and not LICENSE_WORDING_RE.search(line)
+        in_sentence = (
+            line.strip()[:1].islower()
+            or following.strip()[:1].islower()
+            or re.search(r"(\b(and|or)|[:,])\s*$", line)
+        )
+        if is_copyright and not in_sentence:
+            copyright_lines.append(line.strip())
+        else:
+            body.append(line.rstrip())
+    return copyright_lines, "\n".join(body).strip()
+
+
 def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__.strip())
     pkgs, members = linked_packages(load_metadata())
-    seen_texts = {}
+    text_numbers = {}
+    texts = []
     out = [
-        "MeowSound includes the following third-party software.",
-        "Each component is distributed under the license terms reproduced below.",
+        "MeowSound includes the following third-party software. Each component is distributed under",
+        "the numbered license texts it names, which follow the list.",
         "",
     ]
     for pkg in sorted(pkgs, key=lambda p: (p["name"], p["version"])):
         files = license_files(pkg)
         if pkg["id"] in members and not files:
             continue
-        label = f"{pkg['name']} {pkg['version']}"
-        out += ["=" * 79, label, f"License: {pkg['license'] or pkg.get('license_file') or 'unspecified'}"]
-        if pkg.get("repository"):
-            out.append(f"Source: {pkg['repository']}")
-        if not files:
-            out += ["(No license file shipped in the crate package; see the SPDX license identifier above.)", ""]
-            continue
+        copyright_lines, numbers = [], []
         for path in files:
-            text = path.read_text(encoding="utf-8", errors="replace").strip()
-            digest = hashlib.sha256(text.encode()).hexdigest()
-            out += ["", f"--- {path.name} ---"]
-            if digest in seen_texts:
-                out.append(f"(Identical to {seen_texts[digest]} above.)")
-            else:
-                seen_texts[digest] = f"{path.name} of {label}"
-                out.append(text)
-        out.append("")
+            lines, body = split_copyright(path.read_text(encoding="utf-8", errors="replace"))
+            copyright_lines += lines
+            key = " ".join(body.split())
+            if not key:
+                continue
+            if key not in text_numbers:
+                texts.append(body)
+                text_numbers[key] = len(texts)
+            numbers.append(text_numbers[key])
+        license_id = pkg["license"] or pkg.get("license_file") or "unspecified"
+        out.append(" | ".join(filter(None, [
+            f"{pkg['name']} {pkg['version']}",
+            license_id,
+            pkg.get("repository"),
+            f"texts {', '.join(map(str, dict.fromkeys(numbers)))}" if numbers
+            else "no license file in the crate package, see the SPDX identifier",
+        ])))
+        out += [f"    {line}" for line in dict.fromkeys(copyright_lines)]
+    for number, body in enumerate(texts, start=1):
+        out += ["", f"===== License text {number} =====", body]
     Path(sys.argv[1]).write_text("\n".join(out) + "\n", encoding="utf-8")
 
 

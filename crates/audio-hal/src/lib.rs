@@ -30,8 +30,8 @@ pub use ducking::{CallDuckingGuard, DuckFn};
 pub use error::{HalError, Result};
 pub use file_sync::fsync;
 pub use group::{
-    GroupMemberPlan, GroupOwnerLock, OutputGroupSession, destroy_orphan_output_groups,
-    select_group_members,
+    APP_EXECUTABLE_NAMES, GroupMemberPlan, GroupOwnerLock, OutputGroupSession,
+    destroy_orphan_output_groups, select_group_members,
 };
 pub use lid::is_lid_closed;
 pub use listener::{HalEvent, HalListenerGuard};

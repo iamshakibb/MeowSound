@@ -27,7 +27,7 @@ Every untouched application stays on direct macOS hardware output. Process Taps 
 - **Zero HAL Plugins, Zero Persistent Daemon:** No `AudioServerPlugIn` injected into `coreaudiod` and no `KeepAlive` LaunchAgent. Never intercepts microphone input.
 - **Lazy Process Taps, Instant Wake & Fail-Open Watchdog:** Apps stay on untouched direct hardware output until modified. Real-time Core Audio process activity notifications (`kAudioProcessPropertyIsRunning` / `kAudioProcessPropertyDevices`) re-attach taps within milliseconds on pause/unpause, automatically recover across Bluetooth A2DP ↔ HFP sample-rate switches, reset disconnected per-app output routes back to *Follow System Output* after a 5 s grace period, point out in an app's row when its saved route keeps it off the current system output, and fail open if a tap stalls.
 - **Per-App Volume, 400% (+12 dB) Boost, Balance & Mono Downmix:** Perceptual power-2.5 loudness taper across `0%–100%` with a split-scale slider (center `100%` unity marker, right-half `100%–400%` boost zone), click-free 5 ms gain/pan/mono ramps, a soft-knee limiter protecting output hardware on boost or positive EQ gain, L/R balance (`-100%..+100%`), and dual-mono downmix.
-- **Per-App Voice Noise Cancellation (Voice Denoise):** Real-time incoming audio denoising inside each app's `FX` drawer (for WhatsApp, Teams, Zoom, browsers, etc.) powered by **Apple's native Neural Engine `AUSoundIsolation`** (`aufx/vois/appl`, Voice mode, live `0%–100%` wet/dry mix) to strip mouse clicks, traffic, water, fans, and ambient noise, with an automatic allocation-free pure-Rust **RNNoise** fallback for unsupported sample rates/formats and zero idle RAM when disabled.
+- **Per-App Voice Noise Cancellation (Voice Denoise):** Real-time incoming audio denoising inside each app's `FX` drawer (for WhatsApp, Teams, Zoom, browsers, etc.) powered by **Apple's native `AUSoundIsolation`** (`aufx/vois/appl`, Voice mode, live `0%–100%` wet/dry mix) to strip mouse clicks, traffic, water, fans, and ambient noise, with an automatic allocation-free pure-Rust **RNNoise** fallback for unsupported sample rates/formats and zero idle RAM when disabled.
 - **10-Band Per-App & Per-Device EQ + Presets:** Lock-free, zero-allocation RBJ biquad EQ (`32 Hz – 16 kHz`, `±12 dB`) with automatic Nyquist bypass on 16 kHz Bluetooth HFP, 6 built-in presets (`Flat`, `Bass Boost`, `Vocal Clarity`, `Late Night`, `Treble Boost`, `Podcast`), saveable/deletable custom presets, and automatic Per-Device / Headphone EQ profiles.
 - **Audio Unit (AU) Effects Hosting:** Discover and host installed macOS Audio Unit effects (`aufx` / `aumf`, including Apple's built-in `AULowpass`, `AUDynamicsProcessor`, `AUPeakLimiter`, `AUDelay`, and third-party plugins) per app in an ordered fail-open chain with live lock-free bypass and real-time parameter sliders.
 - **Bluetooth-Resilient Multi-Device Output Groups & Priority Auto-Switching:** Stacked Core Audio `AggregateDevice` groups keyed by stable `DeviceUID` (never transient `AudioObjectID`), wired clock-master ranking, high-quality drift compensation on secondary members, automatic offline member eviction, 16 kHz BT HFP warning badges, plus opt-in Output & Input Device Priority Auto-Switching on plug/unplug.
@@ -43,7 +43,7 @@ Every untouched application stays on direct macOS hardware output. Process Taps 
 
 - **macOS 14.2+** (Core Audio Process Taps API; tested on macOS 26.x, Apple Silicon)
 - **Rust 1.98+** (tested on Rust 1.100.1)
-- **Xcode Command Line Tools** (`xcode-select --install`; provides `clang`, `codesign`, `swift`, and `iconutil` for bundling `MeowSound.icns`)
+- **Xcode Command Line Tools** (`xcode-select --install`; provides `clang` and `codesign`)
 
 ---
 
@@ -68,7 +68,7 @@ Then trust the certificate for code signing:
 - Open **Keychain Access** → **login** keychain → double-click **`MeowSound Local Dev`** → expand **Trust** → set **Code Signing** to **Always Trust**.
 - *(Or via CLI: export the cert and run `security add-trusted-cert -r trustRoot -p codeSign`.)*
 
-The private key is imported as non-exportable and `codesign` is not on its access list (only `/usr/bin/security`, which imported it), so every build asks twice (once for the bundled CLI, once for the app) for your login keychain password to let `codesign` use the **`MeowSound Local Dev`** key. Click **Allow**, not **Always Allow**: "Always Allow" lets any process running as your user silently sign code as MeowSound through `codesign` and inherit its System Audio Recording permission.
+The private key is imported as non-exportable and `codesign` is not on its access list (only `/usr/bin/security`, which imported it), so every build asks for your login keychain password to let `codesign` use the **`MeowSound Local Dev`** key. Click **Allow**, not **Always Allow**: "Always Allow" lets any process running as your user silently sign code as MeowSound through `codesign` and inherit its System Audio Recording permission.
 
 If you created the certificate with an older version of `make_cert.sh` (which pre-authorized `/usr/bin/codesign`), delete it (matched by exact name, so similarly named identities are kept) with `KC="$HOME/Library/Keychains/login.keychain-db"; security find-identity -p codesigning "$KC" | grep -E '^ *[0-9]+\) [0-9A-F]{40} "MeowSound Local Dev"( \([A-Za-z_]+\))?$' | awk '{print $2}' | sort -u | while read -r h; do security delete-identity -t -Z "$h" "$KC"; done` and run `./scripts/make_cert.sh` again.
 
@@ -176,6 +176,9 @@ cargo test --workspace
 
 # Run directly from source (debug)
 cargo run -p meow-sound-app
+
+# Run the CLI from source: the app binary acts as the CLI under any name but its own
+ln -sf meow-sound-app target/debug/meow-sound && target/debug/meow-sound doctor
 ```
 
 ---

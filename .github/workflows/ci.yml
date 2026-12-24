@@ -43,3 +43,11 @@ jobs:
           tool: cargo-deny
       - name: cargo-deny
         run: cargo deny --locked check advisories bans licenses sources
+      # cargo-deny looks up only crates.io packages, so it skips the patched `image`.
+      # Checking the published release of the same version covers it.
+      - name: cargo-deny (patched image)
+        run: |
+          version="$(awk -F'"' '/^version/ { print $2; exit }' vendor/image/Cargo.toml)"
+          sed -i '' '/^\[patch.crates-io\]/,$d' Cargo.toml
+          cargo update -p image --precise "${version}"
+          cargo deny --locked check advisories
