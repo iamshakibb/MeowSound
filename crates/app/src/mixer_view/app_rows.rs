@@ -637,6 +637,44 @@ impl MeowSoundView {
                 }))
         });
 
+        let missed_default = self.snapshot.default_output_missed_by(row).map(|device| {
+            let k_follow = app_key.clone();
+            h_flex()
+                .items_center()
+                .gap_2()
+                .text_xs()
+                .text_color(pal.muted)
+                .child(
+                    div()
+                        .id("missed-default")
+                        .accessible_text(format!("{app_name} is not on {}", device.name))
+                        .min_w_0()
+                        .overflow_hidden()
+                        .truncate()
+                        .child(format!("Not on {}", device.name)),
+                )
+                .child(
+                    text_chip(
+                        SharedString::from(format!("follow-system-{app_key}")),
+                        "Follow system",
+                        pal.fg,
+                        &pal,
+                    )
+                    .accessible_control(
+                        Role::Button,
+                        format!("Follow system output for {app_name}"),
+                        pal.ring,
+                    )
+                    .text_tooltip("Clear the saved output, so this app follows the system")
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        this.engine.send(EngineCommand::SetAppOutput {
+                            app_key: k_follow.clone(),
+                            output_uid: None,
+                        });
+                    })),
+                )
+        });
+
         let actions = h_flex()
             .items_center()
             .gap_1()
@@ -888,6 +926,7 @@ impl MeowSoundView {
             .py_2()
             .gap_1p5()
             .child(header)
+            .children(missed_default)
             .children(picker_el)
             .children(menu_el)
             // Mute + split-scale slider (100% unity at the centre) + percentage.
@@ -1290,8 +1329,7 @@ fn menu_item(id: SharedString, text: &'static str, danger: bool, pal: &UiPalette
         .child(text)
 }
 
-/// Small outlined text button for the add-app picker. Callers add the accessible role and
-/// click handler.
+/// Small outlined text button. Callers add the accessible role and click handler.
 fn text_chip(id: SharedString, text: &'static str, fg: Hsla, pal: &UiPalette) -> Stateful<Div> {
     let hover_bg = pal.surface_alt;
     div()

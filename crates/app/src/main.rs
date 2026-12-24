@@ -1,5 +1,6 @@
 //! MeowSound — lightweight macOS menu bar audio controller built with Rust, GPUI Kit, and Core Audio Process Taps.
 
+mod log_file;
 mod login_item;
 mod macos_hotkeys;
 mod macos_media_keys;
@@ -16,7 +17,6 @@ use gpui_kit::{
     App, AppContext as _, Bounds, Global, WindowBounds, WindowKind, WindowOptions, px, size,
 };
 use meow_sound_engine::{AudioEngineHandle, EngineCommand, TrayHotkeyState};
-use tracing_subscriber::EnvFilter;
 
 use crate::macos_hotkeys::{HotKeyAction, HotKeyManager, HotkeyBindings};
 use crate::macos_media_keys::{
@@ -229,11 +229,7 @@ fn icon_state_from_flags(
 }
 
 fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    log_file::init_logging();
 
     // Subscribe before claiming the instance so a launch racing this startup is never lost.
     let (tray_tx, tray_rx) = bounded::<TrayEvent>(16);

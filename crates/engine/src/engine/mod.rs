@@ -361,8 +361,9 @@ struct ActiveTapEntry<T> {
     /// output, so subsequent default output changes keep following across stale/incomplete reports
     /// while still allowing fresh, complete in-app non-default device selections to take over.
     following_system_output: bool,
-    /// Previous system default UID observed before a default switch while `following_system_output`
-    /// was active, used to distinguish a stale muted-stream report from a deliberate in-app switch.
+    /// Output this tap just left (the previous system default after a default switch while
+    /// `following_system_output` was active, or a cleared saved route), used to distinguish a stale
+    /// muted-stream report from a deliberate in-app switch.
     stale_origin_uid: Option<String>,
     last_heartbeat: u64,
     stalled_ticks: u8,

@@ -90,27 +90,37 @@ pub struct MixerSnapshot {
 }
 
 impl MixerSnapshot {
-    /// The headset playing the default output (alone or in an Output Group) that its own mic
-    /// holds in low quality.
+    /// The headset that its own mic holds in low quality.
     #[must_use]
     pub fn headset_in_call_mode(&self) -> Option<&AudioDeviceInfo> {
-        let uid = self.default_output_uid.as_ref()?;
-        let group = self.output_groups.iter().find(|g| g.uid == *uid);
-        self.devices.iter().find(|d| {
-            d.is_in_bluetooth_call_mode()
-                && group.map_or(d.uid == *uid, |g| g.active_member_uids.contains(&d.uid))
-        })
+        self.devices.iter().find(|d| d.is_in_bluetooth_call_mode())
     }
 
-    /// Whether the default input is `headset`'s own mic. A headset's input and output are separate
-    /// devices that share a name.
+    /// The default output, when `row`'s saved route plays the app on other hardware, so it is
+    /// silent there. `None` while the route is not applied: the app then already plays on the
+    /// default.
     #[must_use]
-    pub fn input_is_mic_of(&self, headset: &AudioDeviceInfo) -> bool {
-        self.default_input_uid.as_ref().is_some_and(|uid| {
-            self.devices
-                .iter()
-                .any(|d| d.uid == *uid && d.is_bluetooth() && d.name == headset.name)
-        })
+    pub fn default_output_missed_by(&self, row: &AppMixerRow) -> Option<&AudioDeviceInfo> {
+        let route_applies = !row.rule.ignored
+            && !row.route_fallback
+            && (row.is_tapped || !row.info.is_playing_output);
+        if !row.is_running || !route_applies {
+            return None;
+        }
+        let route = row.rule.output_uid.as_ref()?;
+        let default = self.default_output_uid.as_ref()?;
+        // An Output Group plays on its live members.
+        let plays_on = |output: &String, device: &AudioDeviceInfo| {
+            let group = self.output_groups.iter().find(|g| g.uid == *output);
+            group.map_or(device.uid == *output, |g| {
+                g.active_member_uids.contains(&device.uid)
+            })
+        };
+        let shares_hardware = |d| plays_on(route, d) && plays_on(default, d);
+        if self.devices.iter().any(shares_hardware) {
+            return None;
+        }
+        self.devices.iter().find(|d| d.uid == *default)
     }
 
     /// While a Bluetooth mic is connected: the mic in use and the one to offer instead. That is the

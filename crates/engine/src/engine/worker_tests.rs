@@ -7,14 +7,14 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use meow_sound_hal::{AudioDeviceInfo, DeviceKind, TransportKind, group_uid_for_id};
+use meow_sound_hal::{AudioAppInfo, AudioDeviceInfo, DeviceKind, TransportKind, group_uid_for_id};
 
 use super::fake_hal::{Call, FakeHal, fake_output};
 use super::persistence::ConfigOwnership;
 use super::tests::{au_id, au_slot, engine_scratch_dir, fake_app};
 use super::{EngineCommand, EngineRunner, MixerSnapshot};
 use crate::command_queue::{CommandQueue, QueuedCommand};
-use crate::config::{MeowSoundConfig, OutputGroupConfig, UiTheme};
+use crate::config::{MeowSoundConfig, OutputGroupConfig, PinnedAppConfig, UiTheme};
 
 const PLAYER: &str = "com.example.player";
 const OTHER: &str = "com.example.other";
@@ -827,7 +827,7 @@ fn snapshot_flags_earbuds_only_while_their_mic_holds_them_in_low_quality() {
         st.default_input = Some("buds:input".to_owned());
     }
     let mut runner = runner(&hal, "worker-bt-mic-flag", MeowSoundConfig::default());
-    // (headset in call mode, whether its own mic is the system input) at an output rate.
+    // The headset in call mode at an output rate.
     let mut flagged = |rate: f64| {
         for d in &mut hal.state().devices {
             if d.uid == "buds:output" {
@@ -836,11 +836,9 @@ fn snapshot_flags_earbuds_only_while_their_mic_holds_them_in_low_quality() {
         }
         runner.reconcile_all(true);
         let snapshot = runner.snapshot.read().unwrap();
-        snapshot
-            .headset_in_call_mode()
-            .map(|h| (h.uid.clone(), snapshot.input_is_mic_of(h)))
+        snapshot.headset_in_call_mode().map(|h| h.uid.clone())
     };
-    let held_by_its_mic = Some(("buds:output".to_owned(), true));
+    let held_by_its_mic = Some("buds:output".to_owned());
 
     assert_eq!(flagged(44_100.0), None);
     assert_eq!(flagged(16_000.0), held_by_its_mic);
@@ -848,7 +846,7 @@ fn snapshot_flags_earbuds_only_while_their_mic_holds_them_in_low_quality() {
 
     // An app opened the earbud mic itself while the system input is the Mac's.
     pick_input(&hal, MAC_MIC);
-    assert_eq!(flagged(16_000.0), Some(("buds:output".to_owned(), false)));
+    assert_eq!(flagged(16_000.0), held_by_its_mic);
 }
 
 #[test]
@@ -920,4 +918,155 @@ fn settings_offer_the_headset_mic_and_the_way_back() {
     hal.state().lid_closed = true;
     runner.reconcile_all(true);
     assert_eq!(choice(&runner), Some(("buds:input".to_owned(), None)));
+}
+
+/// The default output that the first app's saved route keeps it off.
+fn missed_default(runner: &TestRunner) -> Option<String> {
+    let snapshot = runner.snapshot.read().unwrap();
+    snapshot
+        .default_output_missed_by(&snapshot.apps[0])
+        .map(|d| d.uid.clone())
+}
+
+#[test]
+fn saved_route_names_the_new_default_until_the_app_follows_the_system_again() {
+    let hal = macbook_hal();
+    hal.state().apps = vec![fake_app(PLAYER, "Player", true, false)];
+    let mut cfg = MeowSoundConfig::default();
+    cfg.rule_mut_or_insert(PLAYER).output_uid = Some("spk".to_owned());
+    let mut runner = runner(&hal, "worker-missed-default", cfg);
+
+    runner.reconcile_all(true);
+    assert_eq!(
+        missed_default(&runner),
+        None,
+        "the route is the default output"
+    );
+
+    connect_earbuds(&hal);
+    hal.state().default_output = Some("buds:output".to_owned());
+    runner.reconcile_all(false);
+    assert_eq!(missed_default(&runner).as_deref(), Some("buds:output"));
+    assert_eq!(
+        starts_for(&hal, PLAYER),
+        ["spk"],
+        "the saved route is kept, not moved"
+    );
+
+    // An ignored app is not routed, so it already plays on the default output.
+    for (ignored, expected) in [(true, None), (false, Some("buds:output"))] {
+        runner.handle_command(EngineCommand::SetAppIgnored {
+            app_key: PLAYER.to_owned(),
+            ignored,
+        });
+        assert_eq!(missed_default(&runner).as_deref(), expected);
+    }
+
+    runner.handle_command(EngineCommand::SetAppOutput {
+        app_key: PLAYER.to_owned(),
+        output_uid: None,
+    });
+    assert_eq!(missed_default(&runner), None);
+    assert!(
+        runner.taps.is_empty(),
+        "an otherwise unmodified app goes back to direct playback"
+    );
+    let saved = MeowSoundConfig::load_from(&runner.config_path);
+    assert_eq!(saved.rule_for(PLAYER).output_uid, None);
+}
+
+#[test]
+fn route_to_a_group_that_plays_on_the_default_output_misses_nothing() {
+    let (hal, mut cfg) = headset_group_hal_and_config();
+    cfg.preferred_default_output_group_id = None;
+    cfg.rule_mut_or_insert(PLAYER).output_uid = Some(group_uid_for_id("g1"));
+    hal.state().apps = vec![fake_app(PLAYER, "Player", true, false)];
+    let member = cfg.output_groups[0].member_uids[0].clone();
+    let mut runner = runner(&hal, "worker-missed-default-group", cfg);
+    let mut missed_with_default = |uid: &str| {
+        hal.state().default_output = Some(uid.to_owned());
+        runner.reconcile_all(true);
+        missed_default(&runner)
+    };
+
+    assert_eq!(missed_with_default(&member), None);
+    assert_eq!(missed_with_default("spk").as_deref(), Some("spk"));
+}
+
+#[test]
+fn route_to_a_member_of_the_default_group_misses_nothing() {
+    let (hal, mut cfg) = headset_group_hal_and_config();
+    cfg.rule_mut_or_insert(PLAYER).output_uid = Some("bt1".to_owned());
+    hal.state().apps = vec![fake_app(PLAYER, "Player", true, false)];
+    let mut runner = runner(&hal, "worker-missed-default-member", cfg);
+    runner.reconcile_all(true);
+
+    let snapshot = runner.snapshot.read().unwrap();
+    assert_eq!(snapshot.default_output_uid, Some(group_uid_for_id("g1")));
+    assert!(snapshot.apps[0].is_tapped);
+    drop(snapshot);
+    assert_eq!(missed_default(&runner), None);
+}
+
+#[test]
+fn route_that_is_not_applied_misses_nothing() {
+    let hal = two_output_hal();
+    {
+        let mut st = hal.state();
+        st.apps = vec![fake_app(PLAYER, "Player", true, false)];
+        st.failing_tap_apps.insert(PLAYER.to_owned());
+    }
+    let mut cfg = MeowSoundConfig::default();
+    cfg.rule_mut_or_insert(PLAYER).output_uid = Some("hp".to_owned());
+    cfg.pinned_apps.push(PinnedAppConfig {
+        app_key: PLAYER.to_owned(),
+        display_name: "Player".to_owned(),
+        bundle_path: None,
+    });
+    let mut runner = runner(&hal, "worker-missed-default-inactive", cfg);
+    let mut missed = |apps: Vec<AudioAppInfo>, ignored: bool| {
+        hal.state().apps = apps;
+        runner.config.rule_mut_or_insert(PLAYER).ignored = ignored;
+        runner.reconcile_all(true);
+        missed_default(&runner)
+    };
+
+    let app = |playing| vec![fake_app(PLAYER, "Player", playing, false)];
+    assert_eq!(
+        missed(app(true), false),
+        None,
+        "no tap, so it plays on the default"
+    );
+    assert_eq!(missed(app(false), false).as_deref(), Some("spk"));
+    assert_eq!(missed(app(false), true), None, "ignored, so never routed");
+    assert_eq!(missed(Vec::new(), false), None, "the pinned app is closed");
+
+    hal.state().devices.retain(|d| d.uid != "hp");
+    assert_eq!(missed(app(false), false), None, "the route is offline");
+}
+
+#[test]
+fn clearing_a_route_moves_a_tapped_app_whatever_its_own_devices_report() {
+    // Unreadable devices, then an outdated report that still names the cleared route.
+    for (device_ids, complete) in [(vec![], false), (vec![11], true)] {
+        let hal = two_output_hal();
+        let mut app = fake_app(PLAYER, "Player", true, false);
+        app.output_device_ids = device_ids;
+        app.output_devices_complete = complete;
+        hal.state().apps = vec![app];
+        let mut cfg = MeowSoundConfig::default();
+        let rule = cfg.rule_mut_or_insert(PLAYER);
+        rule.volume = 0.5;
+        rule.output_uid = Some("hp".to_owned());
+        let mut runner = runner(&hal, "worker-clear-route", cfg);
+        runner.reconcile_all(true);
+        assert_eq!(starts_for(&hal, PLAYER), ["hp"]);
+
+        runner.handle_command(EngineCommand::SetAppOutput {
+            app_key: PLAYER.to_owned(),
+            output_uid: None,
+        });
+        runner.reconcile_all(false);
+        assert_eq!(starts_for(&hal, PLAYER), ["hp", "spk"]);
+    }
 }

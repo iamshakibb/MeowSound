@@ -421,6 +421,15 @@ impl<H: AudioHal> EngineRunner<H> {
                 self.tap_failures.reset_app(&app_key);
                 self.offline_route_deadlines.remove(&app_key);
                 let rule = self.config.rule_mut_or_insert(&app_key);
+                // The tap still plays on the cleared route. Without this, a missing or outdated
+                // report of the app's own devices would keep it there.
+                if output_uid.is_none()
+                    && let Some(cleared) = rule.output_uid.take()
+                    && let Some(tap) = self.taps.get_mut(&app_key)
+                {
+                    tap.following_system_output = true;
+                    tap.stale_origin_uid = Some(cleared);
+                }
                 rule.output_uid = output_uid;
                 self.save_config_now();
                 // Keep any existing tap alive through reconciliation so switching between an

@@ -8,7 +8,7 @@ use meow_sound_dsp::{
     AtomicDenoiseParams, AtomicEqParams, AtomicGainParams, AtomicVuMeter, TapDspProcessor,
     denoise_strength_is_active, denoise_supports_sample_rate, sanitize_denoise_strength,
 };
-use tracing::{debug, warn};
+use tracing::{info, warn};
 
 use crate::au::{AuComponentId, AuEffectChain, AuInstantiation, MAX_AU_FRAMES};
 use crate::device::{
@@ -394,7 +394,7 @@ impl ProcessTapSession {
             return Err(HalError::from_status(start_status, "AudioDeviceStart"));
         }
 
-        debug!(
+        info!(
             app = %app_key,
             output = %output_uid,
             hw_outputs = ?hw_output_uids,
@@ -431,7 +431,7 @@ impl ProcessTapSession {
 
 impl Drop for ProcessTapSession {
     fn drop(&mut self) {
-        debug!(app = %self.app_key, output = %self.output_uid, "Stopping ProcessTapSession");
+        info!(app = %self.app_key, output = %self.output_uid, "Stopping ProcessTapSession");
         self.shared.disarmed.store(true, Ordering::Release);
         // SAFETY: Stop and destroy IOProc synchronously before freeing `ctx_ptr`.
         // Reclaim `ctx_ptr` ONLY when `AudioDeviceDestroyIOProcID` confirms detachment.

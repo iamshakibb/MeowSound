@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::slider::Slider;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
@@ -204,65 +203,6 @@ impl MeowSoundView {
                     cx.notify();
                 }))
             }))
-    }
-
-    /// Explains muffled sound while the output headset's own mic is in use, and offers another
-    /// mic when the system input is what holds it there.
-    fn render_call_mode_notice(
-        &self,
-        pal: &UiPalette,
-        cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
-        let headset = self.snapshot.headset_in_call_mode()?;
-        let (body, mic) = if self.snapshot.input_is_mic_of(headset) {
-            let mic_uid = self.snapshot.non_bluetooth_mic_uid.as_ref();
-            (
-                "Its mic is in use, so everything you play on it sounds muffled.",
-                self.snapshot
-                    .devices
-                    .iter()
-                    .find(|d| Some(&d.uid) == mic_uid),
-            )
-        } else {
-            (
-                "Its mic is in use, so everything you play on it sounds muffled. If this stays, choose another mic in the app that uses it.",
-                None,
-            )
-        };
-        Some(
-            render_card(pal)
-                .px_3()
-                .py_2()
-                .gap_1p5()
-                .border_color(pal.warning)
-                .bg(pal.warning_soft)
-                .text_xs()
-                .text_color(pal.warning_text)
-                .child(
-                    div()
-                        .id("call-mode-title")
-                        .spoken_text(format!("{} is in low quality call mode", headset.name))
-                        .font_weight(FontWeight::SEMIBOLD),
-                )
-                .child(div().id("call-mode-body").spoken_text(body))
-                .when_some(mic, |el, mic| {
-                    let uid = mic.uid.clone();
-                    el.child(
-                        h_flex().child(
-                            Button::new("use-other-mic")
-                                .xsmall()
-                                .primary()
-                                .label(format!("Use {}", mic.name))
-                                .on_click(cx.listener(move |this, _, _, _| {
-                                    this.engine.send(EngineCommand::SetDefaultDevice {
-                                        kind: DeviceKind::Input,
-                                        uid: uid.clone(),
-                                    });
-                                })),
-                        ),
-                    )
-                }),
-        )
     }
 
     pub(super) fn render_system_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -644,7 +584,6 @@ impl MeowSoundView {
             .pb_1()
             .gap_1p5()
             .child(header)
-            .children(self.render_call_mode_notice(&pal, cx))
             .when(expanded, |el| {
                 el.child(
                     render_card(&pal)

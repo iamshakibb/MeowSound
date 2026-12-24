@@ -151,6 +151,8 @@ impl MeowSoundView {
         let (current, other) = self.snapshot.headset_mic_choice()?;
         let effect = if current.is_bluetooth() {
             "Sound on it is muffled while its mic is in use"
+        } else if self.snapshot.headset_in_call_mode().is_some() {
+            "The headset is muffled until another app stops using its mic"
         } else {
             "Bluetooth stays in high quality"
         };
