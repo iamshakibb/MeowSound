@@ -4,8 +4,8 @@ use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, Div, FontWeight, Global, Hsla, InteractiveElement, IntoElement,
-    ParentElement as _, Role, SharedString, Stateful, StatefulInteractiveElement, Styled as _,
-    Window, div, px, rgb,
+    ParentElement as _, Role, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
+    div, px, rgb,
 };
 use meow_sound_engine::config::{MAX_HIDDEN_DEVICE_UIDS, MAX_OUTPUT_GROUPS};
 use meow_sound_engine::{EngineCommand, HotkeyBinding, HotkeySlot, UiTheme, hotkey_label_for_code};
@@ -17,7 +17,7 @@ use crate::macos_tray::{SystemPane, open_system_pane};
 
 use super::devices::spoken_device_name;
 use super::groups::GroupEditorState;
-use super::theme::{AccessibleControl, ActiveUiTheme, UiPalette};
+use super::theme::{AccessibleControl, ActiveUiTheme, Rigid as _, UiPalette};
 use super::widgets::{
     PillTone, render_card, render_footer, render_section_header, render_status_pill,
 };
@@ -36,7 +36,7 @@ impl Global for HotkeyStatusGlobal {}
 
 /// Shared global status published by `MediaKeyTapManager` so Settings can show Accessibility
 /// permission status and tap health for opt-in Super Volume Keys.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct MediaKeyStatusGlobal {
     pub enabled: bool,
     pub accessibility_trusted: bool,
@@ -82,11 +82,9 @@ impl MeowSoundView {
     pub(super) fn render_permission_banner(cx: &mut Context<Self>) -> impl IntoElement {
         let pal = UiPalette::current(cx);
         render_card(&pal)
-            .flex_shrink_0()
             .mx_3()
             .mt_2()
             .p_3()
-            .gap_1p5()
             .border_color(pal.warning)
             .bg(pal.warning_soft)
             .child(
@@ -100,6 +98,7 @@ impl MeowSoundView {
             .child(
                 div()
                     .id("perm-body")
+                    .mt_1p5()
                     .spoken_text(
                         "Tapped audio is streaming silence. Enable MeowSound under Privacy & Security → System Audio Recording. If already enabled after an update, toggle it off & on, then click Retry.",
                     )
@@ -108,6 +107,7 @@ impl MeowSoundView {
             )
             .child(
                 h_flex()
+                    .mt_1p5()
                     .flex_wrap()
                     .items_center()
                     .gap_2()
@@ -178,7 +178,7 @@ impl MeowSoundView {
                             format!("{label}: {}", mic.name),
                             pal,
                         )
-                        .flex_shrink_0()
+                        .rigid()
                         .on_click(cx.listener(move |this, _, _, _| {
                             this.engine.send(EngineCommand::SetDefaultDevice {
                                 kind: DeviceKind::Input,
@@ -226,7 +226,7 @@ impl MeowSoundView {
                     .id(pill_id)
                     .accessible_toggle(Role::Button, pill_a11y, is_recording, pal.ring)
                     .aria_description("Click to record a new shortcut; Esc cancels")
-                    .flex_shrink_0()
+                    .rigid()
                     .px_2()
                     .py_0p5()
                     .rounded(px(6.0))
@@ -300,13 +300,7 @@ impl MeowSoundView {
                 h_flex()
                     .items_center()
                     .gap_1p5()
-                    .child(
-                        div()
-                            .size(px(10.0))
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .bg(rgb(dot)),
-                    )
+                    .child(div().size(px(10.0)).rigid().rounded_full().bg(rgb(dot)))
                     .child(
                         div()
                             .text_xs()
@@ -332,24 +326,23 @@ impl MeowSoundView {
     }
 
     fn render_appearance_section(&self, pal: &UiPalette, cx: &mut Context<Self>) -> Div {
-        section()
+        div()
+            .child(render_section_header(
+                "settings-appearance-heading",
+                "Appearance",
+                2,
+                "Appearance",
+                pal,
+            ))
             .child(
-                v_flex()
-                    .gap_0p5()
-                    .child(render_section_header(
-                        "settings-appearance-heading",
-                        "Appearance",
-                        2,
-                        "Appearance",
-                        pal,
-                    ))
-                    .child(hint(
-                        "Choose popover style (follows system Light/Dark)",
-                        pal.muted,
-                    )),
+                hint(
+                    "Choose popover style (follows system Light/Dark)",
+                    pal.muted,
+                )
+                .mt_0p5(),
             )
             .child(
-                render_card(pal).p_2().child(
+                render_card(pal).mt_1p5().p_2().child(
                     h_flex()
                         .id("theme-switcher")
                         .role(Role::RadioGroup)
@@ -365,7 +358,7 @@ impl MeowSoundView {
     fn render_reliability_section(&self, pal: &UiPalette, cx: &mut Context<Self>) -> Div {
         let login_err = self.login_item_error.clone();
 
-        section()
+        div()
             .child(render_section_header(
                 "settings-calls-heading",
                 "Call and reliability",
@@ -375,6 +368,7 @@ impl MeowSoundView {
             ))
             .child(
                 render_card(pal)
+                    .mt_1p5()
                     .child(switch_row(
                         pal,
                         false,
@@ -463,7 +457,7 @@ impl MeowSoundView {
     }
 
     fn render_tools_section(pal: &UiPalette, cx: &mut Context<Self>) -> Div {
-        section()
+        div()
             .child(render_section_header(
                 "settings-tools-heading",
                 "macOS audio tools",
@@ -472,7 +466,7 @@ impl MeowSoundView {
                 pal,
             ))
             .child(
-                render_card(pal).p_2().child(
+                render_card(pal).mt_1p5().p_2().child(
                     h_flex()
                         .flex_wrap()
                         .gap_1p5()
@@ -616,7 +610,7 @@ impl MeowSoundView {
                     })),
             );
 
-        section()
+        div()
             .child(render_section_header(
                 "settings-hotkeys-heading",
                 "Global shortcuts",
@@ -626,6 +620,7 @@ impl MeowSoundView {
             ))
             .child(
                 render_card(pal)
+                    .mt_1p5()
                     .child(header_row)
                     .children(rows)
                     .when_some(self.hotkey_record_hint.clone(), |el, msg| {
@@ -645,7 +640,7 @@ impl MeowSoundView {
         let enabled = self.snapshot.config.super_volume_keys_enabled;
         let status = enabled.then(|| Self::render_media_key_status(pal, cx));
 
-        section()
+        div()
             .child(render_section_header(
                 "settings-super-volume-heading",
                 "Super volume keys",
@@ -655,6 +650,7 @@ impl MeowSoundView {
             ))
             .child(
                 render_card(pal)
+                    .mt_1p5()
                     .child(switch_row(
                         pal,
                         false,
@@ -756,15 +752,15 @@ impl MeowSoundView {
             .snapshot
             .output_groups
             .iter()
-            .map(|g| self.render_output_group_row(g, cx).into_any_element())
+            .map(|g| self.render_output_group_row(g, cx).mt_1p5())
             .collect();
         let editor_el = self
             .group_editor
             .as_ref()
-            .map(|ed| self.render_group_editor(ed, cx).into_any_element());
+            .map(|ed| self.render_group_editor(ed, cx).mt_1p5());
         let group_limit_reached = self.output_group_limit_reached(None);
 
-        section()
+        div()
             .child(
                 h_flex()
                     .items_center()
@@ -815,7 +811,7 @@ impl MeowSoundView {
                 el.child(hint(
                     "Play to multiple speakers/headphones at once. Offline Bluetooth devices auto-evict cleanly.",
                     pal.muted,
-                ))
+                ).mt_1p5())
             })
             .when(group_limit_reached && editor_el.is_none(), |el| {
                 el.child(hint(
@@ -823,7 +819,7 @@ impl MeowSoundView {
                         "Limit of {MAX_OUTPUT_GROUPS} groups reached. Delete one to add another."
                     ),
                     pal.muted,
-                ))
+                ).mt_1p5())
             })
             .children(group_rows)
             .children(editor_el)
@@ -901,7 +897,7 @@ impl MeowSoundView {
             })
             .collect();
 
-        section()
+        div()
             .child(render_section_header(
                 "settings-visibility-heading",
                 "Device visibility",
@@ -915,17 +911,12 @@ impl MeowSoundView {
                         "Limit of {MAX_HIDDEN_DEVICE_UIDS} hidden devices reached. Show one to hide another."
                     ),
                     pal.muted,
-                ))
+                ).mt_1p5())
             })
-            .child(render_card(pal).children(rows))
+            .child(render_card(pal).mt_1p5().children(rows))
     }
 
-    pub(super) fn render_settings(
-        &self,
-        tab: SettingsTab,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let pal = UiPalette::current(cx);
+    pub(super) fn render_settings_footer(&self, pal: &UiPalette) -> Div {
         let active_taps = self.snapshot.apps.iter().filter(|a| a.is_tapped).count();
         let active_groups = self
             .snapshot
@@ -933,54 +924,53 @@ impl MeowSoundView {
             .iter()
             .filter(|g| g.is_active)
             .count();
+        render_footer(
+            format!("Zero HAL driver · {active_taps} taps · {active_groups} groups"),
+            "Fail-open safe",
+            pal,
+        )
+    }
 
-        let sections: Vec<AnyElement> = match tab {
+    /// The scrolling body of the current settings tab.
+    pub(super) fn render_settings(
+        &self,
+        pal: &UiPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let sections = match self.settings_tab {
             SettingsTab::General => vec![
-                self.render_appearance_section(&pal, cx).into_any_element(),
-                self.render_reliability_section(&pal, cx).into_any_element(),
-                Self::render_tools_section(&pal, cx).into_any_element(),
+                self.render_appearance_section(pal, cx),
+                self.render_reliability_section(pal, cx),
+                Self::render_tools_section(pal, cx),
             ],
             SettingsTab::Shortcuts => vec![
-                self.render_shortcuts_section(&pal, cx).into_any_element(),
-                self.render_super_volume_section(&pal, cx)
-                    .into_any_element(),
+                self.render_shortcuts_section(pal, cx),
+                self.render_super_volume_section(pal, cx),
             ],
-            SettingsTab::Groups => {
-                vec![self.render_groups_section(&pal, cx).into_any_element()]
-            }
+            SettingsTab::Groups => vec![self.render_groups_section(pal, cx)],
             SettingsTab::Devices => vec![
-                self.render_device_priority_section(cx).into_any_element(),
-                self.render_visibility_section(&pal, cx).into_any_element(),
+                self.render_device_priority_section(cx),
+                self.render_visibility_section(pal, cx),
             ],
         };
 
-        v_flex()
+        // Plain blocks: a flex column would measure every section twice per frame.
+        div()
+            .id(SharedString::from(format!(
+                "settings-scroll-{}",
+                self.settings_tab.label()
+            )))
             .flex_1()
             .min_h_0()
-            .child(
-                v_flex()
-                    .id(SharedString::from(format!(
-                        "settings-scroll-{}",
-                        tab.label()
-                    )))
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p_3()
-                    .gap_3()
-                    .children(sections),
+            .overflow_y_scroll()
+            .p_3()
+            .children(
+                sections
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, section)| section.when(index > 0, Styled::mt_3)),
             )
-            .child(render_footer(
-                format!("Zero HAL driver · {active_taps} taps · {active_groups} groups"),
-                "Fail-open safe",
-                &pal,
-            ))
     }
-}
-
-/// A heading and its cards, kept at natural height inside the scrolling settings body.
-fn section() -> Div {
-    v_flex().flex_shrink_0().gap_1p5()
 }
 
 fn hint(text: impl Into<SharedString>, color: Hsla) -> Div {
@@ -999,7 +989,7 @@ fn card_row(pal: &UiPalette, divider: bool) -> Div {
 }
 
 fn row_text(pal: &UiPalette, title: &'static str, subtitle: impl IntoElement) -> Div {
-    v_flex()
+    div()
         .flex_1()
         .min_w_0()
         .child(

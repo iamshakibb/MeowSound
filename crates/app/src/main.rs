@@ -14,7 +14,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Sender, bounded};
+use crossbeam_channel::{Receiver, Sender, bounded};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{
     App, AppContext as _, Bounds, Global, WindowBounds, WindowKind, WindowOptions, px, size,
@@ -32,13 +32,16 @@ use crate::macos_tray::{
     observe_show_popover_requests, open_system_pane, request_running_instance_popover,
     set_accessory_activation_policy, show_popover_window,
 };
-use crate::mixer_view::{HotkeyStatusGlobal, MediaKeyStatusGlobal, MeowSoundView};
+use crate::mixer_view::{HotkeyStatusGlobal, MediaKeyStatusGlobal, MeowSoundView, PopoverView};
 
 /// Standard macOS 1/16 volume step matching Apple keyboard media keys.
 const VOLUME_STEP: f32 = 1.0 / 16.0;
 
 const AX_RETRY_INITIAL: Duration = Duration::from_secs(2);
 const AX_RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// How often level updates recheck the media key permission.
+const MEDIA_KEY_RECHECK: Duration = Duration::from_secs(5);
 
 /// Longest a second launch waits for a running instance that may be quitting to free the config;
 /// longer than the engine's 5 s graceful-shutdown budget so a relaunch during quit takes over.
@@ -174,12 +177,18 @@ fn update_media_keys(cx: &mut App, enabled: bool, op: impl FnOnce(&mut MediaKeyT
         tap_installed = media_keys.is_tap_installed();
         err = media_keys.last_error().map(str::to_owned);
     }
-    if cx.has_global::<MediaKeyStatusGlobal>() {
-        let st = cx.global_mut::<MediaKeyStatusGlobal>();
-        st.enabled = enabled;
-        st.accessibility_trusted = trusted;
-        st.tap_installed = tap_installed;
-        st.error = err;
+    let status = MediaKeyStatusGlobal {
+        enabled,
+        accessibility_trusted: trusted,
+        tap_installed,
+        error: err,
+    };
+    // Writing it redraws the popover, so only a real change does.
+    if cx
+        .try_global::<MediaKeyStatusGlobal>()
+        .is_some_and(|current| *current != status)
+    {
+        cx.set_global(status);
     }
 }
 
@@ -293,7 +302,7 @@ fn run_app() {
         let _ = reopen_tx.try_send(TrayEvent::RevealPopover);
     });
     application
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(crate::mixer_view::AppAssets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             if let Some(mode) = forced_theme {
@@ -366,6 +375,7 @@ fn run_app() {
             cx.spawn(async move |cx| {
                 let mut next_ax_retry: Option<Instant> = None;
                 let mut ax_backoff = AxRetryBackoff::new();
+                let mut applied: Option<(u64, Instant)> = None;
                 loop {
                     let waiting_for_ax = cx.update(|app| {
                         app.try_global::<MediaKeyStatusGlobal>()
@@ -419,9 +429,6 @@ fn run_app() {
                                 .try_global::<MediaKeyStatusGlobal>()
                                 .is_some_and(|st| st.enabled && !st.tap_installed);
                             if still_waiting {
-                                let prev_trusted = app
-                                    .try_global::<MediaKeyStatusGlobal>()
-                                    .is_some_and(|st| st.accessibility_trusted);
                                 let state = client_for_events.tray_and_hotkey_state();
                                 apply_media_keys_now(
                                     app,
@@ -429,15 +436,6 @@ fn run_app() {
                                     state.output_volume_is_software,
                                     state.default_output_uid.as_deref(),
                                 );
-                                let changed =
-                                    app.try_global::<MediaKeyStatusGlobal>().is_some_and(|st| {
-                                        st.tap_installed || st.accessibility_trusted != prev_trusted
-                                    });
-                                if changed && let Some((window_handle, view_entity)) = &popover {
-                                    let _ = window_handle.update(app, |_, _window, app| {
-                                        view_entity.update(app, |_view, cx| cx.notify());
-                                    });
-                                }
                             }
                         });
                     }
@@ -445,34 +443,17 @@ fn run_app() {
                     cx.update(|app| match sig {
                         UiSignal::Idle | UiSignal::AxRetryKick => {}
                         UiSignal::EngineChanged => {
-                            let state = client_for_events.tray_and_hotkey_state();
-                            if !state.global_hotkeys_enabled {
-                                // Drain any stale hotkey actions queued before disablement.
-                                while hotkey_rx.try_recv().is_ok() {}
+                            // Level readings also wake this loop, up to 15 times a second. They
+                            // change nothing outside the popover, so only recheck now and then
+                            // whether macOS still lets the media keys through.
+                            let revision = client_for_events.revision();
+                            if applied.is_none_or(|(seen, at)| {
+                                seen != revision || at.elapsed() >= MEDIA_KEY_RECHECK
+                            }) {
+                                let state = client_for_events.tray_and_hotkey_state();
+                                apply_engine_state(app, &state, &hotkey_rx, &media_rx);
+                                applied = Some((state.revision, Instant::now()));
                             }
-                            if !state.super_volume_keys_enabled {
-                                while media_rx.try_recv().is_ok() {}
-                            }
-                            if app.has_global::<AppGlobals>()
-                                && let Some(tray) = app.global_mut::<AppGlobals>().tray.as_mut()
-                            {
-                                tray.set_status_icon(icon_state_from_flags(
-                                    state.output_muted,
-                                    state.input_muted,
-                                    state.call_unduck_active,
-                                ));
-                            }
-                            apply_hotkeys_now(
-                                app,
-                                state.global_hotkeys_enabled,
-                                hotkey_bindings(&state),
-                            );
-                            apply_media_keys_now(
-                                app,
-                                state.super_volume_keys_enabled,
-                                state.output_volume_is_software,
-                                state.default_output_uid.as_deref(),
-                            );
                             if let Some((window_handle, view_entity)) = &popover {
                                 let _ = window_handle.update(app, |_, window, app| {
                                     view_entity.update(app, |view, cx| {
@@ -619,6 +600,38 @@ fn run_app() {
         });
 }
 
+/// Mirrors a changed engine snapshot into the tray icon, global shortcuts and media keys.
+fn apply_engine_state(
+    app: &mut App,
+    state: &TrayHotkeyState,
+    hotkey_rx: &Receiver<HotKeyAction>,
+    media_rx: &Receiver<MediaKeyEvent>,
+) {
+    if !state.global_hotkeys_enabled {
+        // Drain any stale hotkey actions queued before disablement.
+        while hotkey_rx.try_recv().is_ok() {}
+    }
+    if !state.super_volume_keys_enabled {
+        while media_rx.try_recv().is_ok() {}
+    }
+    if app.has_global::<AppGlobals>()
+        && let Some(tray) = app.global_mut::<AppGlobals>().tray.as_mut()
+    {
+        tray.set_status_icon(icon_state_from_flags(
+            state.output_muted,
+            state.input_muted,
+            state.call_unduck_active,
+        ));
+    }
+    apply_hotkeys_now(app, state.global_hotkeys_enabled, hotkey_bindings(state));
+    apply_media_keys_now(
+        app,
+        state.super_volume_keys_enabled,
+        state.output_volume_is_software,
+        state.default_output_uid.as_deref(),
+    );
+}
+
 /// Popover anchor under the status item, or the top-right of the menu bar screen when there is
 /// no tray or its status item is not on a menu bar (e.g. the menu bar is hidden).
 fn current_popover_anchor(app: &App) -> (f64, f64) {
@@ -713,14 +726,17 @@ fn create_popover_window(
         app_id: Some("dev.meowsound.app".into()),
         ..Default::default()
     };
-    gpui_kit::open_window(options, cx, move |window, cx| {
+    let (window_handle, root) = gpui_kit::open_window(options, cx, |window, cx| {
         // Names the window for VoiceOver; the popover has no visible titlebar to show it.
         window.set_window_title("MeowSound");
         show_popover_window(window, anchor_x, anchor_y, false, false);
-        cx.new(|cx| MeowSoundView::new(client, true, sync_system_theme, window, cx))
+        let mixer = cx.new(|cx| MeowSoundView::new(client, true, sync_system_theme, window, cx));
+        cx.new(|_| PopoverView { mixer })
     })
     .inspect_err(|err| tracing::error!("Failed to open MeowSound popover window: {err:#}"))
-    .ok()
+    .ok()?;
+    let mixer = root.read(cx).mixer.clone();
+    Some((window_handle, mixer))
 }
 
 enum UiSignal {
@@ -737,15 +753,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ax_retry_backoff_doubles_to_cap_and_resets() {
-        let mut backoff = AxRetryBackoff::new();
-        let schedule: Vec<u64> = (0..8).map(|_| backoff.next_delay().as_secs()).collect();
-        assert_eq!(schedule, [2, 4, 8, 16, 32, 60, 60, 60]);
-        backoff.reset();
-        assert_eq!(backoff.next_delay(), AX_RETRY_INITIAL);
-    }
-}
-    #[test]
     fn only_the_apps_own_names_open_the_app() {
         for app in [
             "/Applications/MeowSound.app/Contents/MacOS/MeowSound",
@@ -758,3 +765,12 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ax_retry_backoff_doubles_to_cap_and_resets() {
+        let mut backoff = AxRetryBackoff::new();
+        let schedule: Vec<u64> = (0..8).map(|_| backoff.next_delay().as_secs()).collect();
+        assert_eq!(schedule, [2, 4, 8, 16, 32, 60, 60, 60]);
+        backoff.reset();
+        assert_eq!(backoff.next_delay(), AX_RETRY_INITIAL);
+    }
+}

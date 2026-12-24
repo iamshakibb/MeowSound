@@ -4,23 +4,22 @@
 //! Soft Minimal, light or dark, with or without Increase Contrast. Helpers that render a
 //! clickable control return `Stateful<Div>` so callers can keep chaining (`.aria_expanded`,
 //! `.when(..)`, extra children).
-#![allow(
-    dead_code,
-    reason = "shared toolkit: screens adopt helpers incrementally"
-)]
 
+use std::borrow::Cow;
+
+use gpui_kit::component::h_flex;
 use gpui_kit::component::slider::Slider;
-use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ClickEvent, Div, ElementId, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, Role, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
-    Window, div, px, relative, white,
+    App, AssetSource, Bounds, ClickEvent, Div, ElementId, FontWeight, Hsla,
+    InteractiveElement as _, ParentElement as _, Pixels, Role, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Svg, Window, canvas, div, fill, px, size, svg,
+    white,
 };
 
-use super::theme::{AccessibleControl as _, UiPalette};
+use super::theme::{AccessibleControl as _, Rigid as _, UiPalette};
 
-/// Lucide icons (ISC licence) embedded as SVG data, so they draw without depending on which
+/// Lucide icons (ISC licence) embedded as SVG text, so they draw without depending on which
 /// icons the app's asset source bundles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum UiIcon {
@@ -145,11 +144,30 @@ impl UiIcon {
     }
 
     /// The icon at `size` px in `color`.
-    pub(super) fn render(self, size: f32, color: Hsla) -> Icon {
-        Icon::default()
-            .data(self.svg().as_bytes())
+    pub(super) fn render(self, size: f32, color: Hsla) -> Svg {
+        // The SVG text doubles as the asset path [`AppAssets`] resolves, so a frame neither
+        // copies nor hashes it into a new key.
+        svg()
+            .path(SharedString::new_static(self.svg()))
+            .rigid()
             .size(px(size))
             .text_color(color)
+    }
+}
+
+/// Serves [`UiIcon`]s, then the icons gpui-component widgets draw.
+pub struct AppAssets;
+
+impl AssetSource for AppAssets {
+    fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
+        if path.starts_with("<svg") {
+            return Ok(Some(Cow::Owned(path.as_bytes().to_vec())));
+        }
+        gpui_kit::assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
+        gpui_kit::assets::Assets.list(path)
     }
 }
 
@@ -202,10 +220,8 @@ pub(super) fn render_icon_button(
         .accessible_toggle(Role::Button, a11y_label, active, pal.ring)
         .text_tooltip(tooltip)
         .size(px(26.0))
-        .flex()
-        .flex_shrink_0()
-        .items_center()
-        .justify_center()
+        .p(px(5.5))
+        .rigid()
         .rounded(px(if pal.is_native { 7.0 } else { 6.0 }))
         .bg(bg)
         .cursor_pointer()
@@ -215,9 +231,12 @@ pub(super) fn render_icon_button(
 }
 
 /// Card container: `surface` fill, 1px `border`, theme corner radius.
+///
+/// Children stack as plain blocks and bring their own top margin: a flex column with a gap looks
+/// the same but measures every child twice per frame.
 pub(super) fn render_card(pal: &UiPalette) -> Div {
-    v_flex()
-        .flex_shrink_0()
+    div()
+        .rigid()
         .bg(pal.surface)
         .border_1()
         .border_color(pal.border)
@@ -225,12 +244,10 @@ pub(super) fn render_card(pal: &UiPalette) -> Div {
 }
 
 fn pill_base(text: &SharedString, bg: Hsla, fg: Hsla) -> Stateful<Div> {
-    h_flex()
+    div()
         .id(ElementId::Name(format!("pill-{text}").into()))
         .accessible_text(text.clone())
-        .flex_shrink_0()
-        .items_center()
-        .gap_1()
+        .rigid()
         .px_2()
         .py(px(2.0))
         .rounded_full()
@@ -266,10 +283,8 @@ pub(super) fn render_icon_badge(
         .id(id.into())
         .text_tooltip(tooltip)
         .size(px(20.0))
-        .flex()
-        .flex_shrink_0()
-        .items_center()
-        .justify_center()
+        .p(px(4.5))
+        .rigid()
         .rounded_full()
         .bg(bg)
         .child(icon.render(11.0, fg))
@@ -284,6 +299,9 @@ pub(super) fn render_status_pill_with_dot(
     let text = text.into();
     let (bg, fg, dot) = tone.colors(pal);
     pill_base(&text, bg, fg)
+        .flex()
+        .items_center()
+        .gap_1()
         .child(div().size(px(6.0)).rounded_full().bg(dot))
         .child(text)
 }
@@ -304,6 +322,8 @@ pub(super) fn render_section_header(
         .text_color(pal.muted)
         .child(label.to_uppercase())
 }
+
+pub(super) const MUTE_CIRCLE_SIZE: f32 = 24.0;
 
 /// 24×24 circular mute toggle showing a speaker (or mic with `is_mic`) glyph, struck through
 /// and danger-tinted while `muted`.
@@ -331,11 +351,9 @@ pub(super) fn render_mute_circle(
     div()
         .id(id.into())
         .accessible_toggle(Role::Button, a11y_label, muted, pal.ring)
-        .size(px(24.0))
-        .flex()
-        .flex_shrink_0()
-        .items_center()
-        .justify_center()
+        .size(px(MUTE_CIRCLE_SIZE))
+        .p(px(4.5))
+        .rigid()
         .rounded_full()
         .border_1()
         .border_color(gpui_kit::transparent_black())
@@ -364,10 +382,12 @@ pub(super) fn render_themed_slider_wrap(
     // The slider places the thumb's centre at `frac` of its own width; the native fill ends
     // there and its rounded cap extends `PAD` past it so the thumb sits inside the fill.
     const PAD: f32 = 9.0;
+    // The slider takes the width it is given, so its smallest content need not be measured.
+    let slider = slider.min_w_0();
+    let row = h_flex().flex_1().min_w_0();
     let fill = if is_boosted { pal.warning } else { pal.fill };
     if !pal.is_native {
-        return h_flex()
-            .w_full()
+        return row
             .h(px(20.0))
             .items_center()
             .child(slider.bg(fill).text_color(white()));
@@ -377,38 +397,30 @@ pub(super) fn render_themed_slider_wrap(
     } else {
         0.0
     };
-    h_flex()
-        .w_full()
+    row.relative()
         .h(px(22.0))
+        .px(px(PAD))
         .rounded_full()
         .bg(pal.track)
         .child(
-            h_flex()
-                .relative()
-                .flex_1()
-                .h_full()
-                .mx(px(PAD))
-                .items_center()
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left_0()
-                        .right(relative(1.0 - frac))
-                        .child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .bottom_0()
-                                .left(px(-PAD))
-                                .right(px(-PAD))
-                                .rounded_full()
-                                .bg(fill),
-                        ),
-                )
-                .child(slider.bg(gpui_kit::transparent_black()).text_color(white())),
+            canvas(
+                |_, _, _| {},
+                move |pill, (), window, _| {
+                    let width = px(PAD * 2.0) + (pill.size.width - px(PAD * 2.0)) * frac;
+                    let bounds = Bounds::new(pill.origin, size(width, pill.size.height));
+                    paint_pill(bounds, fill, window);
+                },
+            )
+            .absolute()
+            .inset_0(),
         )
+        .child(slider.bg(gpui_kit::transparent_black()).text_color(white()))
+}
+
+/// Fills `bounds` with fully rounded ends.
+pub(super) fn paint_pill(bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
+    let radius = bounds.size.width.min(bounds.size.height) / 2.0;
+    window.paint_quad(fill(bounds, color).corner_radii(radius));
 }
 
 /// Compact bottom status bar with muted text on each side.
@@ -416,9 +428,9 @@ pub(super) fn render_footer(
     left_text: impl Into<SharedString>,
     right_text: impl Into<SharedString>,
     pal: &UiPalette,
-) -> impl IntoElement {
+) -> Div {
     h_flex()
-        .flex_shrink_0()
+        .rigid()
         .items_center()
         .justify_between()
         .gap_2()
@@ -435,10 +447,5 @@ pub(super) fn render_footer(
                 .truncate()
                 .spoken_text(left_text),
         )
-        .child(
-            div()
-                .id("footer-right")
-                .flex_shrink_0()
-                .spoken_text(right_text),
-        )
+        .child(div().id("footer-right").rigid().spoken_text(right_text))
 }

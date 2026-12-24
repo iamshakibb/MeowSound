@@ -5,14 +5,14 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Context, InteractiveElement, IntoElement, ParentElement as _, Role, SharedString,
+    Context, Div, InteractiveElement, ParentElement as _, Role, SharedString, Stateful,
     StatefulInteractiveElement, Styled as _, div, px,
 };
 use meow_sound_engine::config::MAX_OUTPUT_GROUPS;
 use meow_sound_engine::{EngineCommand, OutputGroupConfig, OutputGroupStatus};
 use meow_sound_hal::AudioDeviceInfo;
 
-use super::theme::{AccessibleControl, UiPalette};
+use super::theme::{AccessibleControl, Rigid as _, UiPalette};
 use super::widgets::{PillTone, UiIcon, render_card, render_status_pill};
 use super::{ENGINE_BUSY_MSG, MeowSoundView, PendingConfirm};
 
@@ -43,7 +43,7 @@ impl MeowSoundView {
         &self,
         group: &OutputGroupStatus,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> Stateful<Div> {
         let pal = UiPalette::current(cx);
         let confirm_variant = ButtonCustomVariant::new(cx)
             .color(pal.danger_soft)
@@ -70,10 +70,8 @@ impl MeowSoundView {
 
         render_card(&pal)
             .id(SharedString::from(format!("og-row-{}", group.id)))
-            .flex_shrink_0()
             .px_3()
             .py_2()
-            .gap_1p5()
             .when(delete_pending, |el| el.border_color(pal.danger))
             .child(
                 h_flex()
@@ -141,6 +139,7 @@ impl MeowSoundView {
             )
             .child(
                 h_flex()
+                    .mt_1p5()
                     .items_center()
                     .gap_1p5()
                     .child(render_status_pill(
@@ -157,10 +156,16 @@ impl MeowSoundView {
                     }),
             )
             .when(has_hfp, |el| {
-                el.child(div().text_xs().text_color(pal.warning_text).child(format!(
-                    "Bluetooth HFP 16 kHz mono active on: {}",
-                    group.bt_hfp_degraded_names.join(", ")
-                )))
+                el.child(
+                    div()
+                        .mt_1p5()
+                        .text_xs()
+                        .text_color(pal.warning_text)
+                        .child(format!(
+                            "Bluetooth HFP 16 kHz mono active on: {}",
+                            group.bt_hfp_degraded_names.join(", ")
+                        )),
+                )
             })
     }
 
@@ -168,7 +173,7 @@ impl MeowSoundView {
         &self,
         editor: &GroupEditorState,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> Div {
         let pal = UiPalette::current(cx);
 
         let eligible = self.eligible_group_members();
@@ -184,9 +189,7 @@ impl MeowSoundView {
         let can_save = !editor.selected_uids.is_empty() && !group_limit_reached;
 
         render_card(&pal)
-            .flex_shrink_0()
             .p_3()
-            .gap_2()
             .border_color(pal.accent)
             .child(
                 div()
@@ -199,9 +202,14 @@ impl MeowSoundView {
                         "New Multi-Device Output Group"
                     }),
             )
-            .child(Input::new(&self.group_name_input).xsmall())
             .child(
                 div()
+                    .mt_2()
+                    .child(Input::new(&self.group_name_input).xsmall()),
+            )
+            .child(
+                div()
+                    .mt_2()
                     .text_xs()
                     .text_color(pal.muted)
                     .child("Select output devices (offline Bluetooth members auto-evict safely):"),
@@ -218,6 +226,7 @@ impl MeowSoundView {
                         is_checked,
                         pal.ring,
                     )
+                    .mt_2()
                     .items_center()
                     .gap_2()
                     .px_2()
@@ -240,7 +249,7 @@ impl MeowSoundView {
                         div()
                             .size(px(14.0))
                             .flex()
-                            .flex_shrink_0()
+                            .rigid()
                             .items_center()
                             .justify_center()
                             .rounded(px(4.0))
@@ -255,7 +264,7 @@ impl MeowSoundView {
                     .child(div().flex_1().min_w_0().truncate().child(dev.name.clone()))
                     .child(
                         div()
-                            .flex_shrink_0()
+                            .rigid()
                             .when(!is_checked, |d| d.text_color(pal.muted))
                             .child(rate),
                     )
@@ -279,6 +288,7 @@ impl MeowSoundView {
                         format!("Remove offline member {uid}"),
                         pal.ring,
                     )
+                    .mt_2()
                     .px_2()
                     .py_1p5()
                     .rounded_md()
@@ -295,15 +305,22 @@ impl MeowSoundView {
                     }))
             }))
             .when(group_limit_reached, |el| {
-                el.child(div().text_xs().text_color(pal.muted).child(format!(
+                el.child(div().mt_2().text_xs().text_color(pal.muted).child(format!(
                     "Limit of {MAX_OUTPUT_GROUPS} groups reached. Delete one to add another."
                 )))
             })
             .when_some(editor.save_error.clone(), |el, msg| {
-                el.child(div().text_xs().text_color(pal.warning_text).child(msg))
+                el.child(
+                    div()
+                        .mt_2()
+                        .text_xs()
+                        .text_color(pal.warning_text)
+                        .child(msg),
+                )
             })
             .child(
                 h_flex()
+                    .mt_2()
                     .justify_end()
                     .gap_1()
                     .pt_1()

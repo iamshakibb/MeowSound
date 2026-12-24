@@ -13,7 +13,7 @@ use meow_sound_engine::{DevicePriorityEdit, EngineCommand};
 use meow_sound_hal::{AudioDeviceInfo, DeviceKind};
 
 use super::drag::DragKey;
-use super::theme::{AccessibleControl, UiPalette};
+use super::theme::{AccessibleControl, Rigid as _, UiPalette};
 use super::widgets::{
     PillTone, UiIcon, render_card, render_mute_circle, render_section_header, render_status_pill,
     render_themed_slider_wrap,
@@ -114,7 +114,7 @@ impl MeowSoundView {
         let picker_clone = picker.clone();
 
         v_flex()
-            .mt_1()
+            .mt_2p5()
             .p_1()
             .rounded(px(8.0))
             .border_1()
@@ -327,7 +327,7 @@ impl MeowSoundView {
                     .when(!expanded, |el| {
                         el.child(
                             h_flex()
-                                .flex_shrink_0()
+                                .rigid()
                                 .items_center()
                                 .gap_1()
                                 .px_1p5()
@@ -403,7 +403,7 @@ impl MeowSoundView {
                             pal.ring,
                         )
                         .text_tooltip("Equalizer for the current output device")
-                        .flex_shrink_0()
+                        .rigid()
                         .items_center()
                         .gap_1()
                         .px_2()
@@ -560,7 +560,7 @@ impl MeowSoundView {
                 div()
                     .size(px(24.0))
                     .flex()
-                    .flex_shrink_0()
+                    .rigid()
                     .items_center()
                     .justify_center()
                     .rounded_full()
@@ -577,16 +577,15 @@ impl MeowSoundView {
                 &pal,
             ));
 
-        v_flex()
-            .flex_shrink_0()
+        div()
             .px_3()
             .pt_2p5()
             .pb_1()
-            .gap_1p5()
             .child(header)
             .when(expanded, |el| {
                 el.child(
                     render_card(&pal)
+                        .mt_1p5()
                         .overflow_hidden()
                         .child(out_row)
                         .child(in_row)
@@ -601,7 +600,7 @@ impl MeowSoundView {
         auto_switch: bool,
         priority_uids: &[String],
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> Div {
         let pal = UiPalette::current(cx);
 
         let scope = if is_input { "in" } else { "out" };
@@ -639,7 +638,6 @@ impl MeowSoundView {
 
         render_card(&pal)
             .p_2()
-            .gap_1p5()
             .child(
                 Switch::new(SharedString::from(format!("sw-autoswitch-{scope}")))
                     .small()
@@ -656,6 +654,7 @@ impl MeowSoundView {
             .when(priority_uids.is_empty(), |el| {
                 el.child(
                     div()
+                        .mt_1p5()
                         .px_1()
                         .text_xs()
                         .text_color(pal.muted)
@@ -665,6 +664,7 @@ impl MeowSoundView {
             .when(!priority_uids.is_empty(), |el| {
                 el.child(
                     v_flex()
+                        .mt_1p5()
                         .gap_1()
                         .children(priority_uids.iter().enumerate().map(|(idx, uid)| {
                             let is_live = live_map.contains_key(uid.as_str());
@@ -715,7 +715,7 @@ impl MeowSoundView {
                                         .gap_1p5()
                                         .child(
                                             div()
-                                                .flex_shrink_0()
+                                                .rigid()
                                                 .min_w(px(18.0))
                                                 .h(px(18.0))
                                                 .flex()
@@ -752,7 +752,7 @@ impl MeowSoundView {
                                 )
                                 .child(
                                     h_flex()
-                                        .flex_shrink_0()
+                                        .rigid()
                                         .items_center()
                                         .gap_0p5()
                                         .when(idx > 0, |btns| {
@@ -823,6 +823,7 @@ impl MeowSoundView {
             .when(!addable.is_empty(), |el| {
                 el.child(
                     h_flex()
+                        .mt_1p5()
                         .flex_wrap()
                         .gap_1()
                         .children(addable.into_iter().map(|(uid, name)| {
@@ -861,15 +862,11 @@ impl MeowSoundView {
             })
     }
 
-    pub(super) fn render_device_priority_section(
-        &self,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    pub(super) fn render_device_priority_section(&self, cx: &mut Context<Self>) -> Div {
         let pal = UiPalette::current(cx);
         let prio = &self.snapshot.config.device_priority;
 
-        v_flex()
-            .gap_2()
+        div()
             .child(render_section_header(
                 "settings-priority-heading",
                 "Device auto-switch priority",
@@ -877,21 +874,27 @@ impl MeowSoundView {
                 "Device auto-switch priority",
                 &pal,
             ))
-            .child(div().text_xs().text_color(pal.muted).child(
+            .child(div().mt_2().text_xs().text_color(pal.muted).child(
                 "Automatically switch on connect/disconnect without overriding manual picks.",
             ))
-            .child(self.render_device_priority_list(
-                false,
-                prio.output_auto_switch,
-                &prio.output_priority_uids,
-                cx,
-            ))
-            .child(self.render_device_priority_list(
-                true,
-                prio.input_auto_switch,
-                &prio.input_priority_uids,
-                cx,
-            ))
+            .child(
+                self.render_device_priority_list(
+                    false,
+                    prio.output_auto_switch,
+                    &prio.output_priority_uids,
+                    cx,
+                )
+                .mt_2(),
+            )
+            .child(
+                self.render_device_priority_list(
+                    true,
+                    prio.input_auto_switch,
+                    &prio.input_priority_uids,
+                    cx,
+                )
+                .mt_2(),
+            )
     }
 }
 
@@ -933,7 +936,7 @@ fn picker_option_row(
         .when_some(meta, |el, meta| {
             el.child(
                 div()
-                    .flex_shrink_0()
+                    .rigid()
                     .text_size(px(10.5))
                     .text_color(text)
                     .opacity(if is_sel { 1.0 } else { 0.8 })
@@ -944,7 +947,7 @@ fn picker_option_row(
             div()
                 .size(px(14.0))
                 .flex()
-                .flex_shrink_0()
+                .rigid()
                 .items_center()
                 .justify_center()
                 .when(is_sel, |el| {
@@ -955,16 +958,15 @@ fn picker_option_row(
 
 /// One row of the system-audio card; every row after the first draws a soft divider above.
 fn system_row(divider: bool, pal: &UiPalette) -> Div {
-    v_flex()
+    div()
         .px_3()
         .py_2()
-        .gap_1p5()
         .when(divider, |el| el.border_t_1().border_color(pal.border_soft))
 }
 
 /// The row's title, with room for trailing pills.
 fn row_label(text: &'static str, pal: &UiPalette) -> Div {
-    h_flex().flex_shrink_0().items_center().gap_1p5().child(
+    h_flex().rigid().items_center().gap_1p5().child(
         div()
             .text_xs()
             .font_weight(FontWeight::MEDIUM)
@@ -1020,14 +1022,15 @@ fn render_device_selector(
 /// The mute control, themed slider and a right-aligned percentage on one line.
 fn volume_line(lead: AnyElement, slider: Div, pct: f32, pal: &UiPalette) -> Div {
     h_flex()
+        .mt_1p5()
         .items_center()
         .gap_2()
         .child(lead)
-        .child(div().flex_1().min_w_0().child(slider))
+        .child(slider)
         .child(
             div()
                 .w(px(36.0))
-                .flex_shrink_0()
+                .rigid()
                 .text_right()
                 .text_xs()
                 .text_color(pal.muted)
@@ -1057,7 +1060,7 @@ fn render_compact_button(
         .text_tooltip(tooltip)
         .size(px(22.0))
         .flex()
-        .flex_shrink_0()
+        .rigid()
         .items_center()
         .justify_center()
         .rounded(px(6.0))

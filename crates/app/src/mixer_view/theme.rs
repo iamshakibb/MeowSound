@@ -1,7 +1,7 @@
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
-    App, Global, Hsla, ParentElement, Role, SharedString, StatefulInteractiveElement, Styled as _,
+    App, Global, Hsla, ParentElement, Role, SharedString, StatefulInteractiveElement, Styled,
     Toggled, rgb,
 };
 use meow_sound_engine::UiTheme;
@@ -311,6 +311,18 @@ impl UiPalette {
         Self::new(ui_theme, cx)
     }
 }
+
+pub(super) trait Rigid: Styled + Sized {
+    /// Keeps a flex item at its natural size.
+    ///
+    /// The zero minimum cannot take effect on an item that never shrinks; it only spares the
+    /// layout from measuring the item's smallest content on every pass.
+    fn rigid(self) -> Self {
+        self.flex_shrink_0().min_w_0().min_h_0()
+    }
+}
+
+impl<E: Styled> Rigid for E {}
 
 pub(super) trait AccessibleControl: StatefulInteractiveElement + Sized {
     /// Exposes a clickable element to VoiceOver and keyboard navigation (Tab + Space/Enter)

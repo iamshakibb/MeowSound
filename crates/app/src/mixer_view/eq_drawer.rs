@@ -9,9 +9,10 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, Focusable as _, FontWeight, Hsla,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement as _, Role, SharedString,
-    StatefulInteractiveElement, Styled as _, Subscription, Window, div, px, relative,
+    AnyElement, App, AppContext as _, Bounds, Context, Div, Entity, Focusable as _, FontWeight,
+    Hsla, InteractiveElement, IntoElement, KeyDownEvent, ParentElement as _, Role, SharedString,
+    Stateful, StatefulInteractiveElement, Styled as _, Subscription, Window, canvas, div, point,
+    px,
 };
 use meow_sound_dsp::{EQ_BAND_COUNT, EQ_LABELS, EQ_MAX_DB, EQ_MIN_DB, EQ_PRESETS};
 use meow_sound_engine::config::{CustomEqPreset, MAX_CUSTOM_EQ_PRESETS};
@@ -20,9 +21,9 @@ use meow_sound_hal::AudioDeviceInfo;
 
 use super::app_rows::format_balance_label;
 use super::drag::DragKey;
-use super::theme::{AccessibleControl, ChipColors, UiPalette};
+use super::theme::{AccessibleControl, ChipColors, Rigid as _, UiPalette};
 use super::widgets::{
-    PillTone, render_card, render_footer, render_status_pill, render_themed_slider_wrap,
+    PillTone, paint_pill, render_card, render_footer, render_status_pill, render_themed_slider_wrap,
 };
 use super::{ENGINE_BUSY_MSG, MeowSoundView, PendingConfirm};
 
@@ -370,11 +371,10 @@ impl MeowSoundView {
             "EQ off"
         };
 
-        v_flex()
-            .gap_3()
+        div()
             .child(Self::render_balance_card(row, drawer, &pal, cx))
-            .child(self.render_app_eq_card(row, drawer, &pal, cx))
-            .child(render_footer(footer_left, footer_right, &pal))
+            .child(self.render_app_eq_card(row, drawer, &pal, cx).mt_3())
+            .child(render_footer(footer_left, footer_right, &pal).mt_3())
     }
 
     /// Stereo balance slider with its Center reset and the Mono downmix switch.
@@ -399,7 +399,7 @@ impl MeowSoundView {
         let side_label = |text: &'static str| {
             div()
                 .w(px(10.0))
-                .flex_shrink_0()
+                .rigid()
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(pal.muted)
@@ -408,7 +408,6 @@ impl MeowSoundView {
 
         render_card(pal)
             .p_3()
-            .gap_2p5()
             .child(
                 h_flex()
                     .items_center()
@@ -448,7 +447,7 @@ impl MeowSoundView {
                     )
                     .child(
                         h_flex()
-                            .flex_shrink_0()
+                            .rigid()
                             .items_center()
                             .gap_1p5()
                             .child(div().text_xs().text_color(pal.muted).child("Mono"))
@@ -469,19 +468,18 @@ impl MeowSoundView {
             )
             .child(
                 h_flex()
+                    .mt_2p5()
                     .items_center()
                     .gap_2()
                     .child(side_label("L"))
-                    .child(
-                        div().flex_1().min_w_0().child(render_themed_slider_wrap(
-                            Slider::new(&drawer.balance_slider)
-                                .accessibility_label(format!("{app_name} balance")),
-                            // -100..100 balance onto the 0..100 track position.
-                            bal_pct.midpoint(100.0),
-                            false,
-                            pal,
-                        )),
-                    )
+                    .child(render_themed_slider_wrap(
+                        Slider::new(&drawer.balance_slider)
+                            .accessibility_label(format!("{app_name} balance")),
+                        // -100..100 balance onto the 0..100 track position.
+                        bal_pct.midpoint(100.0),
+                        false,
+                        pal,
+                    ))
                     .child(side_label("R")),
             )
     }
@@ -493,7 +491,7 @@ impl MeowSoundView {
         drawer: &EqDrawerState,
         pal: &UiPalette,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> Div {
         let app_key = row.info.app_key.clone();
         let app_name = row.info.display_name.clone();
         let eq_enabled = row.rule.eq_enabled;
@@ -503,7 +501,7 @@ impl MeowSoundView {
         let k_flat = app_key.clone();
 
         let actions = h_flex()
-            .flex_shrink_0()
+            .rigid()
             .items_center()
             .gap_0p5()
             .child(
@@ -550,7 +548,6 @@ impl MeowSoundView {
 
         render_card(pal)
             .p_3()
-            .gap_2p5()
             .child(render_eq_card_header(
                 Switch::new("eq-toggle")
                     .small()
@@ -569,32 +566,32 @@ impl MeowSoundView {
                 pal,
             ))
             .when(self.saving_preset, |el| {
-                el.child(self.render_save_preset_row(
-                    &app_key,
-                    current_bands,
-                    preset_limit_reached,
-                    pal,
-                    cx,
-                ))
+                el.child(
+                    self.render_save_preset_row(
+                        &app_key,
+                        current_bands,
+                        preset_limit_reached,
+                        pal,
+                        cx,
+                    )
+                    .mt_2p5(),
+                )
             })
             .when(preset_limit_reached, |el| {
-                el.child(div().text_xs().text_color(pal.muted).child(format!(
+                el.child(div().mt_2p5().text_xs().text_color(pal.muted).child(format!(
                     "Limit of {MAX_CUSTOM_EQ_PRESETS} presets reached. Delete one to save another."
                 )))
             })
-            .child(self.render_preset_chips(
-                &PresetTarget::App(app_key.clone()),
-                row.rule.eq_preset.as_deref(),
-                pal,
-                cx,
-            ))
-            .child(render_eq_rack(
-                &drawer.bands,
-                &app_name,
-                eq_enabled,
-                pal,
-                cx,
-            ))
+            .child(
+                self.render_preset_chips(
+                    &PresetTarget::App(app_key.clone()),
+                    row.rule.eq_preset.as_deref(),
+                    pal,
+                    cx,
+                )
+                .mt_2p5(),
+            )
+            .child(render_eq_rack(&drawer.bands, &app_name, eq_enabled, pal, cx).mt_2p5())
     }
 
     /// Inline "name this curve" row shown while saving a custom preset; Enter saves.
@@ -605,7 +602,7 @@ impl MeowSoundView {
         preset_limit_reached: bool,
         pal: &UiPalette,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> Div {
         let k_save_enter = app_key.to_owned();
         let k_save_apply = app_key.to_owned();
         v_flex()
@@ -668,7 +665,7 @@ impl MeowSoundView {
         active_preset: Option<&str>,
         pal: &UiPalette,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> Div {
         let style = ChipStyle::new(pal, cx);
         let prefix = target.id_prefix();
         let kind = target.kind();
@@ -720,7 +717,7 @@ impl MeowSoundView {
         let hover_border = style.hover_border;
         let allow_delete = matches!(target, PresetTarget::App(_));
         h_flex()
-            .flex_shrink_0()
+            .rigid()
             .items_center()
             .gap_0p5()
             .h(px(24.0))
@@ -840,12 +837,10 @@ impl MeowSoundView {
                 });
             }));
 
-        v_flex()
-            .gap_3()
+        div()
             .child(
                 render_card(&pal)
                     .p_3()
-                    .gap_2p5()
                     .child(render_eq_card_header(
                         Switch::new("dev-eq-toggle")
                             .small()
@@ -863,25 +858,27 @@ impl MeowSoundView {
                         flat,
                         &pal,
                     ))
-                    .child(self.render_preset_chips(
-                        &PresetTarget::Device(uid.clone()),
-                        active_preset.as_deref(),
-                        &pal,
-                        cx,
-                    ))
-                    .child(render_eq_rack(
-                        &drawer.bands,
-                        device_name,
-                        eq_enabled,
-                        &pal,
-                        cx,
-                    )),
+                    .child(
+                        self.render_preset_chips(
+                            &PresetTarget::Device(uid.clone()),
+                            active_preset.as_deref(),
+                            &pal,
+                            cx,
+                        )
+                        .mt_2p5(),
+                    )
+                    .child(
+                        render_eq_rack(&drawer.bands, device_name, eq_enabled, &pal, cx).mt_2p5(),
+                    ),
             )
-            .child(render_footer(
-                footer_left,
-                if eq_enabled { "EQ on" } else { "EQ off" },
-                &pal,
-            ))
+            .child(
+                render_footer(
+                    footer_left,
+                    if eq_enabled { "EQ on" } else { "EQ off" },
+                    &pal,
+                )
+                .mt_3(),
+            )
     }
 }
 
@@ -889,6 +886,8 @@ impl MeowSoundView {
 const EQ_FADER_H: f32 = 96.0;
 /// Fixed height of each band's dB readout, so every fader (and the 0 dB guide) lines up.
 const EQ_READOUT_H: f32 = 14.0;
+/// Fixed height of each band's frequency label.
+const EQ_LABEL_H: f32 = 14.5;
 /// The rack's vertical padding (`py_2p5`) and its columns' row gap (`gap_1`).
 const EQ_RACK_PAD_Y: f32 = 10.0;
 const EQ_COLUMN_GAP: f32 = 4.0;
@@ -972,11 +971,7 @@ impl ChipStyle {
 }
 
 /// Semibold card title exposed to VoiceOver as a heading.
-fn render_card_title(
-    id: &'static str,
-    title: &'static str,
-    pal: &UiPalette,
-) -> gpui_kit::Stateful<gpui_kit::Div> {
+fn render_card_title(id: &'static str, title: &'static str, pal: &UiPalette) -> Stateful<Div> {
     div()
         .id(id)
         .accessible_heading(title, 2)
@@ -1008,7 +1003,7 @@ fn render_eq_card_header(
                 .gap_2()
                 .child(switch)
                 .child(
-                    v_flex()
+                    div()
                         .min_w_0()
                         .child(render_card_title("eq-card-title", title, pal))
                         .when_some(subtitle, |el, sub| {
@@ -1033,17 +1028,16 @@ fn render_preset_chip(
     a11y_label: impl Into<SharedString>,
     selected: bool,
     style: &ChipStyle,
-) -> gpui_kit::Stateful<gpui_kit::Div> {
+) -> Stateful<Div> {
     let label: SharedString = label.into();
     let (bg, fg, border) = style.colors(selected);
     let hover_border = style.hover_border;
     div()
         .id(id)
         .accessible_toggle(Role::RadioButton, a11y_label, selected, style.colors.ring)
-        .flex_shrink_0()
-        .flex()
-        .items_center()
+        .rigid()
         .h(px(24.0))
+        .pt(px(1.7))
         .px_2p5()
         .rounded_full()
         .cursor_pointer()
@@ -1067,7 +1061,7 @@ fn render_eq_rack(
     eq_enabled: bool,
     pal: &UiPalette,
     cx: &App,
-) -> impl IntoElement {
+) -> Div {
     let guide_top = EQ_RACK_PAD_Y + EQ_READOUT_H + EQ_COLUMN_GAP + EQ_FADER_H / 2.0;
     h_flex()
         .relative()
@@ -1126,18 +1120,20 @@ fn render_eq_band_column(
     } else {
         (pal.muted.opacity(0.55), pal.muted)
     };
+    let track = pal.track;
     let groove_left = px((EQ_FADER_W - EQ_GROOVE_W) / 2.0);
 
     v_flex()
         .flex_1()
         .min_w_0()
+        // A known height spares the rack from measuring all ten columns first.
+        .h(px(EQ_READOUT_H + EQ_FADER_H + EQ_LABEL_H + 2.0 * EQ_COLUMN_GAP))
         .items_center()
         .gap_1()
         .child(
             div()
                 .h(px(EQ_READOUT_H))
-                .flex()
-                .items_center()
+                .line_height(px(EQ_READOUT_H))
                 .text_size(px(10.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(readout_color)
@@ -1148,27 +1144,28 @@ fn render_eq_band_column(
                 .relative()
                 .w(px(EQ_FADER_W))
                 .h(px(EQ_FADER_H))
-                .flex()
-                .justify_center()
                 .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left(groove_left)
-                        .w(px(EQ_GROOVE_W))
-                        .rounded_full()
-                        .bg(pal.track),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .left(groove_left)
-                        .w(px(EQ_GROOVE_W))
-                        .bottom(relative(lo))
-                        .top(relative(1.0 - hi))
-                        .rounded_full()
-                        .bg(fill),
+                    canvas(
+                        |_, _, _| {},
+                        move |fader, (), window, _| {
+                            let mut groove =
+                                |top: f32, bottom: f32, color: Hsla| {
+                                    let bounds = Bounds::from_corners(
+                                        fader.origin + point(groove_left, fader.size.height * top),
+                                        fader.origin
+                                            + point(
+                                                groove_left + px(EQ_GROOVE_W),
+                                                fader.size.height * bottom,
+                                            ),
+                                    );
+                                    paint_pill(bounds, color, window);
+                                };
+                            groove(0.0, 1.0, track);
+                            groove(1.0 - hi, 1.0 - lo, fill);
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
                 )
                 .child(
                     Slider::new(&entry.slider)

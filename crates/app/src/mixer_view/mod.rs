@@ -17,13 +17,13 @@ use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Context, Entity, FocusHandle, FontWeight, Image,
+    AnyWindowHandle, App, AppContext as _, Context, Div, Entity, FocusHandle, FontWeight, Image,
     ImageFormat, InteractiveElement, IntoElement, KeyDownEvent, MouseDownEvent, MouseUpEvent,
-    ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement, Styled as _,
-    Subscription, Task, Window, div, img, px,
+    ParentElement as _, Render, Role, SharedString, Stateful, StatefulInteractiveElement,
+    Styled as _, Subscription, Task, Window, div, img, px,
 };
 use meow_sound_engine::{
-    EngineClient, EngineCommand, HotkeyBinding, HotkeySlot, MixerSnapshot,
+    AppMixerRow, EngineClient, EngineCommand, HotkeyBinding, HotkeySlot, MixerSnapshot,
     hotkey_code_from_key_name,
 };
 
@@ -36,6 +36,7 @@ mod devices;
 mod drag;
 mod eq_drawer;
 mod groups;
+mod meters;
 mod settings;
 mod theme;
 mod widgets;
@@ -46,8 +47,11 @@ use self::devices::OpenPicker;
 use self::drag::DragKey;
 use self::eq_drawer::{DeviceEqDrawerState, EqDrawerState};
 use self::groups::GroupEditorState;
+use self::meters::LevelMeters;
+pub use self::meters::PopoverView;
 pub use self::settings::{HotkeyStatusGlobal, MediaKeyStatusGlobal};
-use self::theme::{AccessibleControl, ActiveUiTheme, UiPalette};
+use self::theme::{AccessibleControl, ActiveUiTheme, Rigid as _, UiPalette};
+pub use self::widgets::AppAssets;
 use self::widgets::{
     PillTone, UiIcon, render_footer, render_icon_button, render_section_header, render_status_pill,
     render_status_pill_with_dot,
@@ -123,7 +127,7 @@ impl SettingsTab {
     }
 }
 
-/// Root view inside the MeowSound menu bar popover window.
+/// The mixer inside the MeowSound menu bar popover window; [`PopoverView`] is the window root.
 pub struct MeowSoundView {
     engine: EngineClient,
     snapshot: MixerSnapshot,
@@ -208,6 +212,7 @@ pub struct MeowSoundView {
     confirm_task: Option<Task<()>>,
 
     _subs: Vec<Subscription>,
+    meters: Entity<LevelMeters>,
     meter_task: Option<Task<()>>,
 }
 
@@ -252,7 +257,7 @@ impl MeowSoundView {
         let add_app_search = cx
             .new(|cx| InputState::new(window, cx).placeholder("Search running or installed apps…"));
 
-        let mut subs = Vec::new();
+        let mut subs = vec![cx.observe_global::<MediaKeyStatusGlobal>(|_, cx| cx.notify())];
 
         subs.push(Self::subscribe_slider(
             &out_slider,
@@ -430,6 +435,7 @@ impl MeowSoundView {
             pending_confirm: None,
             confirm_task: None,
             _subs: subs,
+            meters: cx.new(|_| LevelMeters::default()),
             meter_task: None,
         };
         view.sync_app_sliders(window, cx);
@@ -511,7 +517,8 @@ impl MeowSoundView {
     pub fn sync_from_engine(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.engine.revision() == self.snapshot.revision && !self.app_sliders.is_empty() {
             if self.engine.apply_meters(&mut self.snapshot.apps) {
-                cx.notify();
+                let rows = &self.snapshot.apps;
+                self.meters.update(cx, |m, cx| m.set_levels(rows, cx));
             }
             return;
         }
@@ -786,7 +793,15 @@ impl MeowSoundView {
         let pal = self.palette(cx);
         let on_settings = self.active_screen == ActiveScreen::Settings;
 
-        let leading = if self.active_screen == ActiveScreen::Mixer {
+        // One flat row: every nested flex container adds layout passes to each frame.
+        let bar = h_flex()
+            .rigid()
+            .items_center()
+            .h(px(44.0))
+            .px_3()
+            .border_b_1()
+            .border_color(pal.border_soft);
+        let bar = if self.active_screen == ActiveScreen::Mixer {
             let active_taps = self.snapshot.apps.iter().filter(|a| a.is_tapped).count();
             let call_exempt =
                 self.snapshot.active_call_detected && self.snapshot.config.keep_volume_during_calls;
@@ -800,123 +815,109 @@ impl MeowSoundView {
                 };
                 render_status_pill_with_dot(format!("{active_taps} active"), tone, &pal)
             };
-            h_flex()
-                .min_w_0()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .size(px(22.0))
-                        .flex_shrink_0()
-                        .rounded(px(if pal.is_native { 6.0 } else { 5.0 }))
-                        .overflow_hidden()
-                        .child(img(app_logo_image()).size(px(22.0))),
-                )
-                .child(
-                    div()
-                        .id("app-title")
-                        .accessible_heading("MeowSound", 1)
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(pal.fg)
-                        .child("MeowSound"),
-                )
-                .child(status)
+            bar.child(
+                div()
+                    .size(px(22.0))
+                    .rigid()
+                    .rounded(px(if pal.is_native { 6.0 } else { 5.0 }))
+                    .overflow_hidden()
+                    .child(img(app_logo_image()).size(px(22.0))),
+            )
+            .child(
+                div()
+                    .id("app-title")
+                    .accessible_heading("MeowSound", 1)
+                    .mx_2()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.fg)
+                    .child("MeowSound"),
+            )
+            .child(status)
         } else {
             let title = self.screen_title();
-            h_flex()
-                .min_w_0()
-                .items_center()
-                .gap_1p5()
-                .child(render_icon_button(
-                    "back-btn",
-                    UiIcon::Back,
-                    "Back to mixer",
-                    "Back (Esc)",
-                    false,
-                    &pal,
-                    cx.listener(|this, _, window, cx| this.navigate_back(window, cx)),
-                ))
-                .child(
-                    div()
-                        .id("screen-title")
-                        .accessible_heading(title.clone(), 1)
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(pal.fg)
-                        .child(title),
-                )
+            bar.child(render_icon_button(
+                "back-btn",
+                UiIcon::Back,
+                "Back to mixer",
+                "Back (Esc)",
+                false,
+                &pal,
+                cx.listener(|this, _, window, cx| this.navigate_back(window, cx)),
+            ))
+            .child(
+                div()
+                    .id("screen-title")
+                    .accessible_heading(title.clone(), 1)
+                    .ml_1p5()
+                    .mr_2()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.fg)
+                    .child(title),
+            )
         };
 
-        h_flex()
-            .flex_shrink_0()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .h(px(44.0))
-            .px_3()
-            .border_b_1()
-            .border_color(pal.border_soft)
-            .child(leading)
-            .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap_0p5()
-                    .child(render_icon_button(
-                        "pin-btn",
-                        UiIcon::Pin,
-                        "Pin popover",
-                        if self.pinned {
-                            "Unpin: close when clicking elsewhere"
-                        } else {
-                            "Pin: keep the popover open when clicking elsewhere"
-                        },
-                        self.pinned,
-                        &pal,
-                        cx.listener(|this, _, window, cx| {
-                            this.pinned = !this.pinned;
-                            configure_popover_window(window, this.pinned);
-                            cx.notify();
-                        }),
-                    ))
-                    .child(
-                        render_icon_button(
-                            "settings-btn",
-                            UiIcon::Settings,
-                            "Settings",
-                            if on_settings {
-                                "Close settings"
-                            } else {
-                                "Settings"
-                            },
-                            on_settings,
-                            &pal,
-                            cx.listener(|this, _, window, cx| {
-                                if this.active_screen == ActiveScreen::Settings {
-                                    this.navigate_back(window, cx);
-                                } else {
-                                    this.navigate_to(ActiveScreen::Settings, window, cx);
-                                }
-                            }),
-                        )
-                        .aria_expanded(on_settings),
-                    )
-                    .child(render_icon_button(
-                        "quit-btn",
-                        UiIcon::Power,
-                        "Quit MeowSound",
-                        "Quit MeowSound",
-                        false,
-                        &pal,
-                        |_, _, cx: &mut App| cx.quit(),
-                    )),
+        bar.child(
+            render_icon_button(
+                "pin-btn",
+                UiIcon::Pin,
+                "Pin popover",
+                if self.pinned {
+                    "Unpin: close when clicking elsewhere"
+                } else {
+                    "Pin: keep the popover open when clicking elsewhere"
+                },
+                self.pinned,
+                &pal,
+                cx.listener(|this, _, window, cx| {
+                    this.pinned = !this.pinned;
+                    configure_popover_window(window, this.pinned);
+                    cx.notify();
+                }),
             )
+            .ml_auto(),
+        )
+        .child(
+            render_icon_button(
+                "settings-btn",
+                UiIcon::Settings,
+                "Settings",
+                if on_settings {
+                    "Close settings"
+                } else {
+                    "Settings"
+                },
+                on_settings,
+                &pal,
+                cx.listener(|this, _, window, cx| {
+                    if this.active_screen == ActiveScreen::Settings {
+                        this.navigate_back(window, cx);
+                    } else {
+                        this.navigate_to(ActiveScreen::Settings, window, cx);
+                    }
+                }),
+            )
+            .aria_expanded(on_settings)
+            .ml_0p5(),
+        )
+        .child(
+            render_icon_button(
+                "quit-btn",
+                UiIcon::Power,
+                "Quit MeowSound",
+                "Quit MeowSound",
+                false,
+                &pal,
+                |_, _, cx: &mut App| cx.quit(),
+            )
+            .ml_0p5(),
+        )
     }
 
-    fn render_settings_tabs(&self, pal: &UiPalette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_settings_tabs(&self, pal: &UiPalette, cx: &mut Context<Self>) -> Stateful<Div> {
         let tabs = SettingsTab::ALL.map(|tab| {
             let selected = self.settings_tab == tab;
             div()
@@ -950,7 +951,7 @@ impl MeowSoundView {
             .id("settings-tabs")
             .role(Role::Group)
             .aria_label("Settings sections")
-            .flex_shrink_0()
+            .rigid()
             .mx_3()
             .mt_2()
             .p_0p5()
@@ -961,40 +962,43 @@ impl MeowSoundView {
     }
 
     /// The mixer screen: system devices, then app rows.
-    fn render_mixer(&self, pal: &UiPalette, cx: &mut Context<Self>) -> impl IntoElement {
-        let apps = self.visible_apps();
+    fn render_mixer(
+        &self,
+        apps: &[&AppMixerRow],
+        pal: &UiPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let sys_section = self.render_system_section(cx).into_any_element();
         let app_rows: Vec<_> = apps
             .iter()
-            .map(|row| self.render_app_row(row, cx).into_any_element())
+            .map(|row| self.render_app_row(row, pal, cx).mt_2())
             .collect();
         let is_empty = app_rows.is_empty();
 
         let add_picker_el = self
             .add_app_open
-            .then(|| self.render_add_app_picker(cx).into_any_element());
+            .then(|| self.render_add_app_picker(cx).mt_2());
         let app_err_el = self.app_action_error.clone().map(|msg| {
             div()
+                .mt_2()
                 .px_2()
                 .py_1()
                 .rounded_sm()
                 .text_xs()
                 .text_color(pal.danger_text)
                 .child(msg)
-                .into_any_element()
         });
 
-        v_flex()
+        // Plain blocks: a flex column would measure every row twice per frame.
+        div()
             .id("apps-scroll")
             .flex_1()
             .overflow_y_scroll()
             .child(sys_section)
             .child(
-                v_flex()
-                    .flex_shrink_0()
+                div()
                     .px_3()
                     .py_2()
-                    .gap_2()
                     .child(
                         h_flex()
                             .items_center()
@@ -1055,6 +1059,7 @@ impl MeowSoundView {
                     .when(is_empty && !self.add_app_open, |list| {
                         list.child(
                             div()
+                                .mt_2()
                                 .p_4()
                                 .rounded(px(pal.card_radius))
                                 .bg(pal.surface_alt)
@@ -1097,6 +1102,7 @@ impl MeowSoundView {
 impl Render for MeowSoundView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.release_held_steps(window, cx);
+        self.meters.update(cx, |m, _| m.begin_layout());
         let pal = self.palette(cx);
 
         let header = self.render_header(cx).into_any_element();
@@ -1105,15 +1111,25 @@ impl Render for MeowSoundView {
             .permission_suspected_denied
             .then(|| Self::render_permission_banner(cx).into_any_element());
 
+        let mut tabs = None;
+        let mut footer = None;
         let body = match &self.active_screen {
-            ActiveScreen::Mixer => self.render_mixer(&pal, cx).into_any_element(),
-            ActiveScreen::Settings => v_flex()
-                .flex_1()
-                .min_h_0()
-                .child(self.render_settings_tabs(&pal, cx))
-                .child(self.render_settings(self.settings_tab, cx))
-                .into_any_element(),
-            ActiveScreen::AppEq(_) | ActiveScreen::DeviceEq(_) | ActiveScreen::AppFx(_) => v_flex()
+            ActiveScreen::Mixer => {
+                let apps = self.visible_apps();
+                let active = self.snapshot.apps.iter().filter(|a| a.is_tapped).count();
+                footer = Some(render_footer(
+                    format!("{} apps · {active} tapped", apps.len()),
+                    concat!("v", env!("CARGO_PKG_VERSION")),
+                    &pal,
+                ));
+                self.render_mixer(&apps, &pal, cx).into_any_element()
+            }
+            ActiveScreen::Settings => {
+                tabs = Some(self.render_settings_tabs(&pal, cx));
+                footer = Some(self.render_settings_footer(&pal));
+                self.render_settings(&pal, cx).into_any_element()
+            }
+            ActiveScreen::AppEq(_) | ActiveScreen::DeviceEq(_) | ActiveScreen::AppFx(_) => div()
                 .id("sub-view-scroll")
                 .flex_1()
                 .min_h_0()
@@ -1122,16 +1138,6 @@ impl Render for MeowSoundView {
                 .children(self.render_sub_view_body(cx))
                 .into_any_element(),
         };
-        let footer = (self.active_screen == ActiveScreen::Mixer).then(|| {
-            let shown = self.visible_apps().len();
-            let active = self.snapshot.apps.iter().filter(|a| a.is_tapped).count();
-            render_footer(
-                format!("{shown} apps · {active} tapped"),
-                concat!("v", env!("CARGO_PKG_VERSION")),
-                &pal,
-            )
-            .into_any_element()
-        });
 
         v_flex()
             .id("meowsound-root")
@@ -1311,6 +1317,7 @@ impl Render for MeowSoundView {
             }))
             .child(header)
             .children(perm_banner)
+            .children(tabs)
             .child(body)
             .children(footer)
     }

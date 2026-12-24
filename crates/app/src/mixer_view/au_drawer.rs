@@ -16,7 +16,7 @@ use meow_sound_engine::{AppMixerRow, AuEffectSlot, EngineCommand};
 use meow_sound_hal::{AuComponentId, AuSlotStatus, MAX_AU_EXPOSED_PARAMS, MAX_AU_SLOTS};
 
 use super::drag::DragKey;
-use super::theme::{AccessibleControl, UiPalette};
+use super::theme::{AccessibleControl, Rigid as _, UiPalette};
 use super::widgets::{
     PillTone, UiIcon, render_card, render_icon_button, render_section_header, render_status_pill,
     render_themed_slider_wrap,
@@ -414,7 +414,7 @@ impl MeowSoundView {
             .then(|| self.render_au_catalog(&app_key, &pal, cx));
 
         let empty_state = (slots.is_empty() && !drawer.adding).then(|| {
-            render_card(&pal).p_3().child(
+            render_card(&pal).mt_2().p_3().child(
                 div()
                     .id(SharedString::from(format!("au-empty-{app_key}")))
                     .text_xs()
@@ -435,6 +435,7 @@ impl MeowSoundView {
         let add_error_el = drawer.add_error.clone().map(|msg| {
             div()
                 .id(SharedString::from(format!("au-add-error-{app_key}")))
+                .mt_2()
                 .px_2()
                 .py_1()
                 .rounded_sm()
@@ -443,10 +444,9 @@ impl MeowSoundView {
                 .spoken_text(msg)
         });
 
-        v_flex().flex_shrink_0().gap_3().child(denoise_card).child(
-            v_flex()
-                .flex_shrink_0()
-                .gap_2()
+        div().child(denoise_card).child(
+            div()
+                .mt_3()
                 .child(section_header)
                 .children(add_error_el)
                 .children(catalog)
@@ -485,7 +485,6 @@ impl MeowSoundView {
 
         render_card(pal)
             .p_3()
-            .gap_2()
             .child(
                 h_flex()
                     .items_center()
@@ -509,7 +508,7 @@ impl MeowSoundView {
                             })),
                     )
                     .child(
-                        v_flex()
+                        div()
                             .flex_1()
                             .min_w_0()
                             .child(
@@ -536,26 +535,27 @@ impl MeowSoundView {
             .when(denoise_enabled, |el| {
                 el.child(
                     h_flex()
+                        .mt_2()
                         .items_center()
                         .gap_2()
                         .child(
                             div()
-                                .flex_shrink_0()
+                                .rigid()
                                 .text_xs()
                                 .text_color(pal.muted)
                                 .child("Strength"),
                         )
-                        .child(div().flex_1().min_w_0().child(render_themed_slider_wrap(
+                        .child(render_themed_slider_wrap(
                             Slider::new(&drawer.denoise_slider).accessibility_label(format!(
                                 "{app_name} voice denoise strength"
                             )),
                             denoise_pct,
                             false,
                             pal,
-                        )))
+                        ))
                         .child(
                             div()
-                                .flex_shrink_0()
+                                .rigid()
                                 .w(px(36.0))
                                 .text_right()
                                 .text_xs()
@@ -581,7 +581,7 @@ impl MeowSoundView {
         let hover_bg = pal.surface;
         v_flex()
             .id(SharedString::from(format!("au-catalog-{app_key}")))
-            .flex_shrink_0()
+            .mt_2()
             .max_h(px(160.0))
             .overflow_y_scroll()
             .p_1()
@@ -606,7 +606,7 @@ impl MeowSoundView {
                                 format!("Add {} by {}", fx.name, fx.manufacturer),
                                 pal.ring,
                             )
-                            .flex_shrink_0()
+                            .rigid()
                             .items_center()
                             .justify_between()
                             .gap_2()
@@ -751,7 +751,7 @@ impl MeowSoundView {
                     pal.ring,
                 )
                 .text_tooltip("Click again to remove")
-                .flex_shrink_0()
+                .rigid()
                 .h(px(26.0))
                 .flex()
                 .items_center()
@@ -779,13 +779,12 @@ impl MeowSoundView {
         let header = h_flex()
             .items_center()
             .gap_2()
-            .child(div().flex_shrink_0().size(px(7.0)).rounded_full().bg(led))
+            .child(div().rigid().size(px(7.0)).rounded_full().bg(led))
             .child(
-                v_flex()
+                div()
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
-                    .gap_0p5()
                     .child(
                         div()
                             .id(SharedString::from(format!("au-name-{app_key}-{slot_id}")))
@@ -800,11 +799,11 @@ impl MeowSoundView {
                             })
                             .child(slot_name.clone()),
                     )
-                    .children(pill.map(|pill| h_flex().child(pill))),
+                    .children(pill.map(|pill| h_flex().mt_0p5().child(pill))),
             )
             .child(
                 h_flex()
-                    .flex_shrink_0()
+                    .rigid()
                     .items_center()
                     .gap_0p5()
                     .child(
@@ -864,6 +863,7 @@ impl MeowSoundView {
 
         let banner = banner.map(|(message, bg, fg)| {
             h_flex()
+                .mt_2()
                 .items_center()
                 .gap_2()
                 .px_2()
@@ -892,6 +892,7 @@ impl MeowSoundView {
                 let entry = drawer.param_sliders.get(&(slot_id, comp_id, p.id))?;
                 Some(
                     h_flex()
+                        .mt_2()
                         .items_center()
                         .gap_2()
                         .child(
@@ -901,25 +902,23 @@ impl MeowSoundView {
                                     p.id
                                 )))
                                 .text_tooltip(p.name.clone())
-                                .flex_shrink_0()
+                                .rigid()
                                 .w(px(80.0))
                                 .truncate()
                                 .text_xs()
                                 .text_color(pal.muted)
                                 .child(p.name.clone()),
                         )
-                        .child(
-                            div().flex_1().min_w_0().child(render_themed_slider_wrap(
-                                Slider::new(&entry.slider)
-                                    .accessibility_label(format!("{slot_name} {}", p.name)),
-                                slider_position_pct(entry.last_synced, p.min, p.max),
-                                false,
-                                pal,
-                            )),
-                        )
+                        .child(render_themed_slider_wrap(
+                            Slider::new(&entry.slider)
+                                .accessibility_label(format!("{slot_name} {}", p.name)),
+                            slider_position_pct(entry.last_synced, p.min, p.max),
+                            false,
+                            pal,
+                        ))
                         .child(
                             div()
-                                .flex_shrink_0()
+                                .rigid()
                                 .w(px(64.0))
                                 .truncate()
                                 .text_right()
@@ -935,8 +934,8 @@ impl MeowSoundView {
         // The id scopes the pill ids, which are derived from their text alone.
         render_card(pal)
             .id(SharedString::from(format!("au-slot-{app_key}-{slot_id}")))
+            .mt_2()
             .p_2()
-            .gap_2()
             .child(header)
             .children(banner)
             .children(params)

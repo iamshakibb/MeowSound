@@ -8,9 +8,10 @@ use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Context, Div, Entity, Focusable as _, FontWeight, Hsla, Image, ImageFormat,
-    InteractiveElement, IntoElement, Orientation, ParentElement as _, Role, SharedString, Stateful,
-    StatefulInteractiveElement, Styled as _, Subscription, Window, div, img, px, relative,
+    AppContext as _, Context, Div, ElementId, Entity, Focusable as _, FontWeight, Hsla, Image,
+    ImageFormat, InteractiveElement, IntoElement, Orientation, ParentElement as _, Role,
+    SharedString, Stateful, StatefulInteractiveElement, Styled as _, Subscription, Window, div,
+    img, px, relative,
 };
 use meow_sound_engine::{AppMixerRow, EngineCommand, canonical_app_key};
 
@@ -21,10 +22,11 @@ use crate::macos_tray::{
 
 use super::devices::OpenPicker;
 use super::drag::DragKey;
-use super::theme::{AccessibleControl, UiPalette};
+use super::meters::{is_clipping, level_bar, row_peak};
+use super::theme::{AccessibleControl, Rigid as _, UiPalette};
 use super::widgets::{
-    PillTone, UiIcon, render_card, render_icon_badge, render_icon_button, render_mute_circle,
-    render_themed_slider_wrap,
+    MUTE_CIRCLE_SIZE, PillTone, UiIcon, render_card, render_icon_badge, render_icon_button,
+    render_mute_circle, render_themed_slider_wrap,
 };
 use super::{
     ActiveScreen, ENGINE_BUSY_MSG, MAX_CACHED_ICONS, MeowSoundView, PIN_REPLY_POLL,
@@ -185,22 +187,19 @@ impl MeowSoundView {
     /// Decodes missing app icons on the background executor so `NSWorkspace` icon lookups and
     /// bitmap rendering never block the UI thread; rows show initials until the icon arrives.
     pub(super) fn cache_visible_app_icons(&mut self, cx: &mut Context<Self>) {
-        let visible = self.visible_apps();
-        if self.app_icons.len() > MAX_CACHED_ICONS {
-            let live_paths: HashSet<&PathBuf> = visible
-                .iter()
-                .filter_map(|a| a.info.bundle_path.as_ref())
-                .collect();
-            self.app_icons.retain(|p, _| live_paths.contains(p));
-        }
-        let missing: Vec<PathBuf> = visible
+        let visible: HashSet<PathBuf> = self
+            .visible_apps()
             .iter()
             .filter_map(|row| row.info.bundle_path.clone())
+            .collect();
+        if self.app_icons.len() > MAX_CACHED_ICONS {
+            self.app_icons.retain(|path, _| visible.contains(path));
+        }
+        let missing: Vec<PathBuf> = visible
+            .into_iter()
             .filter(|path| {
                 !self.app_icons.contains_key(path) && !self.icon_loads_pending.contains(path)
             })
-            .collect::<HashSet<_>>()
-            .into_iter()
             .collect();
         if missing.is_empty() {
             return;
@@ -327,7 +326,7 @@ impl MeowSoundView {
         }
     }
 
-    pub(super) fn visible_apps(&self) -> Vec<AppMixerRow> {
+    pub(super) fn visible_apps(&self) -> Vec<&AppMixerRow> {
         let show_inactive = self.snapshot.config.show_inactive_apps;
         self.snapshot
             .apps
@@ -347,7 +346,6 @@ impl MeowSoundView {
                     || matches!(&self.dragging_slider, Some(DragKey::AppVolume(k)) if *k == a.info.app_key);
                 should_show_app_row(a, show_inactive, self.show_daemons, is_editing)
             })
-            .cloned()
             .collect()
     }
 
@@ -363,7 +361,7 @@ impl MeowSoundView {
         if let Some(icon) = cached {
             div()
                 .size(px(SIZE))
-                .flex_shrink_0()
+                .rigid()
                 .rounded(px(6.0))
                 .overflow_hidden()
                 .child(img(icon).size(px(SIZE)))
@@ -377,7 +375,7 @@ impl MeowSoundView {
                 .map_or('?', |c| c.to_ascii_uppercase());
             div()
                 .size(px(SIZE))
-                .flex_shrink_0()
+                .rigid()
                 .rounded(px(6.0))
                 .bg(pal.surface_alt)
                 .border_1()
@@ -396,10 +394,9 @@ impl MeowSoundView {
     pub(super) fn render_app_row(
         &self,
         row: &AppMixerRow,
+        pal: &UiPalette,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let pal = UiPalette::current(cx);
-
+    ) -> Stateful<Div> {
         let app_key = row.info.app_key.clone();
         let muted = row.rule.muted;
         let ignored = row.rule.ignored;
@@ -449,16 +446,6 @@ impl MeowSoundView {
             )
             .into_any_element()
         });
-
-        let peak = row.vu.mono_peak().clamp(0.0, 1.0);
-        let clipping = peak > 0.85;
-        let meter_color = if clipping {
-            pal.danger
-        } else if peak > 0.65 {
-            pal.warning
-        } else {
-            pal.success
-        };
 
         let launchable_bid = (!row.is_running)
             .then(|| row.info.bundle_id.clone())
@@ -521,7 +508,7 @@ impl MeowSoundView {
         let slider_el = self.app_sliders.get(&app_key).map(|e| {
             Slider::new(&e.slider).accessibility_label(format!("{} volume", row.info.display_name))
         });
-        let icon_el = self.render_app_icon(row, &pal);
+        let icon_el = self.render_app_icon(row, pal);
         let is_pinned = row.is_pinned;
         let launch_target = launchable_bid.map(|bid| (bid, row.info.bundle_path.clone()));
         let app_name = row.info.display_name.clone();
@@ -573,33 +560,33 @@ impl MeowSoundView {
                     .child(row.info.display_name.clone()),
             )
             .when_some(state_pill, |el, (txt, tone)| {
-                el.child(row_badge(txt, tone, &pal))
+                el.child(row_badge(txt, tone, pal))
             })
             .when(mixing_icon, |el| {
                 el.child(render_icon_badge(
-                    SharedString::from(format!("badge-mix-{app_key}")),
+                    "badge-mix",
                     UiIcon::Waveform,
                     PillTone::Accent,
                     "Mixing (active audio tap)",
-                    &pal,
+                    pal,
                 ))
             })
             .when(boost_icon, |el| {
                 el.child(render_icon_badge(
-                    SharedString::from(format!("badge-boost-{app_key}")),
+                    "badge-boost",
                     UiIcon::Zap,
                     PillTone::Warning,
                     "Volume boost (>100%)",
-                    &pal,
+                    pal,
                 ))
             })
             .when(denoise_badge, |el| {
                 el.child(render_icon_badge(
-                    SharedString::from(format!("badge-denoise-{app_key}")),
+                    "badge-denoise",
                     UiIcon::Sparkles,
                     PillTone::Success,
                     "Voice Denoise active",
-                    &pal,
+                    pal,
                 ))
             });
 
@@ -607,7 +594,7 @@ impl MeowSoundView {
             let k_route = picker_key.clone();
             let hover_fg = pal.fg;
             h_flex()
-                .id(SharedString::from(format!("route-app-{app_key}")))
+                .id("route-app")
                 .accessible_control(
                     Role::Button,
                     format!("{app_name} route: {route_label}"),
@@ -640,6 +627,7 @@ impl MeowSoundView {
         let missed_default = self.snapshot.default_output_missed_by(row).map(|device| {
             let k_follow = app_key.clone();
             h_flex()
+                .mt_1p5()
                 .items_center()
                 .gap_2()
                 .text_xs()
@@ -654,44 +642,39 @@ impl MeowSoundView {
                         .child(format!("Not on {}", device.name)),
                 )
                 .child(
-                    text_chip(
-                        SharedString::from(format!("follow-system-{app_key}")),
-                        "Follow system",
-                        pal.fg,
-                        &pal,
-                    )
-                    .accessible_control(
-                        Role::Button,
-                        format!("Follow system output for {app_name}"),
-                        pal.ring,
-                    )
-                    .text_tooltip("Clear the saved output, so this app follows the system")
-                    .on_click(cx.listener(move |this, _, _, _| {
-                        this.engine.send(EngineCommand::SetAppOutput {
-                            app_key: k_follow.clone(),
-                            output_uid: None,
-                        });
-                    })),
+                    text_chip("follow-system", "Follow system", pal.fg, pal)
+                        .accessible_control(
+                            Role::Button,
+                            format!("Follow system output for {app_name}"),
+                            pal.ring,
+                        )
+                        .text_tooltip("Clear the saved output, so this app follows the system")
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.engine.send(EngineCommand::SetAppOutput {
+                                app_key: k_follow.clone(),
+                                output_uid: None,
+                            });
+                        })),
                 )
         });
 
         let actions = h_flex()
             .items_center()
             .gap_1()
-            .flex_shrink_0()
+            .rigid()
             .when(mixable, |el| {
                 let k_eq = app_key.clone();
                 let k_au = app_key.clone();
                 el.child(
                     action_pill(
-                        SharedString::from(format!("eq-app-{app_key}")),
+                        "eq-app",
                         "EQ",
                         if has_fx {
                             PillTone::Accent
                         } else {
                             PillTone::Neutral
                         },
-                        &pal,
+                        pal,
                     )
                     .accessible_control(
                         Role::Button,
@@ -712,28 +695,23 @@ impl MeowSoundView {
                     })),
                 )
                 .child(
-                    action_pill(
-                        SharedString::from(format!("au-app-{app_key}")),
-                        fx_label,
-                        fx_tone,
-                        &pal,
-                    )
-                    .accessible_control(Role::Button, fx_a11y_label, pal.ring)
-                    .text_tooltip(fx_tooltip)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.navigate_to(ActiveScreen::AppFx(k_au.clone()), window, cx);
-                    })),
+                    action_pill("au-app", fx_label, fx_tone, pal)
+                        .accessible_control(Role::Button, fx_a11y_label, pal.ring)
+                        .text_tooltip(fx_tooltip)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.navigate_to(ActiveScreen::AppFx(k_au.clone()), window, cx);
+                        })),
                 )
             })
             .child({
                 let k_menu = app_key.clone();
                 render_icon_button(
-                    SharedString::from(format!("more-app-{app_key}")),
+                    "more-app",
                     UiIcon::More,
                     format!("More actions for {app_name}"),
                     "More actions",
                     menu_open,
-                    &pal,
+                    pal,
                     cx.listener(move |this, _, _, cx| {
                         let closing = this.open_app_menu.as_deref() == Some(k_menu.as_str());
                         if closing {
@@ -755,25 +733,16 @@ impl MeowSoundView {
 
         let header = h_flex()
             .items_center()
-            .justify_between()
             .gap_2()
+            .child(icon_el)
             .child(
-                h_flex()
+                v_flex()
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
-                    .items_center()
-                    .gap_2()
-                    .child(icon_el)
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .gap_0p5()
-                            .child(name_line)
-                            .children(route_line),
-                    ),
+                    .gap_0p5()
+                    .child(name_line)
+                    .children(route_line),
             )
             .child(actions);
 
@@ -784,6 +753,7 @@ impl MeowSoundView {
             let k_ignore = app_key.clone();
             v_flex()
                 .id("app-menu")
+                .mt_1p5()
                 .role(Role::Menu)
                 .aria_label(format!("{app_name} actions"))
                 .p_1()
@@ -794,10 +764,10 @@ impl MeowSoundView {
                 .bg(pal.surface_alt)
                 .child(
                     menu_item(
-                        SharedString::from(format!("star-app-{app_key}")),
+                        "star-app",
                         if is_pinned { "★ Unpin" } else { "☆ Pin" },
                         false,
-                        &pal,
+                        pal,
                     )
                     .accessible_toggle(
                         Role::MenuItemCheckBox,
@@ -823,49 +793,48 @@ impl MeowSoundView {
                 )
                 .when_some(launch_target, |el, (bid, bpath)| {
                     el.child(
-                        menu_item(
-                            SharedString::from(format!("start-app-{app_key}")),
-                            "Start",
-                            false,
-                            &pal,
-                        )
-                        .accessible_control(Role::MenuItem, format!("Start {app_name}"), pal.ring)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_app_menu = None;
-                            this.app_action_error = None;
-                            let bid_bg = bid.clone();
-                            let path_bg = bpath.clone();
-                            cx.spawn(async move |this, cx| {
-                                let res =
-                                    cx.background_executor()
+                        menu_item("start-app", "Start", false, pal)
+                            .accessible_control(
+                                Role::MenuItem,
+                                format!("Start {app_name}"),
+                                pal.ring,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_app_menu = None;
+                                this.app_action_error = None;
+                                let bid_bg = bid.clone();
+                                let path_bg = bpath.clone();
+                                cx.spawn(async move |this, cx| {
+                                    let res = cx
+                                        .background_executor()
                                         .spawn(async move {
                                             launch_app_bundle(&bid_bg, path_bg.as_deref())
                                         })
                                         .await;
-                                let _ = this.update(cx, |view, cx| {
-                                    if let Err(msg) = res {
-                                        view.app_action_error = Some(msg);
-                                        cx.notify();
-                                    }
-                                });
-                            })
-                            .detach();
-                            cx.notify();
-                        })),
+                                    let _ = this.update(cx, |view, cx| {
+                                        if let Err(msg) = res {
+                                            view.app_action_error = Some(msg);
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                                .detach();
+                                cx.notify();
+                            })),
                     )
                 })
                 .when(can_reset, |el| {
                     let k = app_key.clone();
                     el.child(
                         menu_item(
-                            SharedString::from(format!("reset-app-{app_key}")),
+                            "reset-app",
                             if reset_pending {
                                 "Confirm reset"
                             } else {
                                 "Reset"
                             },
                             reset_pending,
-                            &pal,
+                            pal,
                         )
                         .accessible_control(
                             Role::MenuItem,
@@ -895,10 +864,10 @@ impl MeowSoundView {
                 })
                 .child(
                     menu_item(
-                        SharedString::from(format!("ignore-app-{app_key}")),
+                        "ignore-app",
                         if ignored { "Unignore" } else { "Ignore" },
                         false,
-                        &pal,
+                        pal,
                     )
                     .accessible_control(
                         Role::MenuItem,
@@ -920,11 +889,10 @@ impl MeowSoundView {
                 )
         });
 
-        render_card(&pal)
+        render_card(pal)
             .id(SharedString::from(format!("app-row-{app_key}")))
             .px_3()
             .py_2()
-            .gap_1p5()
             .child(header)
             .children(missed_default)
             .children(picker_el)
@@ -941,14 +909,16 @@ impl MeowSoundView {
                 };
                 el.child(
                     h_flex()
+                        .mt_1p5()
+                        .h(px(MUTE_CIRCLE_SIZE))
                         .items_center()
                         .gap_2()
                         .child(render_mute_circle(
-                            SharedString::from(format!("mute-app-{app_key}")),
+                            "mute-app",
                             muted,
                             false,
                             format!("Mute {app_name}"),
-                            &pal,
+                            pal,
                             cx.listener(move |this, _, _, _| {
                                 this.engine.send(EngineCommand::SetAppMute {
                                     app_key: k_mute.clone(),
@@ -957,18 +927,16 @@ impl MeowSoundView {
                             }),
                         ))
                         .child(
-                            div()
-                                .relative()
-                                .flex_1()
-                                .min_w_0()
-                                .when_some(slider_el, |el, slider| {
-                                    el.child(render_themed_slider_wrap(
+                            slider_el
+                                .map_or_else(|| div().flex_1().min_w_0(), |slider| {
+                                    render_themed_slider_wrap(
                                         slider,
                                         slider_pos / 2.0,
                                         is_boosted,
-                                        &pal,
-                                    ))
+                                        pal,
+                                    )
                                 })
+                                .relative()
                                 .when(show_unity_tick, |el| {
                                     el.child(
                                         div()
@@ -988,7 +956,7 @@ impl MeowSoundView {
                                 .id("volume-readout")
                                 .spoken_text(format!("{pct:.0}%"))
                                 .w(px(40.0))
-                                .flex_shrink_0()
+                                .rigid()
                                 .text_right()
                                 .text_xs()
                                 .text_color(if is_boosted {
@@ -999,50 +967,24 @@ impl MeowSoundView {
                         ),
                 )
                 .when(row.is_tapped, |el| {
+                    let peak = row_peak(row);
                     el.child(
-                        h_flex()
-                            .id(SharedString::from(format!("meter-{app_key}")))
+                        level_bar(&self.meters, row, pal)
+                            .mt_1p5()
+                            .id("meter")
                             .role(Role::Meter)
                             .aria_label(format!("{app_name} level"))
                             .aria_orientation(Orientation::Horizontal)
                             .aria_min_numeric_value(0.0)
                             .aria_max_numeric_value(100.0)
                             .aria_numeric_value(f64::from((peak * 100.0).round()))
-                            .when(clipping, |m| m.aria_value("Clipping"))
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .h(px(3.0))
-                                    .rounded_full()
-                                    .overflow_hidden()
-                                    .bg(pal.track)
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .w(relative(peak))
-                                            .rounded_full()
-                                            .bg(meter_color),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w(px(24.0))
-                                    .flex_shrink_0()
-                                    .text_right()
-                                    .text_size(px(9.0))
-                                    .line_height(px(10.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(pal.danger_text)
-                                    .when(clipping, |d| d.child("CLIP")),
-                            ),
+                            .when(is_clipping(peak), |m| m.aria_value("Clipping")),
                     )
                 })
             })
     }
 
-    pub(super) fn render_add_app_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_add_app_picker(&self, cx: &mut Context<Self>) -> Div {
         let pal = UiPalette::current(cx);
 
         let query = self.add_app_search.read(cx).value().trim().to_lowercase();
@@ -1067,11 +1009,11 @@ impl MeowSoundView {
 
         render_card(&pal)
             .p_2()
-            .gap_1p5()
             .child(Input::new(&self.add_app_search).xsmall())
             .when_some(err_msg, |el, msg| {
                 el.child(
                     div()
+                        .mt_1p5()
                         .px_1()
                         .text_xs()
                         .text_color(pal.danger_text)
@@ -1081,7 +1023,7 @@ impl MeowSoundView {
             .child(
                 v_flex()
                     .id("add-app-list")
-                    .flex_shrink_0()
+                    .mt_1p5()
                     .max_h(px(176.0))
                     .overflow_y_scroll()
                     .gap_0p5()
@@ -1136,7 +1078,7 @@ impl MeowSoundView {
                                     .when(is_running, |el| {
                                         el.child(
                                             h_flex()
-                                                .flex_shrink_0()
+                                                .rigid()
                                                 .items_center()
                                                 .gap_1()
                                                 .text_size(px(10.5))
@@ -1155,7 +1097,7 @@ impl MeowSoundView {
                                 h_flex()
                                     .items_center()
                                     .gap_1()
-                                    .flex_shrink_0()
+                                    .rigid()
                                     .when(!is_running, |el| {
                                         el.child(
                                             text_chip(
@@ -1281,7 +1223,7 @@ fn row_badge(text: &'static str, tone: PillTone, pal: &UiPalette) -> Div {
 /// Clickable compact pill (the app row's `EQ` / `FX`). Callers add the accessible role and
 /// click handler.
 fn action_pill(
-    id: SharedString,
+    id: impl Into<ElementId>,
     text: &'static str,
     tone: PillTone,
     pal: &UiPalette,
@@ -1290,7 +1232,7 @@ fn action_pill(
     let hover_border = pal.border;
     div()
         .id(id)
-        .flex_shrink_0()
+        .rigid()
         .h(px(22.0))
         .flex()
         .items_center()
@@ -1308,7 +1250,12 @@ fn action_pill(
 }
 
 /// One row of an app's `⋯` overflow menu; `danger` paints it as an armed destructive action.
-fn menu_item(id: SharedString, text: &'static str, danger: bool, pal: &UiPalette) -> Stateful<Div> {
+fn menu_item(
+    id: impl Into<ElementId>,
+    text: &'static str,
+    danger: bool,
+    pal: &UiPalette,
+) -> Stateful<Div> {
     let hover_bg = pal.surface;
     h_flex()
         .id(id)
@@ -1330,11 +1277,16 @@ fn menu_item(id: SharedString, text: &'static str, danger: bool, pal: &UiPalette
 }
 
 /// Small outlined text button. Callers add the accessible role and click handler.
-fn text_chip(id: SharedString, text: &'static str, fg: Hsla, pal: &UiPalette) -> Stateful<Div> {
+fn text_chip(
+    id: impl Into<ElementId>,
+    text: &'static str,
+    fg: Hsla,
+    pal: &UiPalette,
+) -> Stateful<Div> {
     let hover_bg = pal.surface_alt;
     div()
         .id(id)
-        .flex_shrink_0()
+        .rigid()
         .h(px(22.0))
         .flex()
         .items_center()

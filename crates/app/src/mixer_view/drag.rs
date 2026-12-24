@@ -159,11 +159,15 @@ impl MeowSoundView {
         cx: &mut Context<Self>,
         mut on_event: impl FnMut(&mut Self, &SliderEvent, &mut Context<Self>) + 'static,
     ) -> Subscription {
-        cx.subscribe(slider, move |this, slider, ev: &SliderEvent, cx| {
+        let events = cx.subscribe(slider, move |this, slider, ev: &SliderEvent, cx| {
             if !this.hold_slider_step(&slider, ev, cx) {
                 on_event(this, ev, cx);
             }
-        })
+        });
+        // A slider is drawn by this view and is no view itself, so a cached mixer would not
+        // show its new value.
+        let changes = cx.observe(slider, |_, _, cx| cx.notify());
+        Subscription::join(events, changes)
     }
 
     /// Records a key or mouse button event reaching the popover. Its slider events are
