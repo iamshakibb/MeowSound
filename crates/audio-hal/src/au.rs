@@ -39,7 +39,7 @@ const BYPASS_FADE_FRAMES: usize = 256;
 const K_AUDIO_UNIT_TYPE_EFFECT: u32 = u32::from_be_bytes(*b"aufx");
 const K_AUDIO_UNIT_TYPE_MUSIC_EFFECT: u32 = u32::from_be_bytes(*b"aumf");
 
-/// Apple's built-in macOS Neural Engine Voice Isolation Audio Unit (`aufx/vois/appl`).
+/// Apple's built-in macOS Voice Isolation Audio Unit (`aufx/vois/appl`), a neural model on the CPU.
 pub const APPLE_SOUND_ISOLATION_ID: AuComponentId = AuComponentId {
     component_type: K_AUDIO_UNIT_TYPE_EFFECT,
     component_subtype: u32::from_be_bytes(*b"vois"),
@@ -48,7 +48,7 @@ pub const APPLE_SOUND_ISOLATION_ID: AuComponentId = AuComponentId {
 const SOUND_ISOLATION_PARAM_MIX: u32 = 0;
 const SOUND_ISOLATION_PARAM_MODE: u32 = 1;
 /// Mode `1` ("Voice") — real-time speech isolation canceling clicks, water, traffic & room noise.
-const SOUND_ISOLATION_MODE_VOICE: f32 = 1.0;
+pub(crate) const SOUND_ISOLATION_MODE_VOICE: f32 = 1.0;
 
 /// `kAudioComponentFlag_RequiresAsyncInstantiation` (requires `AudioComponentInstantiate`).
 const K_AUDIO_COMPONENT_FLAG_REQUIRES_ASYNC_INSTANTIATION: u32 = 1 << 3;
@@ -60,6 +60,7 @@ const K_AUDIO_UNIT_SCOPE_OUTPUT: u32 = 2;
 const K_AUDIO_UNIT_PROPERTY_PARAMETER_LIST: u32 = 3;
 const K_AUDIO_UNIT_PROPERTY_PARAMETER_INFO: u32 = 4;
 const K_AUDIO_UNIT_PROPERTY_STREAM_FORMAT: u32 = 8;
+const K_AUDIO_UNIT_PROPERTY_LATENCY: u32 = 12;
 const K_AUDIO_UNIT_PROPERTY_MAXIMUM_FRAMES_PER_SLICE: u32 = 14;
 const K_AUDIO_UNIT_PROPERTY_SET_RENDER_CALLBACK: u32 = 23;
 
@@ -243,17 +244,39 @@ impl AuSlotHandle {
         if !value.is_finite() {
             return;
         }
-        for idx in 0..self.param_count {
-            if self.param_ids[idx] == param_id {
-                let clamped = self
-                    .param_infos
-                    .get(idx)
-                    .map_or(value, |info| value.clamp(info.min, info.max));
-                self.param_values_bits[idx].store(clamped.to_bits(), Ordering::Relaxed);
-                self.param_dirty.fetch_or(1u32 << idx, Ordering::Release);
-                return;
-            }
-        }
+        let Some(idx) = self.param_index(param_id) else {
+            return;
+        };
+        let clamped = self
+            .param_infos
+            .get(idx)
+            .map_or(value, |info| value.clamp(info.min, info.max));
+        self.param_values_bits[idx].store(clamped.to_bits(), Ordering::Relaxed);
+        self.param_dirty.fetch_or(1u32 << idx, Ordering::Release);
+    }
+
+    fn param_index(&self, param_id: u32) -> Option<usize> {
+        self.param_ids[..self.param_count]
+            .iter()
+            .position(|id| *id == param_id)
+    }
+
+    fn param(&self, param_id: u32) -> Option<f32> {
+        let idx = self.param_index(param_id)?;
+        Some(f32::from_bits(
+            self.param_values_bits[idx].load(Ordering::Relaxed),
+        ))
+    }
+
+    /// Wet mix (`0.0–1.0`) of an enabled slot that runs the same isolation as Voice Denoise.
+    fn voice_isolation_mix(&self) -> Option<f32> {
+        let same_isolation = self.id == APPLE_SOUND_ISOLATION_ID
+            && self.is_enabled()
+            && self.param(SOUND_ISOLATION_PARAM_MODE) == Some(SOUND_ISOLATION_MODE_VOICE);
+        same_isolation
+            .then(|| self.param(SOUND_ISOLATION_PARAM_MIX))
+            .flatten()
+            .map(|pct| (pct / 100.0).clamp(0.0, 1.0))
     }
 
     #[must_use]
@@ -889,6 +912,96 @@ unsafe extern "C" fn au_pull_input_callback(
     os::Status::NO_ERR.0
 }
 
+/// Runs `AUSoundIsolation` on one channel while left and right carry the same samples.
+///
+/// The unit isolates each channel on its own and skips a silent one, so mono content costs half
+/// when the right channel is fed silence and takes the left result. Once the channels differ, the
+/// right channel gets its own input again. It takes over at once if the sound before was silence,
+/// which it was fed all along, and is otherwise blended in after the unit's latency.
+struct MonoFold {
+    latency_frames: usize,
+    ramp_frames: usize,
+    hold_frames: usize,
+    /// Consecutive frames with identical channels.
+    matched: usize,
+    /// Frames since the right channel was last fed silence in place of sound.
+    fed: usize,
+    /// Share of the right channel's own output, from `0` (copy of left) to `ramp_frames`.
+    own: usize,
+}
+
+impl MonoFold {
+    fn new(sample_rate: f64, latency_frames: usize) -> Self {
+        let mut fold = Self {
+            latency_frames,
+            ramp_frames: (sample_rate * 0.25) as usize,
+            hold_frames: sample_rate as usize,
+            matched: 0,
+            fed: 0,
+            own: 0,
+        };
+        fold.reset();
+        fold
+    }
+
+    /// A unit that was just reset behaves as if it had only ever been fed silence.
+    fn reset(&mut self) {
+        self.matched = self.hold_frames;
+        self.fed = self.latency_frames;
+        self.own = 0;
+    }
+
+    fn is_folding(&self) -> bool {
+        self.matched >= self.hold_frames
+    }
+
+    /// The right channel is a plain copy of the left one.
+    fn is_folded(&self) -> bool {
+        self.is_folding() && self.own == 0
+    }
+
+    /// Returns whether the right channel needs its own input for this chunk.
+    fn begin_chunk(&mut self, in_l: &[f32], in_r: &[f32]) -> bool {
+        let was_folded = self.is_folded();
+        self.matched = if in_l == in_r {
+            self.matched.saturating_add(in_l.len())
+        } else {
+            0
+        };
+        if self.is_folded() {
+            self.fed = if in_l.iter().all(|s| *s == 0.0) {
+                self.fed.saturating_add(in_l.len())
+            } else {
+                0
+            };
+            return false;
+        }
+        if was_folded && self.fed >= self.latency_frames {
+            self.own = self.ramp_frames;
+        }
+        true
+    }
+
+    fn finish_chunk(&mut self, out_l: &[f32], out_r: &mut [f32]) {
+        if self.is_folded() {
+            out_r.copy_from_slice(out_l);
+            return;
+        }
+        let folding = self.is_folding();
+        for (l, r) in out_l.iter().zip(out_r) {
+            if folding {
+                self.own = self.own.saturating_sub(1);
+            } else if self.fed >= self.latency_frames {
+                self.own = (self.own + 1).min(self.ramp_frames);
+            }
+            self.fed = self.fed.saturating_add(1);
+            if self.own < self.ramp_frames {
+                *r = l + (*r - l) * (self.own as f32 / self.ramp_frames as f32);
+            }
+        }
+    }
+}
+
 struct HostedAu {
     au: *mut c_void,
     /// Raw heap-allocated pull source (`Box::into_raw`); reclaimed in `Drop` AFTER AU disposal.
@@ -899,9 +1012,23 @@ struct HostedAu {
     was_enabled: bool,
     fade_in_remaining: usize,
     fade_out_remaining: usize,
+    /// Frames the unit needs after a reset before its output carries sound.
+    latency_frames: usize,
+    /// Voice Denoise already applies this slot's isolation, so running it again is skipped.
+    merged_into_denoise: bool,
+    mono_fold: Option<MonoFold>,
 }
 
 impl HostedAu {
+    fn should_run(&self) -> bool {
+        self.handle.is_enabled() && !self.merged_into_denoise
+    }
+
+    /// True while the slot still shapes the sound, including its fade-out.
+    fn is_audible(&self) -> bool {
+        !self.faulted && (self.should_run() || self.was_enabled || self.fade_out_remaining > 0)
+    }
+
     fn create(spec: &AuSlotSpec, sample_rate: f64) -> Result<Self> {
         // SAFETY: Validated non-wildcard synchronous component lookup.
         let Some(comp) = (unsafe { find_sync_effect_component(spec.id) }) else {
@@ -944,6 +1071,9 @@ impl HostedAu {
             was_enabled: spec.enabled,
             fade_in_remaining: 0,
             fade_out_remaining: 0,
+            latency_frames: 0,
+            merged_into_denoise: false,
+            mono_fold: None,
         };
 
         let asbd = RawAudioStreamBasicDescription {
@@ -1048,6 +1178,25 @@ impl HostedAu {
             }
         }
         hosted.initialized = true;
+        let mut latency_secs = 0.0_f64;
+        let mut size = std::mem::size_of::<f64>() as u32;
+        // SAFETY: `hosted.au` is initialized; the out-pointers match the property's `Float64`.
+        let st_latency = unsafe {
+            AudioUnitGetProperty(
+                hosted.au,
+                K_AUDIO_UNIT_PROPERTY_LATENCY,
+                K_AUDIO_UNIT_SCOPE_GLOBAL,
+                0,
+                std::ptr::addr_of_mut!(latency_secs).cast(),
+                std::ptr::addr_of_mut!(size),
+            )
+        };
+        if st_latency == 0 && latency_secs > 0.0 {
+            hosted.latency_frames = (latency_secs.min(1.0) * sample_rate) as usize;
+            if spec.id == APPLE_SOUND_ISOLATION_ID {
+                hosted.mono_fold = Some(MonoFold::new(sample_rate, hosted.latency_frames));
+            }
+        }
         debug!(au = %spec.id.display_code(), sample_rate, "Initialized Audio Unit slot");
         Ok(hosted)
     }
@@ -1092,7 +1241,7 @@ impl HostedAu {
         frames: usize,
         sample_time: f64,
     ) -> bool {
-        let enabled = self.handle.is_enabled();
+        let enabled = self.should_run();
         if self.faulted {
             self.was_enabled = false;
             self.fade_in_remaining = 0;
@@ -1103,7 +1252,8 @@ impl HostedAu {
         if enabled {
             self.fade_out_remaining = 0;
             // Rising edge from bypassed -> enabled: reset internal delay/reverb state so stale
-            // audio from before bypass never replays, and start a short click-free fade-in.
+            // audio from before bypass never replays, then stay dry until the unit's output
+            // carries sound and start a short click-free fade-in.
             if !self.was_enabled {
                 // SAFETY: Single RT thread owns `self.au`; clears stale plugin delay lines.
                 let reset_st = unsafe { AudioUnitReset(self.au, K_AUDIO_UNIT_SCOPE_GLOBAL, 0) };
@@ -1111,14 +1261,17 @@ impl HostedAu {
                     self.record_fault();
                     return false;
                 }
+                if let Some(fold) = &mut self.mono_fold {
+                    fold.reset();
+                }
                 self.was_enabled = true;
-                self.fade_in_remaining = BYPASS_FADE_FRAMES;
+                self.fade_in_remaining = self.latency_frames + BYPASS_FADE_FRAMES;
             }
         } else {
             if self.was_enabled {
                 self.was_enabled = false;
+                self.fade_out_remaining = BYPASS_FADE_FRAMES.saturating_sub(self.fade_in_remaining);
                 self.fade_in_remaining = 0;
-                self.fade_out_remaining = BYPASS_FADE_FRAMES;
             }
             if self.fade_out_remaining == 0 {
                 return false;
@@ -1127,6 +1280,10 @@ impl HostedAu {
         }
 
         self.sync_params_rt();
+        let feed_right = self
+            .mono_fold
+            .as_mut()
+            .is_none_or(|fold| fold.begin_chunk(&in_l[..frames], &in_r[..frames]));
 
         // Copy dry input into dedicated writable pull storage so plugins that pull into null
         // descriptors and process in-place never write through `&[f32]` or corrupt dry fallback.
@@ -1134,7 +1291,11 @@ impl HostedAu {
         unsafe {
             let pull = &mut *self.pull_ptr;
             pull.left_buf[..frames].copy_from_slice(&in_l[..frames]);
-            pull.right_buf[..frames].copy_from_slice(&in_r[..frames]);
+            if feed_right {
+                pull.right_buf[..frames].copy_from_slice(&in_r[..frames]);
+            } else {
+                pull.right_buf[..frames].fill(0.0);
+            }
             pull.frames = frames;
             pull.read_offset = 0;
             pull.chunk_start_time = sample_time;
@@ -1218,6 +1379,10 @@ impl HostedAu {
             }
         }
 
+        if let Some(fold) = &mut self.mono_fold {
+            fold.finish_chunk(&out_l[..frames], &mut out_r[..frames]);
+        }
+
         // Scrub for non-finite output; fail-open immediately if a plugin emits NaN/Inf.
         if out_l[..frames].iter().any(|s| !s.is_finite())
             || out_r[..frames].iter().any(|s| !s.is_finite())
@@ -1243,7 +1408,7 @@ impl HostedAu {
         } else if self.fade_in_remaining > 0 {
             let fade_n = self.fade_in_remaining.min(frames);
             for i in 0..fade_n {
-                let done = BYPASS_FADE_FRAMES - self.fade_in_remaining;
+                let done = BYPASS_FADE_FRAMES.saturating_sub(self.fade_in_remaining);
                 let wet = (done as f32) / (BYPASS_FADE_FRAMES as f32);
                 let dry = 1.0 - wet;
                 out_l[i] = in_l[i] * dry + out_l[i] * wet;
@@ -1368,20 +1533,28 @@ impl AuEffectChain {
         (Some(chain), handles)
     }
 
-    /// True if at least one non-faulted slot is currently enabled.
-    #[must_use]
-    pub(crate) fn has_any_enabled(&self) -> bool {
-        self.slots
-            .iter()
-            .any(|s| !s.faulted && s.handle.is_enabled())
+    /// Hands the voice isolation slots at the start of this chain over to Voice Denoise running at
+    /// `denoise_mix`, so the same model never runs twice in a row. Returns the mix Voice Denoise
+    /// needs to remove as much noise as both passes did; `0.0` (denoise off) gives the slots back.
+    pub(crate) fn merge_voice_isolation(&mut self, denoise_mix: f32) -> f32 {
+        let mut noise_left = 1.0 - denoise_mix;
+        let mut follows_denoise = denoise_mix > 0.0;
+        for slot in &mut self.slots {
+            let slot_mix = (follows_denoise && !slot.faulted)
+                .then(|| slot.handle.voice_isolation_mix())
+                .flatten();
+            slot.merged_into_denoise = slot_mix.is_some();
+            noise_left *= 1.0 - slot_mix.unwrap_or(0.0);
+            // A slot after another running effect works on that effect's output.
+            follows_denoise &= !slot.is_audible();
+        }
+        1.0 - noise_left
     }
 
-    /// True if at least one non-faulted slot is enabled OR still finishing a smooth fade-out.
+    /// True if at least one non-faulted slot is running OR still finishing a smooth fade-out.
     #[must_use]
     pub(crate) fn is_active_or_fading(&self) -> bool {
-        self.slots.iter().any(|s| {
-            !s.faulted && (s.handle.is_enabled() || s.was_enabled || s.fade_out_remaining > 0)
-        })
+        self.slots.iter().any(HostedAu::is_audible)
     }
 
     /// Advances the chain's monotonic sample clock while all slots are bypassed and marks each
@@ -1444,8 +1617,21 @@ impl AuEffectChain {
     }
 }
 
-/// Real-time speech isolation backed by Apple's built-in Neural Engine `AUSoundIsolation`
-/// (`aufx/vois/appl`), initialized and disposed strictly off the RT thread.
+/// An enabled Apple sound isolation slot; `mix_pct` is the wet share in percent.
+pub(crate) fn isolation_slot(mix_pct: f32, mode: f32) -> AuSlotSpec {
+    AuSlotSpec {
+        instance_id: 1,
+        id: APPLE_SOUND_ISOLATION_ID,
+        enabled: true,
+        params: vec![
+            (SOUND_ISOLATION_PARAM_MODE, mode),
+            (SOUND_ISOLATION_PARAM_MIX, mix_pct),
+        ],
+    }
+}
+
+/// Real-time speech isolation backed by Apple's built-in `AUSoundIsolation` (`aufx/vois/appl`),
+/// initialized and disposed strictly off the RT thread.
 #[derive(Debug)]
 pub(crate) struct AppleSoundIsolationDenoiser {
     chain: AuEffectChain,
@@ -1460,15 +1646,7 @@ impl AppleSoundIsolationDenoiser {
     #[must_use]
     pub(crate) fn try_new(sample_rate_hz: f32, initial_strength: f32) -> Option<Self> {
         let init_mix_pct = (initial_strength.clamp(0.0, 1.0) * 100.0).clamp(0.0, 100.0);
-        let spec = AuSlotSpec {
-            instance_id: 1,
-            id: APPLE_SOUND_ISOLATION_ID,
-            enabled: true,
-            params: vec![
-                (SOUND_ISOLATION_PARAM_MODE, SOUND_ISOLATION_MODE_VOICE),
-                (SOUND_ISOLATION_PARAM_MIX, init_mix_pct),
-            ],
-        };
+        let spec = isolation_slot(init_mix_pct, SOUND_ISOLATION_MODE_VOICE);
         let (chain, handles) = AuEffectChain::build(&[spec], f64::from(sample_rate_hz));
         let chain = chain?;
         let handle = handles.into_iter().next().flatten()?;
@@ -1495,10 +1673,7 @@ impl AppleSoundIsolationDenoiser {
     #[inline]
     #[must_use]
     pub(crate) fn is_active_or_fading(&self, params: &AtomicDenoiseParams) -> bool {
-        if self.handle.faulted.load(Ordering::Acquire) {
-            return false;
-        }
-        params.effective_mix() > 0.0 || self.chain.is_active_or_fading()
+        self.mix(params) > 0.0 || self.chain.is_active_or_fading()
     }
 
     #[inline]
@@ -1507,8 +1682,18 @@ impl AppleSoundIsolationDenoiser {
         self.chain.note_bypassed_frames(frames);
     }
 
-    pub(crate) fn process_staged_in_place(&mut self, frames: usize, params: &AtomicDenoiseParams) {
-        let mix = params.effective_mix();
+    /// Wet mix (`0.0–1.0`) this unit applies, `0.0` once it has faulted.
+    #[inline]
+    #[must_use]
+    pub(crate) fn mix(&self, params: &AtomicDenoiseParams) -> f32 {
+        if self.handle.faulted.load(Ordering::Acquire) {
+            0.0
+        } else {
+            params.effective_mix()
+        }
+    }
+
+    pub(crate) fn process_staged_in_place(&mut self, frames: usize, mix: f32) {
         if mix > 0.0 {
             self.handle.set_enabled(true);
             let mix_pct = (mix * 100.0).clamp(0.0, 100.0);
@@ -1922,6 +2107,133 @@ mod tests {
     }
 
     #[test]
+    fn mono_fold_copies_left_until_the_right_channel_output_is_valid() {
+        let mut fold = MonoFold {
+            latency_frames: 4,
+            ramp_frames: 4,
+            hold_frames: 8,
+            matched: 8,
+            fed: 0,
+            own: 0,
+        };
+        let same = [0.5_f32; 4];
+        let other = [0.1_f32; 4];
+
+        // Same samples on both sides: right input is not needed and right output copies left.
+        assert!(!fold.begin_chunk(&same, &same));
+        let mut out_r = [0.0_f32; 4];
+        fold.finish_chunk(&[0.25; 4], &mut out_r);
+        assert_eq!(out_r, [0.25; 4]);
+
+        // Channels differ: right is fed at once, but copies left for the unit's latency.
+        assert!(fold.begin_chunk(&same, &other));
+        let mut out_r = [1.0_f32; 4];
+        fold.finish_chunk(&[0.0; 4], &mut out_r);
+        assert_eq!(out_r, [0.0; 4]);
+
+        // Then its own output is blended in without a jump, and passes untouched afterwards.
+        assert!(fold.begin_chunk(&same, &other));
+        let mut out_r = [1.0_f32; 4];
+        fold.finish_chunk(&[0.0; 4], &mut out_r);
+        assert_eq!(out_r, [0.25, 0.5, 0.75, 1.0]);
+
+        // After silence, which the right channel was fed all along, it takes over at once.
+        let silence = [0.0_f32; 4];
+        fold.reset();
+        assert!(!fold.begin_chunk(&same, &same));
+        assert!(!fold.begin_chunk(&silence, &silence));
+        assert!(fold.begin_chunk(&silence, &other));
+        let mut out_r = [1.0_f32; 4];
+        fold.finish_chunk(&[0.0; 4], &mut out_r);
+        assert_eq!(out_r, [1.0; 4]);
+
+        // Matching again: stay stereo for the hold time, blend back, and only then stop feeding.
+        assert!(fold.begin_chunk(&same, &same));
+        let mut out_r = [1.0_f32; 4];
+        fold.finish_chunk(&[0.0; 4], &mut out_r);
+        assert_eq!(out_r, [1.0; 4]);
+        assert!(fold.begin_chunk(&same, &same));
+        fold.finish_chunk(&[0.0; 4], &mut out_r);
+        assert_eq!(out_r, [0.75, 0.5, 0.25, 0.0]);
+        assert!(!fold.begin_chunk(&same, &same));
+    }
+
+    #[test]
+    fn hosted_sound_isolation_keeps_real_stereo_after_mono_content() {
+        // At 0% mix the unit returns its delayed input, which makes channel content traceable.
+        let (Some(mut chain), _) =
+            AuEffectChain::build(&[isolation_slot(0.0, SOUND_ISOLATION_MODE_VOICE)], 48_000.0)
+        else {
+            return;
+        };
+        let tone = |freq: f32, from: usize| -> Vec<f32> {
+            (from..from + 48_000)
+                .map(|i| (std::f32::consts::TAU * freq * (i as f32) / 48_000.0).sin() * 0.3)
+                .collect()
+        };
+        let peak = |s: &[f32]| s.iter().fold(0.0_f32, |acc, v| acc.max(v.abs()));
+
+        let (mut l, mut r) = (tone(440.0, 0), tone(440.0, 0));
+        chain.process_stereo_planar(&mut l, &mut r);
+        assert_eq!(l, r, "mono content must come out identical on both sides");
+        assert!(peak(&l[24_000..]) > 0.25);
+
+        let (mut l, mut r) = (tone(440.0, 48_000), vec![0.0_f32; 48_000]);
+        chain.process_stereo_planar(&mut l, &mut r);
+        assert!(peak(&l[24_000..]) > 0.25);
+        assert!(
+            peak(&r[24_000..]) < 1e-3,
+            "a silent right channel must not keep playing the left one"
+        );
+
+        // A right-only sound after a pause must start at full level.
+        let mut silence = vec![0.0_f32; 96_000];
+        chain.process_stereo_planar(&mut silence.clone(), &mut silence);
+        let (mut l, mut r) = (vec![0.0_f32; 48_000], tone(440.0, 0));
+        chain.process_stereo_planar(&mut l, &mut r);
+        let onset = r.iter().position(|v| v.abs() > 0.01).unwrap_or(r.len());
+        assert!(peak(&r[onset..onset + 480]) > 0.25, "onset at {onset}");
+    }
+
+    #[test]
+    fn voice_denoise_takes_over_only_leading_matching_isolation_slots() {
+        let mut lowpass = isolation_slot(0.0, 0.0);
+        lowpass.id = APPLE_LOWPASS;
+        lowpass.params.clear();
+        let specs = [
+            isolation_slot(50.0, SOUND_ISOLATION_MODE_VOICE),
+            lowpass,
+            isolation_slot(50.0, SOUND_ISOLATION_MODE_VOICE),
+        ];
+        let (Some(mut chain), handles) = AuEffectChain::build(&specs, 48_000.0) else {
+            return;
+        };
+        let Some(isolation) = handles[0].clone() else {
+            return;
+        };
+        let running = |chain: &AuEffectChain| -> Vec<bool> {
+            chain.slots.iter().map(HostedAu::should_run).collect()
+        };
+
+        // Half the noise left by each pass leaves a quarter, which one pass at 75% also does.
+        assert!((chain.merge_voice_isolation(0.5) - 0.75).abs() < 1e-6);
+        assert_eq!(running(&chain), [false, true, true]);
+        assert_eq!(isolation.status(), AuSlotStatus::Active);
+        isolation.set_param(SOUND_ISOLATION_PARAM_MODE, 0.0);
+        assert!((chain.merge_voice_isolation(0.5) - 0.5).abs() < 1e-6);
+        isolation.set_param(SOUND_ISOLATION_PARAM_MODE, SOUND_ISOLATION_MODE_VOICE);
+
+        // The user bypasses the slot: Voice Denoise goes back to its own strength.
+        isolation.set_enabled(false);
+        assert!((chain.merge_voice_isolation(0.5) - 0.5).abs() < 1e-6);
+        isolation.set_enabled(true);
+
+        // Voice Denoise off: the slot does its own work again.
+        assert_eq!(chain.merge_voice_isolation(0.0), 0.0);
+        assert_eq!(running(&chain), [true, true, true]);
+    }
+
+    #[test]
     fn hosted_apple_sound_isolation_eliminates_clicks_water_and_traffic() {
         let Some(mut iso) = AppleSoundIsolationDenoiser::try_new(48_000.0, 1.0) else {
             return;
@@ -1963,7 +2275,7 @@ mod tests {
                 l[..n].copy_from_slice(&input[pos..pos + n]);
                 r[..n].copy_from_slice(&input[pos..pos + n]);
             }
-            iso.process_staged_in_place(n, &params);
+            iso.process_staged_in_place(n, 1.0);
             let (l, _) = iso.staging_buffers_mut();
             output[pos..pos + n].copy_from_slice(&l[..n]);
             pos += n;
@@ -1988,7 +2300,7 @@ mod tests {
             let (l, r) = iso.staging_buffers_mut();
             l[..512].fill(0.0);
             r[..512].fill(0.0);
-            iso.process_staged_in_place(512, &params);
+            iso.process_staged_in_place(512, iso.mix(&params));
         }
         assert!(!iso.is_active_or_fading(&params));
     }

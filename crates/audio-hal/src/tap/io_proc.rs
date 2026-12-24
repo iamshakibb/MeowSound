@@ -28,7 +28,7 @@ pub(super) struct RawAudioBufferList {
 
 /// Real-time voice denoiser backend owned by `IoProcContext` (allocated & dropped off-RT).
 ///
-/// Prefers Apple's native Neural Engine `AUSoundIsolation` (`aufx/vois/appl`), which cancels
+/// Prefers Apple's native `AUSoundIsolation` (`aufx/vois/appl`), which cancels
 /// mouse clicks, running water, traffic, and non-stationary room noise while preserving speech,
 /// and automatically falls back to pure-Rust RNNoise (`VoiceDenoiser`) if unavailable.
 #[derive(Debug)]
@@ -67,6 +67,15 @@ impl RtDenoiser {
         }
     }
 
+    /// Wet mix of Apple's voice isolation, `0.0` when this denoiser does not run it.
+    #[inline]
+    fn voice_isolation_mix(&self, params: &AtomicDenoiseParams) -> f32 {
+        match self {
+            Self::AppleSoundIsolation(d) => d.mix(params),
+            Self::Rnnoise(_) => 0.0,
+        }
+    }
+
     #[inline]
     fn note_bypassed(&mut self, frames: usize) {
         match self {
@@ -81,9 +90,10 @@ impl RtDenoiser {
         frames: usize,
         mono_source: bool,
         params: &AtomicDenoiseParams,
+        isolation_mix: f32,
     ) {
         match self {
-            Self::AppleSoundIsolation(d) => d.process_staged_in_place(frames, params),
+            Self::AppleSoundIsolation(d) => d.process_staged_in_place(frames, isolation_mix),
             Self::Rnnoise(d) => d.process_staged_in_place(frames, mono_source, params),
         }
     }
@@ -305,11 +315,15 @@ pub(super) unsafe extern "C" fn tap_io_proc(
             .denoiser
             .as_ref()
             .is_some_and(|d| d.is_active_or_fading(&ctx.shared.denoise_params));
-    let au_active = stereo_fx_topology_ok
-        && ctx
-            .au_chain
-            .as_ref()
-            .is_some_and(AuEffectChain::has_any_enabled);
+    let mut isolation_mix = ctx
+        .denoiser
+        .as_ref()
+        .map_or(0.0, |d| d.voice_isolation_mix(&ctx.shared.denoise_params));
+    let mut au_active = false;
+    if stereo_fx_topology_ok && let Some(ref mut au) = ctx.au_chain {
+        isolation_mix = au.merge_voice_isolation(isolation_mix);
+        au_active = au.is_active_or_fading();
+    }
 
     ctx.shared.denoise_live.store(
         denoise_active && ctx.shared.denoise_params.effective_mix() > 0.0,
@@ -317,7 +331,14 @@ pub(super) unsafe extern "C" fn tap_io_proc(
     );
 
     let stats = if denoise_active || au_active {
-        process_with_stereo_effects(ctx, in_bufs, out_bufs, denoise_active, au_active)
+        process_with_stereo_effects(
+            ctx,
+            in_bufs,
+            out_bufs,
+            denoise_active,
+            au_active,
+            isolation_mix,
+        )
     } else {
         // Keep the AU chain's sample clock advancing and mark effects bypassed while using the
         // zero-overhead dry fast path so re-enabling later resets stale state cleanly.
@@ -510,7 +531,8 @@ fn estimate_input_frames(in_bufs: &[RawAudioBuffer]) -> usize {
 ///    accurate silence / TCC detection.
 /// 2. Optional neural Voice Denoise (`VoiceDenoiser` — runs pre-gain so volume scaling never
 ///    affects VAD/noise estimation; uses single-channel processing for mono sources).
-/// 3. Optional hosted Audio Unit effect chain (`AuEffectChain`, fail-open).
+/// 3. Optional hosted Audio Unit effect chain (`AuEffectChain`, fail-open), minus voice isolation
+///    slots that Voice Denoise covers at `isolation_mix`.
 /// 4. 10-band EQ + mono/balance + perceptual gain + soft-limiter (`TapDspProcessor`) + fan-out
 ///    to any Core Audio output topology (interleaved, planar, or stacked Output Groups).
 fn process_with_stereo_effects(
@@ -519,6 +541,7 @@ fn process_with_stereo_effects(
     out_bufs: &mut [RawAudioBuffer],
     denoise_active: bool,
     au_active: bool,
+    isolation_mix: f32,
 ) -> meow_sound_dsp::processor::BufferStats {
     ctx.dsp.sync_eq(&ctx.shared.eq_params);
     zero_all_outputs(out_bufs);
@@ -582,7 +605,7 @@ fn process_with_stereo_effects(
         // Stage directly into the active processor's owned buffers:
         // - AU-only taps stage straight into `au_chain` (zero duplicate buffers / memcpys).
         // - Denoise-only taps stage straight into `denoiser`.
-        // - Combined Denoise + AU stages into `denoiser`, runs RNNoise, then feeds `au_chain`.
+        // - Combined Denoise + AU stages into `denoiser`, denoises, then feeds `au_chain`.
         if denoise_active && let Some(ref mut denoiser) = ctx.denoiser {
             {
                 let (stage_l, stage_r) = denoiser.staging_buffers_mut();
@@ -606,7 +629,12 @@ fn process_with_stereo_effects(
                     stage_r[i] = cr;
                 }
             }
-            denoiser.process_staged_in_place(chunk, mono_source, &ctx.shared.denoise_params);
+            denoiser.process_staged_in_place(
+                chunk,
+                mono_source,
+                &ctx.shared.denoise_params,
+                isolation_mix,
+            );
             if au_active && let Some(ref mut au_chain) = ctx.au_chain {
                 let (dn_l, dn_r) = denoiser.staging_buffers_mut();
                 let (au_l, au_r) = au_chain.staging_buffers_mut();
@@ -1148,6 +1176,7 @@ fn zero_all_outputs(out_bufs: &mut [RawAudioBuffer]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::au::{SOUND_ISOLATION_MODE_VOICE, isolation_slot};
     use crate::tap::lifecycle::append_member_output_roles;
 
     #[test]
@@ -1389,6 +1418,126 @@ mod tests {
         }
     }
 
+    fn stereo_fx_context(
+        denoise: f32,
+        denoiser: Box<RtDenoiser>,
+        au: Option<AuEffectChain>,
+    ) -> IoProcContext {
+        IoProcContext {
+            shared: Arc::new(RtShared {
+                params: AtomicGainParams::new(1.0, false),
+                eq_params: AtomicEqParams::default(),
+                denoise_params: AtomicDenoiseParams::new(true, denoise),
+                pending_denoiser: AtomicPtr::new(ptr::null_mut()),
+                retired_denoiser: AtomicPtr::new(ptr::null_mut()),
+                denoise_live: AtomicBool::new(false),
+                meter: AtomicVuMeter::new(),
+                heartbeat: AtomicU64::new(0),
+                consecutive_zeros: AtomicU32::new(0),
+                unsupported_layout: AtomicBool::new(false),
+                ever_saw_nonzero_input: AtomicBool::new(false),
+                disarmed: AtomicBool::new(false),
+            }),
+            dsp: TapDspProcessor::new(1.0, 48_000.0),
+            denoiser: Some(denoiser),
+            parked_denoiser: None,
+            au_chain: au,
+            tap_input_start: 0,
+            tap_input_count: 1,
+            is_stacked: false,
+            stacked_buf_roles: [StackedOutRole::Zero; MAX_STACKED_OUT_BUFS],
+            stacked_buf_role_count: 0,
+        }
+    }
+
+    /// Runs one 512-frame interleaved stereo callback and returns its output.
+    fn run_stereo_callback(ctx: &mut IoProcContext, input: &mut [f32; 1024]) -> [f32; 1024] {
+        let mut output = [0.0_f32; 1024];
+        let list = |data: &mut [f32; 1024]| RawAudioBufferList {
+            number_buffers: 1,
+            buffers: [RawAudioBuffer {
+                number_channels: 2,
+                data_byte_size: std::mem::size_of::<[f32; 1024]>() as u32,
+                data: data.as_mut_ptr().cast(),
+            }],
+        };
+        let in_list = list(input);
+        let mut out_list = list(&mut output);
+        // SAFETY: every pointer references a live local buffer or the context for this call.
+        let status = unsafe {
+            tap_io_proc(
+                0,
+                ptr::null(),
+                std::ptr::addr_of!(in_list),
+                ptr::null(),
+                std::ptr::addr_of_mut!(out_list),
+                ptr::null(),
+                std::ptr::from_mut(ctx).cast(),
+            )
+        };
+        assert_eq!(status, os::Status::NO_ERR);
+        output
+    }
+
+    #[test]
+    fn voice_denoise_with_an_isolation_slot_runs_the_model_once() {
+        let isolation = |mix: f32| {
+            AppleSoundIsolationDenoiser::try_new(48_000.0, mix)
+                .map(|d| Box::new(RtDenoiser::AppleSoundIsolation(d)))
+        };
+        let (Some(both), Some(single)) = (isolation(0.5), isolation(0.75)) else {
+            return;
+        };
+        let (chain, _) = AuEffectChain::build(
+            &[isolation_slot(50.0, SOUND_ISOLATION_MODE_VOICE)],
+            48_000.0,
+        );
+        let mut both = stereo_fx_context(0.5, both, chain);
+        let mut single = stereo_fx_context(0.75, single, None);
+
+        let mut seed = 7_u32;
+        for callback in 0..100 {
+            let mut input = [0.0_f32; 1024];
+            for frame in input.as_chunks_mut::<2>().0 {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                frame.fill(((seed >> 8) as f32 / 16_777_216.0 - 0.5) * 0.2);
+            }
+            let got = run_stereo_callback(&mut both, &mut input);
+            let want = run_stereo_callback(&mut single, &mut input);
+            // The slot fades out within the first callback.
+            if callback > 0 {
+                let slot_runs = both
+                    .au_chain
+                    .as_ref()
+                    .is_some_and(AuEffectChain::is_active_or_fading);
+                assert!(
+                    !slot_runs,
+                    "the slot repeats the model in callback {callback}"
+                );
+                for (g, w) in got.iter().zip(&want) {
+                    assert!((g - w).abs() < 1e-4, "callback {callback}: {g} vs {w}");
+                }
+            }
+        }
+
+        // Turning Voice Denoise off hands the work back to the slot.
+        both.shared.denoise_params.set(false, 0.5);
+        for callback in 0..20 {
+            let output = run_stereo_callback(&mut both, &mut [0.1_f32; 1024]);
+            // Until the slot has output of its own, the app's sound must keep playing.
+            if (1..6).contains(&callback) {
+                assert!(output.iter().all(|s| *s > 0.09), "gap in {callback}");
+            }
+        }
+        assert!(both.denoiser.is_none(), "idle denoiser must be retired");
+        assert!(
+            both.au_chain
+                .as_ref()
+                .is_some_and(AuEffectChain::is_active_or_fading)
+        );
+        drop(take_mailbox(&both.shared.retired_denoiser));
+    }
+
     fn rnnoise_box() -> Box<RtDenoiser> {
         Box::new(RtDenoiser::Rnnoise(VoiceDenoiser::new(
             48_000.0, false, 1.0, 512,
@@ -1403,34 +1552,10 @@ mod tests {
 
     #[test]
     fn pending_denoiser_adoption_never_drops_or_leaks_displaced_instances() {
-        let shared = Arc::new(RtShared {
-            params: AtomicGainParams::new(1.0, false),
-            eq_params: AtomicEqParams::default(),
-            denoise_params: AtomicDenoiseParams::new(true, 1.0),
-            pending_denoiser: AtomicPtr::new(ptr::null_mut()),
-            retired_denoiser: AtomicPtr::new(ptr::null_mut()),
-            denoise_live: AtomicBool::new(false),
-            meter: AtomicVuMeter::new(),
-            heartbeat: AtomicU64::new(0),
-            consecutive_zeros: AtomicU32::new(0),
-            unsupported_layout: AtomicBool::new(false),
-            ever_saw_nonzero_input: AtomicBool::new(false),
-            disarmed: AtomicBool::new(false),
-        });
         let current = rnnoise_box();
         let current_addr = std::ptr::from_ref::<RtDenoiser>(&current);
-        let mut ctx = IoProcContext {
-            shared: Arc::clone(&shared),
-            dsp: TapDspProcessor::new(1.0, 48_000.0),
-            denoiser: Some(current),
-            parked_denoiser: None,
-            au_chain: None,
-            tap_input_start: 0,
-            tap_input_count: 1,
-            is_stacked: false,
-            stacked_buf_roles: [StackedOutRole::Zero; MAX_STACKED_OUT_BUFS],
-            stacked_buf_role_count: 0,
-        };
+        let mut ctx = stereo_fx_context(1.0, current, None);
+        let shared = Arc::clone(&ctx.shared);
 
         // Retired mailbox occupied: the pending instance must stay queued.
         shared
