@@ -1,9 +1,8 @@
 #![forbid(unsafe_code)]
 //! Opt-in macOS Launch at Login via a clean user LaunchAgent (`KeepAlive = false`).
 //!
-//! Unlike `com.rogueamoeba.arkaudiod` (which sets `KeepAlive = true` and respawns
-//! relentlessly after crashes or quit), MeowSound's LaunchAgent ONLY starts at login
-//! (`RunAtLoad = true`, `KeepAlive = false`) so quitting MeowSound always stays quit.
+//! The LaunchAgent only starts MeowSound at login (`RunAtLoad = true`, `KeepAlive = false`), so
+//! quitting MeowSound always stays quit.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};

@@ -1,7 +1,7 @@
 //! Bluetooth-resilient Core Audio stacked Multi-Device Output Groups.
 //!
-//! Replaces SoundSource's fragile Output Groups ("Meow") with safe RAII stacked
-//! `AudioAggregateDevice` sessions:
+//! Combines several output devices into one through RAII stacked `AudioAggregateDevice`
+//! sessions:
 //! - Keyed strictly by stable member `DeviceUID`s (never transient `AudioObjectID`s).
 //! - Automatically evicts offline members before calling Core Audio so disconnected
 //!   Bluetooth headsets never fault `coreaudiod`.

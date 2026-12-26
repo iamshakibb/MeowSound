@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Compact SoundSource-style menu bar popover UI built with `gpui-kit`.
+//! Compact menu bar popover UI built with `gpui-kit`.
 //!
 //! Zero-idle-rendering design:
 //! - No animations or timers run while the popover is hidden (`0 FPS` idle).

@@ -1,0 +1,38 @@
+name: Bug report
+description: Something in MeowSound does not work
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: Include what you expected, and the steps to see it again.
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version and Mac model
+      placeholder: macOS 26.2, MacBook Pro M3
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: MeowSound commit
+      description: Output of `git rev-parse --short HEAD` in the folder you built from.
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Output device
+      placeholder: Built-in speakers, AirPods, HDMI display, USB DAC
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: >-
+        Lines from `~/Library/Logs/MeowSound/MeowSound.log` or the output of `meow-sound doctor`.
+        They contain app and device names. This issue is public, so remove what you want to keep private.
+      render: text
